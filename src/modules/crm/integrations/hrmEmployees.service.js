@@ -253,24 +253,97 @@ async function getHrmEmployeeById(id, { includeSalary = false } = {}) {
   return res.rows[0] ? mapFullEmployeeRow(res.rows[0], includeSalary) : null;
 }
 
+const formatEmployeeCode = (num) => String(num).padStart(3, '0');
+
+let sequenceReady = false;
+async function ensureEmployeeCodeSequence(client = hrmPool) {
+  if (sequenceReady) return;
+  await client.query(`CREATE SEQUENCE IF NOT EXISTS crm_numeric_employee_code_seq START WITH 1 INCREMENT BY 1`);
+  const maxRes = await client.query(`
+    SELECT COALESCE(MAX(CAST("employeeCode" AS INTEGER)), 0) AS max_num
+    FROM "Employee"
+    WHERE "employeeCode" ~ '^[0-9]+$'
+  `);
+  const seqRes = await client.query(`SELECT last_value, is_called FROM crm_numeric_employee_code_seq`);
+  const currentMax = Number(maxRes.rows[0]?.max_num || 0);
+  const seqVal = Number(seqRes.rows[0]?.last_value || 1);
+  const isCalled = Boolean(seqRes.rows[0]?.is_called);
+  if (currentMax >= (isCalled ? seqVal : seqVal - 1)) {
+    await client.query(`SELECT setval('crm_numeric_employee_code_seq', $1, true)`, [currentMax]);
+  }
+  sequenceReady = true;
+}
+
+async function previewNextEmployeeCode() {
+  await ensureEmployeeCodeSequence();
+  const seqRes = await hrmPool.query(`SELECT last_value, is_called FROM crm_numeric_employee_code_seq`);
+  const lastVal = Number(seqRes.rows[0]?.last_value || 0);
+  const isCalled = Boolean(seqRes.rows[0]?.is_called);
+  const nextNum = isCalled ? lastVal + 1 : Math.max(1, lastVal);
+  return formatEmployeeCode(nextNum);
+}
+
+async function allocateNextEmployeeCode(client) {
+  await ensureEmployeeCodeSequence(client);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const seqRes = await client.query(`SELECT nextval('crm_numeric_employee_code_seq')::int AS num`);
+    const candidate = formatEmployeeCode(seqRes.rows[0].num);
+    const exists = await client.query(
+      `SELECT 1 FROM "Employee" WHERE "employeeCode" = $1 OR "employeeID" = $1 LIMIT 1`,
+      [candidate]
+    );
+    if (exists.rowCount === 0) return candidate;
+  }
+  const err = new Error('Unable to allocate a unique employee code');
+  err.statusCode = 500;
+  throw err;
+}
+
 async function createHrmEmployee(payload, { includeSalary = true } = {}) {
   const { firstName, lastName } = splitFullName(payload.name, payload.firstName, payload.lastName);
-  if (!firstName) { const err = new Error('Employee name is required'); err.statusCode = 400; throw err; }
-  const employeeCode = String(payload.employeeCode || payload.code || '').trim();
-  if (!employeeCode) { const err = new Error('Employee code is required'); err.statusCode = 400; throw err; }
+  if (!firstName) {
+    const err = new Error('Employee name is required');
+    err.statusCode = 400;
+    throw err;
+  }
 
-  const existing = await hrmPool.query(`SELECT id FROM "Employee" WHERE LOWER("employeeCode") = LOWER($1) LIMIT 1`, [employeeCode]);
-  if (existing.rows.length > 0) { const err = new Error(`Employee code "${employeeCode}" already exists`); err.statusCode = 409; throw err; }
+  const phone =
+    payload.phone || payload.mobileNumber
+      ? String(payload.phone || payload.mobileNumber).trim()
+      : null;
+  if (phone && !/^[0-9+\-\s()]{7,20}$/.test(phone)) {
+    const err = new Error('Please enter a valid phone number');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const commissionPercentage =
+    payload.commissionPercentage !== undefined && payload.commissionPercentage !== ''
+      ? Number(payload.commissionPercentage)
+      : 0;
+  if (!Number.isFinite(commissionPercentage) || commissionPercentage < 0 || commissionPercentage > 100) {
+    const err = new Error('Commission percentage must be between 0 and 100');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const salary =
+    payload.salary !== undefined && payload.salary !== '' ? Number(payload.salary) : 0;
+  if (!Number.isFinite(salary) || salary < 0) {
+    const err = new Error('Salary must be a non-negative number');
+    err.statusCode = 400;
+    throw err;
+  }
 
   const status = String(payload.status || 'active').toLowerCase() === 'inactive' ? 'inactive' : 'active';
-  const commissionPercentage = payload.commissionPercentage !== undefined && payload.commissionPercentage !== '' ? Number(payload.commissionPercentage) : 0;
-  const salary = payload.salary !== undefined && payload.salary !== '' ? Number(payload.salary) : 0;
   const branchId = await resolveHrmBranchId(payload.branchId);
   const joiningDate = payload.joiningDate ? new Date(payload.joiningDate) : null;
 
   const client = await hrmPool.connect();
   try {
     await client.query('BEGIN');
+    // Always generate employee code server-side; ignore any client-supplied value
+    const employeeCode = await allocateNextEmployeeCode(client);
     const ins = await client.query(
       `
         INSERT INTO "Employee" ("employeeID", "employeeCode", "firstName", "lastName", designation, "mobileNumber", "joiningDate", status, "commissionPercentage", "branchId", source, "createdAt", "updatedAt")
@@ -278,15 +351,20 @@ async function createHrmEmployee(payload, { includeSalary = true } = {}) {
         RETURNING id
       `,
       [
-        employeeCode, employeeCode, firstName, lastName,
+        employeeCode,
+        employeeCode,
+        firstName,
+        lastName,
         payload.designation ? String(payload.designation).trim() : 'Sales Executive',
-        payload.phone || payload.mobileNumber ? String(payload.phone || payload.mobileNumber).trim() : null,
+        phone,
         joiningDate && !Number.isNaN(joiningDate.getTime()) ? joiningDate : null,
-        status, Number.isFinite(commissionPercentage) ? commissionPercentage : 0, branchId,
+        status,
+        commissionPercentage,
+        branchId,
       ]
     );
     const newId = ins.rows[0].id;
-    if (Number.isFinite(salary) && salary > 0) {
+    if (salary > 0) {
       await client.query(
         `INSERT INTO "SalaryStructure" ("employeeId", "monthlySalary", "grossSalary", "basicSalary", "updatedAt") VALUES ($1, $2, $2, $2, NOW())`,
         [newId, salary]
@@ -365,4 +443,5 @@ module.exports = {
   createHrmEmployee,
   updateHrmEmployee,
   setHrmEmployeeStatus,
+  previewNextEmployeeCode,
 };

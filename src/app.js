@@ -5,6 +5,7 @@ const morgan = require('morgan');
 const env = require('./config/env');
 const apiV1Routes = require('./routes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
+const { requestLogger, errorLogger } = require('./common/logging');
 
 const app = express();
 
@@ -12,6 +13,7 @@ app.use(helmet());
 app.use(cors({ origin: env.corsOrigin, credentials: true }));
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true }));
+app.use(requestLogger);
 if (env.nodeEnv !== 'test') {
   app.use(morgan('dev'));
 }
@@ -23,6 +25,7 @@ app.get('/', (_req, res) => {
 app.use('/api/v1', apiV1Routes);
 
 app.use(notFoundHandler);
+app.use(errorLogger);
 app.use(errorHandler);
 
 module.exports = app;

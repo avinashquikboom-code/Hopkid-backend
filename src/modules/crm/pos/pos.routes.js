@@ -20,7 +20,7 @@ router.get('/salesmen', requireCrmPermission('pos', 'canView'), async (req, res,
   }
 });
 
-router.get('/bootstrap', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
+const handleBootstrap = async (req, res, next) => {
   try {
     const [salesmen, branchesRes, regRes, chargeRes, setRes] = await Promise.all([
       listEligibleSalesmen({ branchId: req.query.branchId, limit: 50 }),
@@ -29,18 +29,23 @@ router.get('/bootstrap', requireCrmPermission('pos', 'canView'), async (req, res
       crmPool.query(`SELECT * FROM "CrmMasterRecord" WHERE collection = 'additional-charges' AND active = 1`),
       crmPool.query(`SELECT value FROM "CrmSetting" WHERE key = 'pos_settings' LIMIT 1`),
     ]);
+    const activeRegister = regRes.rows[0] || null;
     return res.json({
       success: true,
       salesmen,
       branches: branchesRes.rows,
-      register: regRes.rows[0] || null,
+      register: activeRegister,
+      activeRegister,
       additionalCharges: chargeRes.rows.map((c) => ({ id: c.id, name: c.name, ...(c.data || {}) })),
       settings: setRes.rows[0]?.value || {},
     });
   } catch (err) {
     return next(err);
   }
-});
+};
+
+router.get('/bootstrap', requireCrmPermission('pos', 'canView'), handleBootstrap);
+router.get('/context', requireCrmPermission('pos', 'canView'), handleBootstrap);
 
 router.post('/checkout', requireCrmPermission('pos', 'canCreate'), async (req, res, next) => {
   try {

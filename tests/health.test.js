@@ -59,3 +59,50 @@ test('Unknown route returns 404 JSON', async () => {
     server.close();
   }
 });
+
+test('POST /api/v1/logs/client-events accepts valid batch and returns X-Request-Id', async () => {
+  const server = app.listen(0);
+  try {
+    const addr = server.address();
+    const payload = JSON.stringify({
+      events: [
+        {
+          sourceApplication: 'CRM_ADMIN',
+          level: 'warn',
+          category: 'API_FAILURE',
+          message: 'Test diagnostic event',
+          metadata: { password: 'secret-value-should-be-redacted' },
+        },
+      ],
+    });
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: addr.port,
+          path: '/api/v1/logs/client-events',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+            'X-Request-Id': 'req-test-correlation-123',
+          },
+        },
+        (r) => {
+          let raw = '';
+          r.on('data', (c) => (raw += c));
+          r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body: JSON.parse(raw || '{}') }));
+        }
+      );
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+    assert.equal(res.status, 202);
+    assert.equal(res.body.success, true);
+    assert.equal(res.body.acceptedCount, 1);
+    assert.equal(res.headers['x-request-id'], 'req-test-correlation-123');
+  } finally {
+    server.close();
+  }
+});
