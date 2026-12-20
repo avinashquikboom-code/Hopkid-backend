@@ -1,0 +1,12 @@
+module.exports = {
+  DOMAINS: {
+    ECOMMERCE: 'ECOMMERCE',
+    DELIVERY_AGENT: 'DELIVERY_AGENT',
+    POS: 'POS',
+    CRM: 'CRM',
+    AUTH: 'AUTH',
+  },
+  DEFAULT_PAGE: 1,
+  DEFAULT_LIMIT: 20,
+  MAX_LIMIT: 100,
+};
