@@ -13,11 +13,7 @@ require_env_file
 # The code falls back to a hard-coded dev JWT secret and to CORS "*" when these are missing,
 # so refuse to start without them.
 require_env_values DATABASE_URL CRM_DATABASE_URL JWT_SECRET CRM_JWT_SECRET CRM_JWT_REFRESH_SECRET CORS_ORIGIN
-# RDS presents a certificate from Amazon's own CA, which Node does not trust by default.
-# The database URLs use sslmode=verify-full, so the container must trust this public bundle:
-#   https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
-RDS_CA_BUNDLE="${DEPLOY_DIR}/certs/rds-global-bundle.pem"
-[[ -s "${RDS_CA_BUNDLE}" ]] || die "RDS CA bundle missing: ${RDS_CA_BUNDLE} (see README)"
+require_rds_ca_bundle
 ensure_network
 remove_container "${API_CONTAINER}"
 

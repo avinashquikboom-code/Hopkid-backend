@@ -5,7 +5,7 @@ One folder, four containers, one `.env`. Used by all four HopKid repos. This fol
 
 | Script | Repo that calls it | Container | Host port | Public name |
 |---|---|---|---|---|
-| `backend.sh` (uses `start_backend.sh`) | `hopkid-backend` | `hopkid_backend` | 8131 | api.hopkid.hariharibol.com |
+| `backend.sh` (uses `migrate.sh`, then `start_backend.sh`) | `hopkid-backend` | `hopkid_backend` | 8131 | api.hopkid.hariharibol.com |
 | `ecom_site.sh` | `hopkid-ecom-site` | `hopkid_ecom_site` | 8132 | hopkid.hariharibol.com |
 | `ecom_admin.sh` | `hopkid-ecom-admin-panel` | `hopkid_ecom_admin` | 8133 | admin.hopkid.hariharibol.com |
 | `crm_admin.sh` | `hopkid-crm-admin-panel` | `hopkid_crm_admin` | 8134 | crm.hopkid.hariharibol.com |
@@ -17,6 +17,7 @@ Names are snake_case: stack `hopkid`, containers `hopkid_*`, network `hopkid_net
 - **Only the `production` branch deploys.** Each repo's `.github/workflows/deploy.yml` runs on a push to `production`. A push to `main` never deploys. A manual run from the Actions tab deploys only when started on `production`.
 - To release: merge `main` into `production` and push `production`.
 - CI builds the image, pushes `<ecr-repo>:<commit>` and `:latest` to ECR (ap-south-1), rewrites that repo's pinned tag in the server's `config.sh`, runs the repo's script, and fails unless the container turns healthy.
+- A backend deploy applies pending database migrations first (`migrate.sh`, see below). If one fails, the deploy stops and the running API is left alone.
 - Deploy one repo at a time. The runs of different repos edit the same `config.sh`.
 
 ## Files
@@ -24,15 +25,26 @@ Names are snake_case: stack `hopkid`, containers `hopkid_*`, network `hopkid_net
 - `config.sh`: non-secret settings. The pinned lines (`ECR_REGISTRY`, `*_IMAGE_TAG`) are rewritten by CI.
 - `_lib.sh`: helpers (ECR login, network, health wait, nginx vhost install, static container runner).
 - `.env` (mode 600, on the server only): secrets. The key names are in `.env.example`.
-- `certs/rds-global-bundle.pem` (on the server only): Amazon's public RDS CA bundle, from `https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`. The DB URLs use `sslmode=verify-full`. `start_backend.sh` mounts this bundle and sets `NODE_EXTRA_CA_CERTS`.
+- `certs/rds-global-bundle.pem` (on the server only): Amazon's public RDS CA bundle, from `https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem`. The DB URLs use `sslmode=verify-full`. `start_backend.sh` and `migrate.sh` mount this bundle and set `NODE_EXTRA_CA_CERTS`.
 - `nginx/<domain>.conf`: HTTP vhosts. certbot added the TLS blocks on the server.
 - `setup_domain.sh`: one Let's Encrypt certificate for all four names. Renewal is automatic.
+- `migrate.sh`: runs `db/migrate.js` from the pinned API image in a one-off container. `backend.sh` calls it on every deploy.
+- `secrets/crm_admin.env` (mode 600, on the server only): `CRM_ADMIN_EMAIL` and `CRM_ADMIN_PASSWORD` for the first CRM Super Admin. `migrate.sh` passes them to the runner, never to the live container.
+
+## Database migrations
+
+- Files live in the backend repo: `db/migrations/crm/NNNN_name.sql` for `hopkid_crm`, and `db/migrations/main/NNNN_name.sql` for `hopkid` (none yet).
+- Each file runs once, in name order, in one transaction, and is recorded in `public.schema_migrations` of its database. A failed file is rolled back completely.
+- To change the schema, add a new, higher-numbered file. Never edit a file that has shipped.
+- `0001_crm_baseline.sql` is the full CRM schema (a `pg_dump`). A database that already has `"CrmUser"` records it as applied without running it.
+- First admin: while `"CrmUser"` is empty and `secrets/crm_admin.env` is present, the runner creates one Super Admin (role `Super Admin`, default branch `HK-MUM-01`). Once any CRM user exists it does nothing, so it never resets a password.
+- Check without changing anything: `./migrate.sh --status`. Run by hand: `./migrate.sh`. Locally: `npm run migrate` or `npm run migrate:status` (reads `.env`).
 
 ## State (2026-12-21)
 
 - First version live on all four names over HTTPS. The certificate covers the four names and expires 2027-03-21 (auto-renews).
 - Databases `hopkid` and `hopkid_crm` on the shared RDS instance `main-postgresql` (the qbapp instance), each with its own role and generated password. TLS to RDS is verified.
-- `db/init.sql` is applied to `hopkid`. `hopkid_crm` has **no tables**: the CRM schema is not in the repo, so the CRM API routes fail until it is applied.
+- `db/init.sql` was applied to `hopkid` by hand at setup. The CRM schema is applied to `hopkid_crm` by the migration runner on deploy.
 - A restricted deploy key is in `ubuntu`'s `authorized_keys` (comment `github-actions-hopkid-deploy`). Remove that line to revoke it.
 - The repo secrets `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set in all four repos.
 - ECR repositories `hopkid-backend`, `hopkid-ecom-site`, `hopkid-ecom-admin` and `hopkid-crm-admin` have a lifecycle policy: keep 5 tagged images, expire untagged images after 1 day.
@@ -40,11 +52,11 @@ Names are snake_case: stack `hopkid`, containers `hopkid_*`, network `hopkid_net
 ## Operating
 
 - Status: `docker ps --filter name=hopkid`. Logs: `docker logs --tail 100 hopkid_backend`.
-- Roll back: set the tag in `config.sh` to an older commit, then run that repo's script (for example `./backend.sh`). A rollback does not undo database changes.
+- Roll back: set the tag in `config.sh` to an older commit, then run that repo's script (for example `./backend.sh`). A rollback does not undo database migrations. Images built before the runner existed skip the migration step.
 - After changing `.env`, run `./start_backend.sh`. A plain restart does not re-read the env file.
 
 ## Rules
 
 - Never edit the pinned lines by hand except for a rollback. CI rewrites them.
-- Never run a seed script on the live database.
+- Never run a seed script on the live database. The first-admin step above is the only data the runner writes.
 - The containers publish on `127.0.0.1` only. nginx is the only public entry point.

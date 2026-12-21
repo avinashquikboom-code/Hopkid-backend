@@ -3,8 +3,9 @@
 # HopKid API — redeploy ONLY the hopkid_backend container.
 # Called by the backend repo's CI. Does not touch the three front ends.
 #
-# Steps: check .env and the pinned tag -> pull image -> install the API vhost
-# -> restart the container -> prune. The schema is NOT applied here (see README).
+# Steps: check .env and the pinned tag -> pull image -> apply pending database
+# migrations (migrate.sh; a failure stops here and the live container keeps running)
+# -> install the API vhost -> restart the container -> prune.
 #
 # Usage on the server:  cd /var/www/hopkid && ./backend.sh
 # ============================================================================
@@ -19,6 +20,7 @@ require_real_tag "${API_IMAGE_TAG}" "API"
 
 ecr_login
 pull_image "${API_IMAGE}"
+bash "${SCRIPT_DIR}/migrate.sh"
 install_vhost "${API_DOMAIN}"
 bash "${SCRIPT_DIR}/start_backend.sh"
 

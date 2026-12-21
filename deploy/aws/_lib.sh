@@ -10,6 +10,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./config.sh
 source "${SCRIPT_DIR}/config.sh"
 
+# RDS presents a certificate from Amazon's own CA, which Node does not trust by default.
+# The database URLs use sslmode=verify-full, so every container that talks to RDS mounts
+# this public bundle: https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+RDS_CA_BUNDLE="${DEPLOY_DIR}/certs/rds-global-bundle.pem"
+require_rds_ca_bundle() {
+  [[ -s "${RDS_CA_BUNDLE}" ]] || die "RDS CA bundle missing: ${RDS_CA_BUNDLE} (see README)"
+}
+
 log()  { printf '\033[1;34m[hopkid]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[hopkid] WARN:\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[hopkid] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
