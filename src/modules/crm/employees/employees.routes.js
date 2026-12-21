@@ -8,7 +8,7 @@ const {
   updateHrmEmployee,
   setHrmEmployeeStatus,
   previewNextEmployeeCode,
-} = require('../integrations/hrmEmployees.service');
+} = require('./employees.service');
 
 const router = express.Router();
 router.use(authenticateCrm);

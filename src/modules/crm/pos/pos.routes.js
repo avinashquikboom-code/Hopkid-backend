@@ -1,7 +1,7 @@
 const express = require('express');
 const { crmPool } = require('../config/crmDatabase');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
-const { listEligibleSalesmen, validateEligibleSalesman } = require('../integrations/hrmEmployees.service');
+const { listEligibleSalesmen, validateEligibleSalesman } = require('../employees/employees.service');
 const { buildInvoicePdfBuffer } = require('./invoicePdf');
 
 const router = express.Router();
