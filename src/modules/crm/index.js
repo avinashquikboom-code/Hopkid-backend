@@ -42,9 +42,16 @@ const createCrmRouter = () => {
 
   router.use((err, _req, res, _next) => {
     const status = err.statusCode || 500;
+    if (status >= 500) {
+      console.error('[CRM Error]', err.code || '', err.message);
+      return res.status(status).json({
+        success: false,
+        error: 'Something went wrong on the server. Please try again later.',
+      });
+    }
     return res.status(status).json({
       success: false,
-      error: err.message || 'Internal CRM error',
+      error: err.message || 'Request failed',
     });
   });
 
