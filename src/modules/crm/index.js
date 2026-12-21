@@ -11,6 +11,7 @@ const posRoutes = require('./pos/pos.routes');
 const employeesRoutes = require('./employees/employees.routes');
 const activityLogRoutes = require('./activity-logs/activityLog.routes');
 const operationsRoutes = require('./operations/operations.routes');
+const onlineOrdersRoutes = require('./online-orders/onlineOrders.routes');
 
 const createCrmRouter = () => {
   const router = express.Router();
@@ -29,6 +30,7 @@ const createCrmRouter = () => {
   router.use('/contacts', contactsRoutes);
   router.use('/', contactsRoutes);
   router.use('/pos', posRoutes);
+  router.use('/online-orders', onlineOrdersRoutes);
   router.use('/employees', employeesRoutes);
   router.use('/activity-logs', activityLogRoutes);
   router.use('/', operationsRoutes);
@@ -40,10 +42,22 @@ const createCrmRouter = () => {
     });
   });
 
-  router.use((err, _req, res, _next) => {
+  router.use((err, req, res, _next) => {
     const status = err.statusCode || 500;
     if (status >= 500) {
-      console.error('[CRM Error]', err.code || '', err.message);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          domain: 'CRM',
+          requestId: req?.requestId || req?.headers?.['x-request-id'] || null,
+          method: req?.method,
+          endpoint: req?.originalUrl,
+          errorName: err?.name || 'Error',
+          code: err?.code || null,
+          message: err?.message,
+          ...(process.env.NODE_ENV !== 'production' ? { stack: err?.stack } : {}),
+        })
+      );
       return res.status(status).json({
         success: false,
         error: 'Something went wrong on the server. Please try again later.',

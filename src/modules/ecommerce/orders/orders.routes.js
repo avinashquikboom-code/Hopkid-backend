@@ -1,16 +1,37 @@
 const express = require('express');
-const { crmPool } = require('../../../common/services/db.service');
 const { authenticate } = require('../../auth/authorization/authorize.middleware');
+const {
+  createOnlineOrder,
+  listOnlineOrders,
+  getOnlineOrderById,
+} = require('../../crm/online-orders/onlineOrders.service');
 
 const router = express.Router();
 router.use(authenticate);
 
-router.get('/', async (_req, res, next) => {
+router.get('/', async (req, res, next) => {
   try {
-    const r = await crmPool.query(
-      `SELECT * FROM "CrmInvoice" WHERE invoice_no LIKE 'ONL%' OR payment_mode = 'ONLINE' ORDER BY id DESC LIMIT 100`
-    );
-    return res.json({ success: true, items: r.rows });
+    const data = await listOnlineOrders({ query: req.query, user: req.user, enforceBranchIsolation: false });
+    return res.json({ success: true, ...data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/', async (req, res, next) => {
+  try {
+    const result = await createOnlineOrder(req.body || {}, { actor: req.user, requestId: req.requestId });
+    return res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/:id', async (req, res, next) => {
+  try {
+    const data = await getOnlineOrderById(req.params.id, { user: req.user, enforceBranchIsolation: false });
+    if (!data) return res.status(404).json({ success: false, error: 'Order not found' });
+    return res.json({ success: true, ...data });
   } catch (err) {
     return next(err);
   }

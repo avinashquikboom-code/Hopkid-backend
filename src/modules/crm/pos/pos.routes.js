@@ -3,6 +3,12 @@ const { crmPool } = require('../config/crmDatabase');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const { listEligibleSalesmen, validateEligibleSalesman } = require('../employees/employees.service');
 const { buildInvoicePdfBuffer } = require('./invoicePdf');
+const {
+  listOnlineOrders,
+  getOnlineOrderById,
+  updateOrderStatus,
+  assignDeliveryAgent,
+} = require('../online-orders/onlineOrders.service');
 
 const router = express.Router();
 router.use(authenticateCrm);
@@ -562,6 +568,90 @@ router.get('/exchanges', requireCrmPermission('pos', 'canView'), async (_req, re
   try {
     const r = await crmPool.query(`SELECT * FROM "CrmMasterRecord" WHERE collection = 'exchanges' ORDER BY id DESC`);
     return res.json({ items: r.rows.map((x) => ({ id: x.id, code: x.code, name: x.name, ...(x.data || {}) })) });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// Branch-isolated POS Incoming Online Orders
+router.get('/online-orders', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
+  try {
+    const effectiveUser = {
+      ...req.crmUser,
+      branchId: req.crmUser?.branchId || (req.query.branchId ? Number(req.query.branchId) : null),
+    };
+    const data = await listOnlineOrders({
+      query: req.query,
+      user: effectiveUser,
+      enforceBranchIsolation: true,
+    });
+    return res.json({ success: true, ...data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.get('/online-orders/:id', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
+  try {
+    const effectiveUser = {
+      ...req.crmUser,
+      branchId: req.crmUser?.branchId || (req.query.branchId ? Number(req.query.branchId) : null),
+    };
+    const data = await getOnlineOrderById(req.params.id, {
+      user: effectiveUser,
+      enforceBranchIsolation: true,
+    });
+    if (!data) return res.status(404).json({ success: false, error: 'Online order not found' });
+    return res.json({ success: true, ...data });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.patch('/online-orders/:id/status', requireCrmPermission('pos', 'canEdit'), async (req, res, next) => {
+  try {
+    const effectiveUser = {
+      ...req.crmUser,
+      branchId: req.crmUser?.branchId || (req.body?.branchId ? Number(req.body.branchId) : null),
+    };
+    const result = await updateOrderStatus(
+      req.params.id,
+      { status: req.body?.status, reason: req.body?.reason || null },
+      { actor: effectiveUser, requestId: req.requestId, enforceBranchIsolation: true }
+    );
+    await recordCrmAudit({
+      req,
+      actor: req.crmUser,
+      action: 'POS_ORDER_STATUS',
+      module: 'POS',
+      entityType: 'OnlineOrder',
+      entityId: result.order.id,
+      description: `POS updated order ${result.order.order_no} to ${result.order.order_status}`,
+      newValues: { order_status: result.order.order_status, reason: req.body?.reason || null },
+    });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/online-orders/:id/handover', requireCrmPermission('pos', 'canEdit'), async (req, res, next) => {
+  try {
+    const result = await assignDeliveryAgent(
+      req.params.id,
+      { agentId: req.body?.agentId ?? null, agentName: req.body?.agentName || 'Delivery Agent' },
+      { actor: req.crmUser, requestId: req.requestId }
+    );
+    await recordCrmAudit({
+      req,
+      actor: req.crmUser,
+      action: 'POS_HANDOVER',
+      module: 'POS',
+      entityType: 'OnlineOrder',
+      entityId: result.order.id,
+      description: `Handed over ${result.order.order_no} to ${result.order.delivery_agent_name}`,
+    });
+    return res.json({ success: true, ...result });
   } catch (err) {
     return next(err);
   }
