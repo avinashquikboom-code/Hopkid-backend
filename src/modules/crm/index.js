@@ -8,6 +8,7 @@ const barcodeRoutes = require('./barcode/barcode.routes');
 const productsRoutes = require('./products/products.routes');
 const contactsRoutes = require('./contacts/contacts.routes');
 const posRoutes = require('./pos/pos.routes');
+const employeesRoutes = require('./employees/employees.routes');
 const activityLogRoutes = require('./activity-logs/activityLog.routes');
 const operationsRoutes = require('./operations/operations.routes');
 
@@ -28,6 +29,7 @@ const createCrmRouter = () => {
   router.use('/contacts', contactsRoutes);
   router.use('/', contactsRoutes);
   router.use('/pos', posRoutes);
+  router.use('/employees', employeesRoutes);
   router.use('/activity-logs', activityLogRoutes);
   router.use('/', operationsRoutes);
 

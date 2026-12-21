@@ -12,9 +12,12 @@ const hrmPool = new Pool({
   connectionTimeoutMillis: 10000,
 });
 
+const CRM_OWNED_SQL = `e.source = 'HOPKID_CRM' AND e."employeeCode" NOT ILIKE 'SUPERADMIN%'`;
+
 const ELIGIBLE_SQL = `
   LOWER(COALESCE(e.status, '')) = 'active'
-  AND (u.id IS NULL OR u."isActive" = true)
+  AND e."employeeCode" NOT ILIKE 'SUPERADMIN%'
+  AND (u.id IS NULL OR (u."isActive" = true AND LOWER(COALESCE(u.role::text, '')) <> 'super_admin'))
   AND (
     LOWER(COALESCE(e.designation, '')) LIKE '%sales%'
     OR LOWER(COALESCE(e."employeeCode", '')) LIKE '%sales%'
@@ -118,7 +121,7 @@ async function validateEligibleSalesman(salesmanId, branchId) {
              e."branchId", e."storeId", e."officeId", u.role AS "userRole", u."isActive" AS "userActive"
       FROM "Employee" e
       LEFT JOIN "User" u ON u.id = e."userId"
-      WHERE e.id = $1 LIMIT 1
+      WHERE e.id = $1 AND e."employeeCode" NOT ILIKE 'SUPERADMIN%' LIMIT 1
     `,
     [id]
   );
@@ -169,7 +172,7 @@ async function listHrmEmployees({
   includeSalary = false,
 } = {}) {
   const params = [];
-  const clauses = ['1=1'];
+  const clauses = [CRM_OWNED_SQL];
   const normalizedStatus = String(status || 'ALL').toUpperCase();
   if (normalizedStatus === 'ACTIVE') clauses.push(`LOWER(COALESCE(e.status, '')) = 'active'`);
   else if (normalizedStatus === 'INACTIVE') clauses.push(`LOWER(COALESCE(e.status, '')) <> 'active'`);
@@ -221,7 +224,7 @@ async function listHrmEmployees({
       `,
       params
     ),
-    hrmPool.query(`SELECT DISTINCT designation FROM "Employee" WHERE designation IS NOT NULL AND TRIM(designation) <> '' ORDER BY designation ASC`),
+    hrmPool.query(`SELECT DISTINCT e.designation FROM "Employee" e WHERE ${CRM_OWNED_SQL} AND e.designation IS NOT NULL AND TRIM(e.designation) <> '' ORDER BY e.designation ASC`),
   ]);
 
   const total = Number(countRes.rows[0]?.total || 0);
@@ -246,7 +249,7 @@ async function getHrmEmployeeById(id, { includeSalary = false } = {}) {
       LEFT JOIN "Branch" b ON b.id = e."branchId"
       LEFT JOIN "Department" d ON d.id = e."departmentId"
       LEFT JOIN "SalaryStructure" s ON s."employeeId" = e.id
-      WHERE e.id = $1 LIMIT 1
+      WHERE e.id = $1 AND ${CRM_OWNED_SQL} LIMIT 1
     `,
     [numericId]
   );
@@ -424,6 +427,18 @@ async function updateHrmEmployee(id, payload, { includeSalary = true } = {}) {
   }
 }
 
+async function getHrmEmployeeStats() {
+  const res = await hrmPool.query(`
+    SELECT
+      COUNT(*)::int AS total,
+      COUNT(*) FILTER (WHERE LOWER(COALESCE(e.status, '')) = 'active')::int AS active,
+      COUNT(*) FILTER (WHERE LOWER(COALESCE(e.status, '')) <> 'active')::int AS inactive
+    FROM "Employee" e
+    WHERE ${CRM_OWNED_SQL}
+  `);
+  return res.rows[0] || { total: 0, active: 0, inactive: 0 };
+}
+
 async function setHrmEmployeeStatus(id, nextStatus, { includeSalary = false } = {}) {
   const numericId = Number(id);
   const existing = await getHrmEmployeeById(numericId, { includeSalary: true });
@@ -443,5 +458,6 @@ module.exports = {
   createHrmEmployee,
   updateHrmEmployee,
   setHrmEmployeeStatus,
+  getHrmEmployeeStats,
   previewNextEmployeeCode,
 };
