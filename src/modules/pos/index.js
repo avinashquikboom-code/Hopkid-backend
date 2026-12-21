@@ -12,15 +12,6 @@ const createPosRouter = () => {
   router.use('/', crmPosRoutes);
   router.use('/billing', crmPosRoutes);
 
-  router.get('/invoices', authenticate, async (_req, res, next) => {
-    try {
-      const r = await crmPool.query(`SELECT * FROM "CrmInvoice" ORDER BY id DESC LIMIT 100`);
-      return res.json({ success: true, items: r.rows });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
   router.get('/payments', authenticate, async (_req, res, next) => {
     try {
       const r = await crmPool.query(`SELECT * FROM "CrmPayment" ORDER BY id DESC LIMIT 100`);
