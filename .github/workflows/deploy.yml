@@ -1,0 +1,103 @@
+name: Build & Deploy Backend (ECR → server)
+
+# Auto-deploy on every push to main. Also runnable from the Actions tab.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-hopkid-backend
+  cancel-in-progress: false   # a cancelled deploy can leave the container stopped
+
+# Secrets (Settings → Secrets and variables → Actions):
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY  ECR push user, account 211107604014 (ap-south-1)
+#   EC2_HOST, EC2_USER, EC2_SSH_KEY           shared server and its restricted deploy key
+# Runtime secrets (DATABASE_URL, JWT_*, ...) live in /var/www/hopkid/.env on the server, never in GitHub.
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: hopkid-backend
+  DEPLOY_DIR: /var/www/hopkid          # must match DEPLOY_DIR in the server's config.sh
+  CONTAINER: hopkid_backend
+
+jobs:
+  build-and-deploy:
+    name: Build image, push to ECR, deploy to server
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag and push image
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY"
+          docker build \
+            --platform linux/amd64 \
+            -f Dockerfile.deploy \
+            -t "$IMAGE_URI:$IMAGE_TAG" \
+            -t "$IMAGE_URI:latest" \
+            .
+          docker push "$IMAGE_URI:$IMAGE_TAG"
+          docker push "$IMAGE_URI:latest"
+          echo "image=$IMAGE_URI:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Add SSH key
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      # Pin the new registry and image tag in the server's config.sh, then run
+      # backend.sh. The job fails if the container does not become healthy.
+      - name: Pin image and deploy
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes "${EC2_USER}@${EC2_HOST}" \
+            bash -s -- "${DEPLOY_DIR}" "${ECR_REGISTRY}" "${IMAGE_TAG}" "${CONTAINER}" <<'REMOTE'
+          set -euo pipefail
+          DEPLOY_DIR="$1"; REGISTRY="$2"; TAG="$3"; CONTAINER="$4"
+          cd "$DEPLOY_DIR"
+          chmod +x ./*.sh
+          sed -i "s|^export ECR_REGISTRY=.*|export ECR_REGISTRY=\"${REGISTRY}\"|" config.sh
+          sed -i "s|^export API_IMAGE_TAG=.*|export API_IMAGE_TAG=\"${TAG}\"|" config.sh
+          ./backend.sh
+          for i in $(seq 1 30); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' "$CONTAINER" 2>/dev/null || echo none)
+            if [ "$s" = healthy ]; then echo "$CONTAINER is healthy"; exit 0; fi
+            sleep 5
+          done
+          echo "$CONTAINER did not become healthy" >&2
+          docker logs --tail 60 "$CONTAINER" || true
+          exit 1
+          REMOTE
+
+      - name: Deploy summary
+        if: always()
+        run: |
+          echo "### Backend deploy" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Image: \`${{ steps.build-image.outputs.image }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: \`${GITHUB_SHA::12}\`" >> "$GITHUB_STEP_SUMMARY"
