@@ -11,6 +11,7 @@ const id = (req) => idOf(req.params.id, 'order ID');
 router.use(auditChanges('Orders'));
 
 router.get('/', can('orders.view'), handle(async (req, res) => okPage(res, await orders.list(req.query))));
+router.get('/branches', can('orders.view'), handle(async (_req, res) => ok(res, await orders.listAssignableBranches())));
 router.get('/stats', can('orders.view'), handle(async (req, res) => ok(res, await orders.stats(req.query))));
 router.get('/export', can('orders.export'), handle(async (req, res) =>
   sendCsv(res, 'orders', [
@@ -20,6 +21,8 @@ router.get('/export', can('orders.export'), handle(async (req, res) =>
   ], await orders.exportRows(req.query))));
 router.get('/:id', can('orders.view'), handle(async (req, res) => ok(res, await orders.get(id(req)))));
 router.get('/:id/invoice', can('orders.view'), handle(async (req, res) => ok(res, await orders.invoice(id(req)))));
+router.patch('/:id/assign-store', can('orders.update'), handle(async (req, res) =>
+  ok(res, await orders.assignStore(id(req), req.body, { actor: req.admin, requestId: req.requestId }), { message: 'Order assigned to store' })));
 router.patch('/:id/status', can('orders.update'), handle(async (req, res) =>
   ok(res, await orders.updateStatus(id(req), req.body, { actor: req.admin, requestId: req.requestId }))));
 
