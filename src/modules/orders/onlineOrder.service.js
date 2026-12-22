@@ -336,7 +336,7 @@ async function releaseReservation(tx, order, actor) {
 }
 
 async function assignStep(tx, order, { branchId, reason, force, actor, requestId }) {
-  if (CLOSED.includes(order.order_status) || order.order_status === 'DISPATCHED') {
+  if (CLOSED.includes(order.order_status)) {
     throw badRequest(`Cannot assign store when order status is ${order.order_status}`);
   }
   const branch = await tx.crmBranch.findUnique({ where: { id: branchId } });
@@ -352,13 +352,15 @@ async function assignStep(tx, order, { branchId, reason, force, actor, requestId
 
   const isMove = Boolean(order.assigned_branch_id) && order.assigned_branch_id !== branch.id;
   let reserved = order.stock_reserved;
-  if (reserved && holdingBranchId(order) !== branch.id) {
-    await releaseReservation(tx, order, actor);
-    reserved = false;
-  }
-  if (!reserved && stockCheck.canReserve) {
-    await stock.reserveStock(tx, { lines: stockLines(order), branch, info: stockInfo(order, actor) });
-    reserved = true;
+  if (!order.stock_deducted) {
+    if (reserved && holdingBranchId(order) !== branch.id) {
+      await releaseReservation(tx, order, actor);
+      reserved = false;
+    }
+    if (!reserved && stockCheck.canReserve) {
+      await stock.reserveStock(tx, { lines: stockLines(order), branch, info: stockInfo(order, actor) });
+      reserved = true;
+    }
   }
 
   const updated = await tx.onlineOrder.update({
