@@ -4,6 +4,7 @@
  *
  *   const input = parseFields(req.body, { name: f.string({ required: true }), price: f.number({ min: 0 }) });
  *
+ * A blank value gets the default of its field, because forms send '' for what was left empty.
  * With { partial: true } (updates) required fields may be left out, but not blanked.
  */
 const { badRequest } = require('../http/errors');
@@ -91,7 +92,7 @@ function parseFields(body, schema, { partial = false } = {}) {
       if (type.required && (!partial || value !== undefined)) throw badRequest(type.message || `${labelOf(name)} is required.`);
       if (value !== undefined && type.nullable) out[name] = null;
       else if (value === '' && type.allowEmpty) out[name] = '';
-      else if (value === undefined && !partial && type.default !== undefined) out[name] = type.default;
+      else if (!partial && type.default !== undefined) out[name] = type.default;
       continue;
     }
     out[name] = type.convert(value, name);

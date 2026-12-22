@@ -52,3 +52,9 @@ test('fields are converted, limited and required', () => {
   assert.throws(() => parseFields({}, { qty: f.int({ required: true }) }), { statusCode: 400 });
   assert.throws(() => parseFields({ qty: 0 }, { qty: f.int({ min: 1 }) }), { statusCode: 400 });
 });
+
+test('a field left empty in a form gets its default', () => {
+  const schema = { name: f.string({ default: '' }), discount: f.number({ default: 0 }), notes: f.string({ nullable: true, default: 'x' }) };
+  assert.deepEqual(parseFields({ name: '', discount: '', notes: '' }, schema), { name: '', discount: 0, notes: null });
+  assert.deepEqual(parseFields({ name: '' }, schema, { partial: true }), {}, 'an update changes nothing by itself');
+});
