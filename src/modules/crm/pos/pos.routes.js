@@ -204,8 +204,8 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
   const { crmTransaction } = require('../../../database');
   const { badRequest } = require('../../../common/http/errors');
   const actor = atBranch(req, req.body?.branchId);
-  const mode = String(req.body?.payment_mode || req.body?.paymentMode || 'CASH').trim().toUpperCase();
-  if (!['CASH', 'UPI', 'CARD'].includes(mode)) throw badRequest('Payment mode must be CASH, UPI, or CARD.');
+  const mode = String(req.body?.payment_mode || req.body?.paymentMode || 'ONLINE').trim().toUpperCase();
+  if (!['ONLINE', 'CASH', 'UPI', 'CARD'].includes(mode)) throw badRequest('Payment mode must be ONLINE, CASH, UPI, or CARD.');
 
   const result = await crmTransaction(async (tx) => {
     const order = await onlineOrders.lockOrder(tx, req.params.id);
