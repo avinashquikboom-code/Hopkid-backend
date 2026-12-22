@@ -222,6 +222,17 @@ async function computeSummary(tx, register) {
   for (const log of cashLogs) {
     if (log.type === 'CASH_IN') addedCashP += Math.max(0, toPaise(log.amount));
     else if (log.type === 'CASH_OUT') withdrawalP += Math.max(0, toPaise(log.amount));
+    else if (log.type === 'ECOMMERCE_PAYMENT') {
+      // Online order payments collected during this register session:
+      // counted in Ecommerce Payment and Total Sales, NEVER in physical Cash in Drawer unless paid in CASH.
+      const amtP = Math.max(0, toPaise(log.amount));
+      const meta = parseJsonSafe(log.notes);
+      ecommercePaymentP += amtP;
+      totalSalesP += amtP;
+      if (meta && String(meta.payment_mode || '').toUpperCase() === 'CASH') {
+        cashPaymentP += amtP;
+      }
+    }
     else if (log.type === 'TEMP_CLOSE' && !savedDraft) savedDraft = parseJsonSafe(log.notes);
   }
 
