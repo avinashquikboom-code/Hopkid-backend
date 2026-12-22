@@ -81,7 +81,7 @@ const stepsTo = (storedStatus, shopTarget) => {
   return STEPS.slice(from + 1, STEPS.indexOf(STEP_TARGET[shopTarget]) + 1);
 };
 
-const PAYMENT_STATUS_OF = { COD_PENDING: 'PENDING', PENDING: 'PENDING', DUE: 'PENDING', PAID: 'PAID', FAILED: 'FAILED', REFUNDED: 'REFUNDED', PARTIALLY_REFUNDED: 'PAID' };
+const PAYMENT_STATUS_OF = { COD_PENDING: 'PENDING', PENDING: 'PENDING', DUE: 'PENDING', PARTIAL: 'PARTIAL', PAID: 'PAID', FAILED: 'FAILED', REFUNDED: 'REFUNDED', PARTIALLY_REFUNDED: 'PAID' };
 const shopPaymentStatus = (order) => PAYMENT_STATUS_OF[String(order.payment_status).toUpperCase()] || 'PENDING';
 const paymentStatusWhere = (status) => ({
   payment_status: { in: Object.keys(PAYMENT_STATUS_OF).filter((k) => PAYMENT_STATUS_OF[k] === status) },
