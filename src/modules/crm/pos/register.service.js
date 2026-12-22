@@ -4,6 +4,7 @@ const { badRequest, conflict, notFound } = require('../../../common/http/errors'
 const { money } = require('../../../common/utils/documentNumber');
 const { f, parseFields } = require('../../../common/validators/fields');
 const { resolveBranch } = require('../../inventory/stock.service');
+const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 
 const inBranch = (branch) => ({ OR: [{ branch_id: branch.id }, { branch_id: null, branch_name: branch.name }] });
 const openRegister = (tx, branch) => tx.crmPosRegister.findFirst({ where: { status: 'OPEN', ...inBranch(branch) }, orderBy: { id: 'desc' } });
@@ -46,16 +47,43 @@ async function findOpen(branchId) {
 
 const open = (body, user) =>
   crmTransaction(async (tx) => {
-    const input = parseFields(body, { register_name: f.string({ max: 80, default: 'Main Till' }), branch_id: f.int({ min: 1 }), branch_name: f.string({ max: 150 }), opening_cash: f.number({ min: 0, default: 0 }) });
-    const named = !input.branch_id && input.branch_name ? await tx.crmBranch.findFirst({ where: { name: { equals: input.branch_name, mode: 'insensitive' } } }) : null;
-    const branch = named || (await resolveBranch(tx, input.branch_id || user.branchId));
+    const input = parseFields(body, {
+      register_name: f.string({ max: 80, default: 'Main Till' }),
+      branch_id: f.int({ min: 1 }),
+      branch_name: f.string({ max: 150 }),
+      opening_cash: f.number({ required: true, min: 0 }),
+      remarks: f.string({ max: 500, nullable: true }),
+      notes: f.string({ max: 500, nullable: true }),
+    });
+    const unrestricted = isUnrestrictedAdmin(user);
+    const trustedBranchId = !unrestricted && user?.branchId ? Number(user.branchId) : input.branch_id || user?.branchId;
+    const named = unrestricted && !input.branch_id && input.branch_name
+      ? await tx.crmBranch.findFirst({ where: { name: { equals: input.branch_name, mode: 'insensitive' } } })
+      : null;
+    const branch = named || (await resolveBranch(tx, trustedBranchId));
     await tx.$queryRaw`SELECT id FROM "CrmBranch" WHERE id = ${branch.id} FOR UPDATE`;
     if (await openRegister(tx, branch)) throw conflict(`${branch.name} already has an open register. Close it first.`);
-    return tx.crmPosRegister.create({
+    const openingCash = money(input.opening_cash);
+    const remarks = String(input.remarks ?? input.notes ?? '').trim() || null;
+    const created = await tx.crmPosRegister.create({
       data: {
-        register_name: input.register_name, branch_id: branch.id, branch_name: branch.name, opened_by: user.name, opening_cash: input.opening_cash, expected_cash: input.opening_cash,
+        register_name: input.register_name,
+        branch_id: branch.id,
+        branch_name: branch.name,
+        opened_by: user.name,
+        opening_cash: openingCash,
+        expected_cash: openingCash,
       },
     });
+    await tx.crmCashControlLog.create({
+      data: {
+        register_id: created.id,
+        type: 'OPENING_CASH',
+        amount: openingCash,
+        notes: remarks,
+      },
+    });
+    return created;
   });
 
 async function lockOpen(tx, id) {

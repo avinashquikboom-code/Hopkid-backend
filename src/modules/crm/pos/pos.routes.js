@@ -30,7 +30,9 @@ router.get('/salesmen', can('canView'), handle(async (req, res) => {
 }));
 
 const start = handle(async (req, res) => {
-  const branchId = Number(req.query.branchId) || null;
+  const branchId = !onlineOrders.isUnrestrictedAdmin(req.crmUser) && req.crmUser.branchId
+    ? Number(req.crmUser.branchId)
+    : Number(req.query.branchId) || req.crmUser.branchId || null;
   const [salesmen, branches, register, charges, settings] = await Promise.all([
     listEligibleSalesmen({ branchId }),
     crm.crmBranch.findMany({ where: { active: 1 }, orderBy: [{ is_default: 'desc' }, { id: 'asc' }] }),
