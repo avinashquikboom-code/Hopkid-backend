@@ -104,4 +104,57 @@ async function logout(req, accessToken) {
   await audit(req, { user: session.user, action: 'LOGOUT', description: `${session.user.name} signed out of CRM` });
 }
 
-module.exports = { login, refresh, logout, listBranches };
+async function changePassword(req) {
+  const userId = Number(req.crmUser?.id);
+  if (!Number.isInteger(userId) || userId <= 0) throw unauthorized('Authentication required');
+
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  const newPassword = String(req.body?.newPassword ?? '');
+
+  if (!currentPassword.trim()) throw badRequest('Current password is required.');
+  if (!newPassword.trim()) throw badRequest('New password is required.');
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    throw badRequest('New password must be between 8 and 128 characters long.');
+  }
+  if (!/[A-Z]/.test(newPassword) || !/[a-z]/.test(newPassword) || !/[0-9]/.test(newPassword) || !/[^A-Za-z0-9]/.test(newPassword)) {
+    throw badRequest('New password must include uppercase, lowercase, a number, and a special character.');
+  }
+  if (currentPassword === newPassword) {
+    throw badRequest('New password must be different from your current password.');
+  }
+
+  const user = await crm.crmUser.findUnique({ where: { id: userId }, include: WITH_ROLE });
+  if (!user || !user.active) throw unauthorized('Account inactive or not found');
+
+  const matches = await bcrypt.compare(currentPassword, user.passwordHash);
+  if (!matches) {
+    await audit(req, {
+      user,
+      action: 'PASSWORD_CHANGE_FAILURE',
+      status: 'FAILURE',
+      description: `${user.name} submitted an incorrect current password`,
+    });
+    throw unauthorized('Current password is incorrect.');
+  }
+
+  const nextHash = await bcrypt.hash(newPassword, 12);
+  await crmTransaction(async (tx) => {
+    await tx.crmUser.update({ where: { id: user.id }, data: { passwordHash: nextHash } });
+    // Revoke all active sessions and refresh tokens for this user so re-login is required.
+    await tx.crmSession.updateMany({
+      where: { userId: user.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+  });
+
+  await audit(req, {
+    user,
+    action: 'PASSWORD_CHANGED',
+    status: 'SUCCESS',
+    description: `${user.name} changed their CRM password and revoked active sessions`,
+  });
+
+  return { message: 'Password updated successfully.', requireRelogin: true };
+}
+
+module.exports = { login, refresh, logout, changePassword, listBranches };
