@@ -116,9 +116,6 @@ async function changePassword(req) {
   if (newPassword.length < 8 || newPassword.length > 128) {
     throw badRequest('New password must be between 8 and 128 characters long.');
   }
-  if (!/[A-Z]/.test(newPassword) || !/[a-z]/.test(newPassword) || !/[0-9]/.test(newPassword) || !/[^A-Za-z0-9]/.test(newPassword)) {
-    throw badRequest('New password must include uppercase, lowercase, a number, and a special character.');
-  }
   if (currentPassword === newPassword) {
     throw badRequest('New password must be different from your current password.');
   }
