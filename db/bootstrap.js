@@ -6,12 +6,20 @@ const bcrypt = require('bcryptjs');
 
 const MIN_PASSWORD_LENGTH = 8;
 
-function readCredentials(prefix) {
+/**
+ * The account from the environment, or null with a warning when it can't be used. A wrong
+ * value must not stop a deploy: the account is created by the next run after it is corrected.
+ */
+function readCredentials(prefix, panel, log) {
   const email = String(process.env[`${prefix}_EMAIL`] || '').trim().toLowerCase();
   const password = String(process.env[`${prefix}_PASSWORD`] || '');
-  if (!email || !password) return null;
+  if (!email || !password) {
+    log(`WARNING no ${panel} users yet; set ${prefix}_EMAIL and ${prefix}_PASSWORD to create the first Super Admin`);
+    return null;
+  }
   if (password.length < MIN_PASSWORD_LENGTH) {
-    throw new Error(`${prefix}_PASSWORD must be at least ${MIN_PASSWORD_LENGTH} characters`);
+    log(`WARNING no ${panel} Super Admin was created: ${prefix}_PASSWORD must be at least ${MIN_PASSWORD_LENGTH} characters`);
+    return null;
   }
   return { email, password };
 }
@@ -31,11 +39,8 @@ async function bootstrapCrmAdmin(client, log) {
   const { rows } = await client.query('SELECT count(*)::int AS n FROM public."CrmUser"');
   if (rows[0].n > 0) return;
 
-  const credentials = readCredentials('CRM_ADMIN');
-  if (!credentials) {
-    log('crm: WARNING no CRM users yet; set CRM_ADMIN_EMAIL and CRM_ADMIN_PASSWORD to create the first Super Admin');
-    return;
-  }
+  const credentials = readCredentials('CRM_ADMIN', 'CRM', log);
+  if (!credentials) return;
   const passwordHash = await bcrypt.hash(credentials.password, 10);
 
   await inTransaction(client, 'crm admin bootstrap', async () => {
@@ -70,11 +75,8 @@ async function bootstrapEcommerceAdmin(client, log) {
   const { rows } = await client.query('SELECT count(*)::int AS n FROM public."User"');
   if (rows[0].n > 0) return;
 
-  const credentials = readCredentials('ECOM_ADMIN');
-  if (!credentials) {
-    log('main: WARNING no ecommerce admin users yet; set ECOM_ADMIN_EMAIL and ECOM_ADMIN_PASSWORD to create the first Super Admin');
-    return;
-  }
+  const credentials = readCredentials('ECOM_ADMIN', 'ecommerce admin', log);
+  if (!credentials) return;
   const passwordHash = await bcrypt.hash(credentials.password, 10);
 
   await inTransaction(client, 'ecommerce admin bootstrap', async () => {
