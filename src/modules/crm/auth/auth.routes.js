@@ -29,4 +29,147 @@ router.post('/notifications/read-all', authenticateCrm, handle(async (req, res) 
   return res.json({ success: true, ok: true });
 }));
 
+// Public list of active stores enabled for POS Store Login (never returns password hashes)
+router.get('/stores', async (req, res, next) => {
+  try {
+    const search = String(req.query.search || '').trim();
+    const params = [];
+    const where = [`active = 1`, `pos_login_enabled = true`, `pos_password_hash IS NOT NULL`];
+    if (search) {
+      params.push(`%${search}%`);
+      where.push(`(name ILIKE $${params.length} OR code ILIKE $${params.length} OR COALESCE(city, '') ILIKE $${params.length})`);
+    }
+    const r = await crmPool.query(
+      `SELECT id, code, name, city, type FROM "CrmBranch" WHERE ${where.join(' AND ')} ORDER BY is_default DESC, name ASC LIMIT 100`,
+      params
+    );
+    return res.json({ success: true, stores: r.rows });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+// POS Store Login using canonical Branch ID + store password
+router.post('/store-login', async (req, res, next) => {
+  try {
+    const branchId = Number(req.body?.branchId ?? req.body?.storeId);
+    const password = String(req.body?.password || '');
+    if (!Number.isInteger(branchId) || branchId <= 0 || !password) {
+      return res.status(400).json({ success: false, error: 'Please select a store and enter its password.' });
+    }
+
+    const brRes = await crmPool.query(`SELECT * FROM "CrmBranch" WHERE id = $1 LIMIT 1`, [branchId]);
+    const branch = brRes.rows[0];
+    if (!branch) {
+      return res.status(401).json({ success: false, error: 'Invalid store credentials.' });
+    }
+    if (branch.active !== 1) {
+      return res.status(403).json({ success: false, error: 'This store is currently inactive. Contact administrator.' });
+    }
+    if (!branch.pos_login_enabled || !branch.pos_password_hash) {
+      return res.status(403).json({ success: false, error: 'POS Store Login is not enabled for this store.' });
+    }
+    if (branch.pos_locked_until && new Date(branch.pos_locked_until) > new Date()) {
+      return res.status(429).json({ success: false, error: 'Account temporarily locked due to failed attempts. Try again later.' });
+    }
+
+    const valid = await bcrypt.compare(password, branch.pos_password_hash);
+    if (!valid) {
+      const nextAttempts = Number(branch.pos_failed_attempts || 0) + 1;
+      const lockUntil = nextAttempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
+      await crmPool.query(
+        `UPDATE "CrmBranch" SET pos_failed_attempts = $1, pos_locked_until = $2, "updatedAt" = NOW() WHERE id = $3`,
+        [nextAttempts, lockUntil, branch.id]
+      );
+      await recordCrmAudit({
+        req, action: 'LOGIN_FAILURE', module: 'POS_STORE_AUTH', entityType: 'CrmBranch', entityId: branch.id,
+        description: `Failed POS store login for ${branch.name} (${branch.code})`, status: 'FAILURE',
+      });
+      return res.status(401).json({ success: false, error: 'Invalid store password. Please try again.' });
+    }
+
+    // Ensure canonical shadow CrmUser linked strictly to this branchId
+    const storeUsername = `store:${branch.code.toLowerCase()}`;
+    const roleRes = await crmPool.query(`SELECT id, name, permissions FROM "CrmRole" WHERE name ILIKE '%cashier%' OR name ILIKE '%staff%' ORDER BY id ASC LIMIT 1`);
+    let roleRow = roleRes.rows[0];
+    if (!roleRow) {
+      const fallbackRole = await crmPool.query(`SELECT id, name, permissions FROM "CrmRole" ORDER BY id ASC LIMIT 1`);
+      roleRow = fallbackRole.rows[0];
+    }
+
+    const posPermissions = {
+      ...(roleRow?.permissions || {}),
+      pos: { canView: true, canCreate: true, canEdit: true, canDelete: false },
+      sales: { canView: true, canCreate: true, canEdit: false, canDelete: false },
+      inventory: { canView: true, canCreate: false, canEdit: false, canDelete: false },
+    };
+
+    const userUpsert = await crmPool.query(
+      `
+        INSERT INTO "CrmUser" (username, name, email, "passwordHash", "roleId", "branchId", "warehouseAccess", active, "createdAt", "updatedAt")
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 1, NOW(), NOW())
+        ON CONFLICT (username) DO UPDATE
+        SET name = EXCLUDED.name, "branchId" = EXCLUDED."branchId", active = 1, "updatedAt" = NOW()
+        RETURNING id, username, name, email, "roleId", "branchId", "warehouseAccess", active
+      `,
+      [
+        storeUsername,
+        `${branch.name} POS`,
+        branch.email || `${branch.code.toLowerCase()}@pos.hopkid.in`,
+        branch.pos_password_hash,
+        roleRow.id,
+        branch.id,
+        JSON.stringify([branch.id]),
+      ]
+    );
+    const storeUser = {
+      ...userUpsert.rows[0],
+      roleName: 'Store POS',
+      rolePermissions: posPermissions,
+    };
+
+    const sessionId = crypto.randomUUID();
+    const token = signCrmAccessToken(storeUser, sessionId);
+    const refreshToken = signCrmRefreshToken(storeUser, sessionId);
+    const reqMeta = extractRequestMeta(req);
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+    await crmPool.query(
+      `
+        INSERT INTO "CrmSession" (id, "userId", "refreshTokenHash", "deviceName", "ipAddress", "userAgent", "lastActivityAt", "expiresAt", "createdAt")
+        VALUES ($1, $2, $3, $4, $5, $6, NOW(), $7, NOW())
+      `,
+      [
+        sessionId,
+        storeUser.id,
+        hashToken(refreshToken),
+        `POS Store:${branch.code}:${branch.id}`,
+        reqMeta.ipAddress || null,
+        reqMeta.userAgent || null,
+        expiresAt,
+      ]
+    );
+    await crmPool.query(
+      `UPDATE "CrmBranch" SET pos_failed_attempts = 0, pos_locked_until = NULL, pos_last_login_at = NOW(), "updatedAt" = NOW() WHERE id = $1`,
+      [branch.id]
+    );
+
+    await recordCrmAudit({
+      req, actor: storeUser, action: 'LOGIN_SUCCESS', module: 'POS_STORE_AUTH', entityType: 'CrmBranch', entityId: branch.id,
+      description: `POS Store Login succeeded for ${branch.name} (${branch.code})`, status: 'SUCCESS',
+    });
+
+    return res.json({
+      success: true,
+      token,
+      refreshToken,
+      user: formatUser(storeUser),
+      branches: [{ id: branch.id, code: branch.code, name: branch.name, type: branch.type, is_default: 1 }],
+      store: { id: branch.id, code: branch.code, name: branch.name, city: branch.city },
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
 module.exports = router;
