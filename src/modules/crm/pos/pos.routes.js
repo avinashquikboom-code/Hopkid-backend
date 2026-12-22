@@ -219,6 +219,27 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
     const totalP = Math.round((Number(order.grand_total) || 0) * 100);
     const paidP = Math.max(0, Math.round((Number(order.paid_amount) || 0) * 100));
     const dueP = Math.max(0, totalP - paidP);
+    const idempotencyKey = String(req.body?.idempotencyKey || req.headers?.['x-idempotency-key'] || '').trim().slice(0, 120) || null;
+    if (idempotencyKey) {
+      const prior = await tx.onlineOrderAssignmentHistory.findFirst({
+        where: { order_id: order.id, action: 'PAYMENT_COLLECTED', request_id: idempotencyKey },
+      });
+      if (prior) {
+        return {
+          duplicate: true,
+          order,
+          paymentSummary: {
+            payment_mode: String(order.payment_mode || mode).toUpperCase(),
+            payment_status: String(order.payment_status || 'PAID').toUpperCase(),
+            is_already_paid: dueP <= 0 || String(order.payment_status || '').toUpperCase() === 'PAID',
+            grand_total: totalP / 100,
+            paid_amount: paidP / 100,
+            due_amount: dueP / 100,
+            payment_txn_id: order.payment_txn_id || null,
+          },
+        };
+      }
+    }
     if (dueP <= 0 || String(order.payment_status || '').toUpperCase() === 'PAID') {
       throw conflict(`Order ${order.order_no} is already fully paid.`);
     }
@@ -233,6 +254,9 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
     const nextPaidP = paidP + amtP;
     const nextDueP = totalP - nextPaidP;
     const nextPaymentStatus = nextDueP <= 0 ? 'PAID' : 'PARTIAL';
+    const txnRef = String(req.body?.paymentTxnId || req.body?.referenceNo || '').trim().slice(0, 120)
+      || order.payment_txn_id
+      || `POS-${order.order_no}-${Date.now().toString(36).toUpperCase()}`;
 
     const updated = await tx.onlineOrder.update({
       where: { id: order.id },
@@ -240,6 +264,7 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
         paid_amount: nextPaidP / 100,
         payment_status: nextPaymentStatus,
         payment_mode: mode,
+        payment_txn_id: txnRef,
       },
     });
     if (mode === 'CASH') {
@@ -257,11 +282,19 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
     await onlineOrders.recordHistory(tx, order, {
       action: 'PAYMENT_COLLECTED',
       newStatus: order.order_status, // Keep order status separate from payment status.
-      reason: `Collected ₹${(amtP / 100).toFixed(2)} via ${mode} (payment status: ${nextPaymentStatus})`,
+      reason: `Collected ₹${(amtP / 100).toFixed(2)} via ${mode} · Ref: ${txnRef} (payment status: ${nextPaymentStatus})`,
       actor,
-      requestId: req.requestId,
+      requestId: idempotencyKey || req.requestId,
+    });
+    await tx.crmNotification.create({
+      data: {
+        title: `Online Payment ${nextPaymentStatus}: ${order.order_no}`,
+        message: `₹${(amtP / 100).toFixed(2)} confirmed via ${mode} (Ref: ${txnRef}). Outstanding: ₹${(nextDueP / 100).toFixed(2)}.`,
+        type: 'ONLINE_ORDER_PAYMENT',
+      },
     });
     return {
+      duplicate: false,
       order: updated,
       paymentSummary: {
         payment_mode: mode,
@@ -270,7 +303,7 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
         grand_total: totalP / 100,
         paid_amount: nextPaidP / 100,
         due_amount: nextDueP / 100,
-        payment_txn_id: updated.payment_txn_id || null,
+        payment_txn_id: txnRef,
       },
     };
   });
