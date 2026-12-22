@@ -12,7 +12,8 @@ const { listItems, flatten, findOr404 } = require('../shared/records');
 const { checkout } = require('./checkout.service');
 const { checkStoreCoupon } = require('./storeCoupon.service');
 const invoices = require('./invoice.service');
-const { router: invoicesRouter, listInvoices } = require('./invoices.routes');
+const { router: invoicesRouter } = require('./invoices.routes');
+const { listCombinedPosOrders } = require('./posOrders.service');
 const registers = require('./register.service');
 
 const router = express.Router();
@@ -84,7 +85,11 @@ router.get('/credit-notes', can('canView'), handle(async (req, res) =>
 // Bills ---------------------------------------------------------------------------------------
 
 router.use('/invoices', invoicesRouter);
-router.get('/orders', can('canView'), listInvoices);
+router.get('/orders', can('canView'), handle(async (req, res) =>
+  res.json({
+    success: true,
+    ...(await listCombinedPosOrders({ query: req.query, user: req.crmUser, requestId: req.requestId || req.headers?.['x-request-id'] || null })),
+  })));
 router.get('/exchanges', can('canView'), handle(async (req, res) => res.json(await listItems(crm.crmMasterRecord, req.query, { where: { collection: 'exchanges' }, map: flatten }))));
 
 // Registers -----------------------------------------------------------------------------------
