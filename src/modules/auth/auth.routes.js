@@ -3,6 +3,7 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const env = require('../../config/env');
+const { pool: mainPool } = require('../../config/database');
 const { crmPool } = require('../crm/config/crmDatabase');
 const {
   signCrmAccessToken,
@@ -372,6 +373,79 @@ router.post('/admin/login', async (req, res, next) => {
       });
     }
 
+    // 1. Check Ecommerce Admin "User" table in main database first (e.g. admin@hopkid.com, admin@hopkid.in)
+    const ecomRes = await mainPool
+      .query(
+        `
+          SELECT u.id, u.email, u.phone, u."passwordHash", u."fullName", u."isActive", r.name AS "roleName"
+          FROM "User" u
+          JOIN "Role" r ON r.id = u."roleId"
+          WHERE u."deletedAt" IS NULL
+            AND (LOWER(u.email) = $1 OR COALESCE(u.phone, '') = $1)
+          LIMIT 1
+        `,
+        [identifier]
+      )
+      .catch(() => ({ rows: [] }));
+
+    const ecomUser = ecomRes.rows[0];
+    if (ecomUser) {
+      if (!ecomUser.isActive) {
+        return res.status(403).json({
+          success: false,
+          message: 'Your account is inactive. Please contact your administrator.',
+        });
+      }
+      const validEcom = await bcrypt.compare(password, ecomUser.passwordHash);
+      if (!validEcom) {
+        return res.status(401).json({ success: false, message: 'Invalid username/email or password.' });
+      }
+
+      const normalizedRole =
+        String(ecomUser.roleName || '').toLowerCase().includes('super admin')
+          ? 'SUPER_ADMIN'
+          : String(ecomUser.roleName || 'ADMIN').toUpperCase().replace(/\s+/g, '_');
+
+      const sessionId = crypto.randomUUID();
+      const accessToken = jwt.sign(
+        {
+          sub: ecomUser.id,
+          email: ecomUser.email,
+          role: normalizedRole,
+          domain: 'ECOM_ADMIN',
+          sid: sessionId,
+        },
+        env.jwtSecret,
+        { expiresIn: env.jwtExpiresIn || '1d' }
+      );
+      const refreshToken = jwt.sign(
+        { sub: ecomUser.id, domain: 'ECOM_ADMIN', sid: sessionId, jti: crypto.randomUUID() },
+        CUSTOMER_REFRESH_SECRET,
+        { expiresIn: '7d' }
+      );
+
+      await mainPool
+        .query(`UPDATE "User" SET "lastLoginAt" = NOW(), "updatedAt" = NOW() WHERE id = $1`, [ecomUser.id])
+        .catch(() => {});
+
+      return res.json({
+        success: true,
+        message: 'Login successful',
+        data: {
+          accessToken,
+          refreshToken,
+          user: {
+            id: String(ecomUser.id),
+            email: ecomUser.email,
+            fullName: ecomUser.fullName,
+            role: normalizedRole,
+            permissions: [],
+          },
+        },
+      });
+    }
+
+    // 2. Fall back to CRM Admin "CrmUser" table (e.g. admin@hopkidcrm.com)
     const userRes = await crmPool.query(
       `
         SELECT u.*, r.name AS "roleName", r.permissions AS "rolePermissions"
