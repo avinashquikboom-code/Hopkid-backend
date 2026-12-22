@@ -1,16 +1,65 @@
-/** Cash registers: opening, closing and cash put in or taken out. */
+/** Cash registers: opening, summary, temporary close, closing and cash put in or taken out. */
 const { crm, crmPool, crmTransaction } = require('../../../database');
-const { badRequest, conflict, notFound } = require('../../../common/http/errors');
+const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
 const { money } = require('../../../common/utils/documentNumber');
 const { f, parseFields } = require('../../../common/validators/fields');
 const { resolveBranch } = require('../../inventory/stock.service');
 const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 
+const DENOMINATIONS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+
 const inBranch = (branch) => ({ OR: [{ branch_id: branch.id }, { branch_id: null, branch_name: branch.name }] });
 const openRegister = (tx, branch) => tx.crmPosRegister.findFirst({ where: { status: 'OPEN', ...inBranch(branch) }, orderBy: { id: 'desc' } });
 
-/** Sales per payment type of each register. */
+function assertRegisterBranchAccess(register, user) {
+  if (!user || isUnrestrictedAdmin(user)) return;
+  if (user.branchId && register.branch_id && Number(register.branch_id) !== Number(user.branchId)) {
+    throw forbidden('Not authorized to access or close a register from another branch.');
+  }
+}
+
+function normalizeDenominations(raw) {
+  const result = {};
+  let total = 0;
+  const input = raw && typeof raw === 'object' ? raw : {};
+  for (const d of DENOMINATIONS) {
+    const val = input[d] ?? input[String(d)] ?? 0;
+    const count = val === '' || val === null || val === undefined ? 0 : Number(val);
+    if (!Number.isInteger(count) || count < 0 || count > 1_000_000) {
+      throw badRequest(`Invalid note count for ₹${d}. Must be a non-negative whole number.`);
+    }
+    result[String(d)] = count;
+    total += d * count;
+  }
+  return { counts: result, total: money(total) };
+}
+
+function parseJsonSafe(text) {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+async function listActiveBanks(tx = crm) {
+  const rows = await tx.crmMasterRecord.findMany({
+    where: { collection: 'banks', active: 1 },
+    orderBy: [{ name: 'asc' }, { id: 'asc' }],
+  });
+  return rows.map((b) => ({
+    id: b.id,
+    name: b.name,
+    account_number: b.data?.account_number || b.data?.accountNumber || null,
+    ifsc: b.data?.ifsc || null,
+    current_balance: money(Number(b.data?.current_balance || 0)),
+  }));
+}
+
+/** Sales per payment type of each register (used by register list). */
 async function salesOf(ids) {
+  if (!ids.length) return new Map();
   const { rows } = await crmPool.query(
     `SELECT i.register_id AS id, UPPER(p->>'payment_mode') AS mode, SUM((p->>'amount')::float) AS amount
      FROM "CrmInvoice" i, jsonb_array_elements(COALESCE(i.adjustments->'payments', '[]')) p
@@ -34,8 +83,10 @@ async function present(registers) {
   }));
 }
 
-async function list(query = {}, take = 50) {
-  const where = Number(query.branchId) > 0 ? { OR: [{ branch_id: Number(query.branchId) }, { branch_id: null }] } : {};
+async function list(query = {}, take = 50, user = null) {
+  const unrestricted = !user || isUnrestrictedAdmin(user);
+  const branchId = !unrestricted && user?.branchId ? Number(user.branchId) : Number(query.branchId) || null;
+  const where = branchId > 0 ? { OR: [{ branch_id: branchId }, { branch_id: null }] } : {};
   return present(await crm.crmPosRegister.findMany({ where, orderBy: { id: 'desc' }, take }));
 }
 
@@ -43,6 +94,181 @@ async function findOpen(branchId) {
   if (!branchId) return (await list({}, 200)).find((r) => r.status === 'OPEN') || null;
   const register = await openRegister(crm, await resolveBranch(crm, branchId));
   return register ? (await present([register]))[0] : null;
+}
+
+/** Authoritative payment & cash calculation for a register session from real PostgreSQL records. */
+async function computeSummary(tx, register) {
+  const since = register.opened_at;
+  const until = register.closed_at || new Date();
+  const branchId = register.branch_id;
+
+  const [invoices, cashLogs, expenses, payments] = await Promise.all([
+    tx.crmInvoice.findMany({
+      where: { register_id: register.id },
+      select: {
+        id: true,
+        status: true,
+        payment_mode: true,
+        total_amount: true,
+        paid_amount: true,
+        due_amount: true,
+        adjustments: true,
+      },
+    }),
+    tx.crmCashControlLog.findMany({
+      where: { register_id: register.id },
+      orderBy: { id: 'desc' },
+    }),
+    tx.crmExpense.findMany({
+      where: {
+        ...(branchId ? { branch_id: branchId } : {}),
+        createdAt: { gte: since, lte: until },
+      },
+      select: { amount: true, payment_mode: true },
+    }),
+    tx.crmPayment.findMany({
+      where: {
+        ...(branchId ? { branch_id: branchId } : {}),
+        createdAt: { gte: since, lte: until },
+      },
+      select: { party_type: true, txn_type: true, amount: true, payment_mode: true },
+    }),
+  ]);
+
+  let totalSales = 0;
+  let cashPayment = 0;
+  let cardPayment = 0;
+  let upiPayment = 0;
+  let ecommercePayment = 0;
+  let walletPayment = 0;
+  let payLater = 0;
+  let salesReturn = 0;
+  let cashRefund = 0;
+  let bankRefund = 0;
+  let pointsRedeemed = 0;
+  let creditNoteRedeemed = 0;
+
+  for (const inv of invoices) {
+    const status = String(inv.status || '').toUpperCase();
+    const adj = inv.adjustments && typeof inv.adjustments === 'object' ? inv.adjustments : {};
+    const total = money(inv.total_amount);
+
+    if (status === 'CANCELLED') {
+      salesReturn += total;
+      const mode = String(inv.payment_mode || '').toUpperCase();
+      if (mode === 'CASH') cashRefund += money(inv.paid_amount || total);
+      else bankRefund += money(inv.paid_amount || total);
+      continue;
+    }
+    if (status !== 'COMPLETED') continue;
+
+    totalSales += total;
+    pointsRedeemed += money(Number(adj.redeemedLoyalty || 0));
+    creditNoteRedeemed += money(Number(adj.redeemedCredits || 0));
+
+    const splitPayments = Array.isArray(adj.payments) ? adj.payments : [];
+    if (splitPayments.length > 0) {
+      for (const p of splitPayments) {
+        const mode = String(p?.payment_mode || '').toUpperCase();
+        const amt = money(Number(p?.amount || 0));
+        if (mode === 'CASH') cashPayment += amt;
+        else if (mode === 'CARD') cardPayment += amt;
+        else if (mode === 'UPI') upiPayment += amt;
+        else if (mode === 'WALLET') walletPayment += amt;
+        else if (mode === 'ONLINE' || mode === 'ECOMMERCE' || mode === 'RAZORPAY') ecommercePayment += amt;
+        else if (mode === 'CREDIT' || mode === 'PAY_LATER' || mode === 'PAY LATER') payLater += amt;
+      }
+    } else {
+      const mode = String(inv.payment_mode || 'CASH').toUpperCase();
+      const paid = money(inv.paid_amount);
+      const due = money(inv.due_amount);
+      if (mode === 'CASH') cashPayment += paid;
+      else if (mode === 'CARD') cardPayment += paid;
+      else if (mode === 'UPI') upiPayment += paid;
+      else if (mode === 'WALLET') walletPayment += paid;
+      else if (mode === 'ONLINE' || mode === 'ECOMMERCE' || mode === 'RAZORPAY') ecommercePayment += paid;
+      else if (mode === 'CREDIT' || mode === 'PAY_LATER' || mode === 'PAY LATER') payLater += total;
+      if (due > 0 && mode !== 'CREDIT' && mode !== 'PAY_LATER' && mode !== 'PAY LATER') payLater += due;
+    }
+  }
+
+  let addedCash = 0;
+  let withdrawal = 0;
+  let savedDraft = null;
+  for (const log of cashLogs) {
+    if (log.type === 'CASH_IN') addedCash += money(log.amount);
+    else if (log.type === 'CASH_OUT') withdrawal += money(log.amount);
+    else if (log.type === 'TEMP_CLOSE' && !savedDraft) savedDraft = parseJsonSafe(log.notes);
+  }
+
+  let expense = 0;
+  let cashExpense = 0;
+  for (const exp of expenses) {
+    const amt = money(exp.amount);
+    expense += amt;
+    if (String(exp.payment_mode || '').toUpperCase() === 'CASH') cashExpense += amt;
+  }
+
+  let payLaterReceived = 0;
+  let purchasePayment = 0;
+  for (const p of payments) {
+    const amt = money(p.amount);
+    if (p.party_type === 'CUSTOMER' && p.txn_type === 'RECEIPT') payLaterReceived += amt;
+    else if (p.party_type === 'SUPPLIER' && p.txn_type === 'PAYMENT') purchasePayment += amt;
+  }
+
+  const openingCash = money(register.opening_cash);
+  // System Cash = Opening Cash + Cash Added + Cash Sales - Cash Refunds - Cash Withdrawals - Cash Expenses
+  const systemCash = money(openingCash + addedCash + cashPayment - cashRefund - withdrawal - cashExpense);
+
+  return {
+    opening_cash: openingCash,
+    added_cash: money(addedCash),
+    cash_payment: money(cashPayment),
+    card_payment: money(cardPayment),
+    upi_payment: money(upiPayment),
+    ecommerce_payment: money(ecommercePayment),
+    wallet_payment: money(walletPayment),
+    sales_return: money(salesReturn),
+    cash_refund: money(cashRefund),
+    bank_refund: money(bankRefund),
+    points_redeemed: money(pointsRedeemed),
+    credit_note_redeemed: money(creditNoteRedeemed),
+    credit_note_given: 0,
+    pay_later: money(payLater),
+    pay_later_received: money(payLaterReceived),
+    expense: money(expense),
+    cash_expense: money(cashExpense),
+    purchase_payment: money(purchasePayment),
+    withdrawal: money(withdrawal),
+    total_sales: money(totalSales),
+    system_cash: systemCash,
+    savedDraft,
+  };
+}
+
+async function getSummary(id, user) {
+  const register = await crm.crmPosRegister.findUnique({ where: { id } });
+  if (!register) throw notFound('Register not found');
+  assertRegisterBranchAccess(register, user);
+
+  const [{ savedDraft, ...paymentSummary }, banks] = await Promise.all([
+    computeSummary(crm, register),
+    listActiveBanks(crm),
+  ]);
+
+  const registerView = {
+    ...register,
+    register_no: `REG-${String(register.id).padStart(4, '0')}`,
+    expected_cash: paymentSummary.system_cash,
+  };
+
+  return {
+    register: registerView,
+    paymentSummary,
+    banks,
+    savedDraft,
+  };
 }
 
 const open = (body, user) =>
@@ -86,29 +312,156 @@ const open = (body, user) =>
     return created;
   });
 
-async function lockOpen(tx, id) {
+async function lockOpen(tx, id, user) {
   await tx.$queryRaw`SELECT id FROM "CrmPosRegister" WHERE id = ${id} FOR UPDATE`;
   const register = await tx.crmPosRegister.findUnique({ where: { id } });
   if (!register) throw notFound('Register not found');
+  assertRegisterBranchAccess(register, user);
   if (register.status !== 'OPEN') throw conflict('This register is already closed.');
   return register;
 }
 
-const close = (id, body, user) =>
+const saveTempClose = (id, body, user) =>
   crmTransaction(async (tx) => {
-    const { actual_cash } = parseFields(body, { actual_cash: f.number({ required: true, min: 0 }) });
-    await lockOpen(tx, id);
-    return tx.crmPosRegister.update({ where: { id }, data: { status: 'CLOSED', actual_cash, closed_by: user.name, closed_at: new Date() } });
+    const register = await lockOpen(tx, id, user);
+    const { counts: denominations, total: countedCash } = normalizeDenominations(body?.denominations);
+    const physicalAmount = body?.physical_drawer_amount !== undefined && body?.physical_drawer_amount !== ''
+      ? money(Math.max(0, Number(body.physical_drawer_amount) || 0))
+      : countedCash;
+    const bankId = Number(body?.bank_id) > 0 ? Number(body.bank_id) : null;
+    const bankTransferAmount = Math.max(0, money(Number(body?.bank_transfer_amount || 0)));
+    const closingNote = String(body?.closing_note || '').trim().slice(0, 1000) || null;
+
+    const draft = {
+      denominations,
+      counted_cash: countedCash,
+      physical_drawer_amount: physicalAmount,
+      bank_id: bankId,
+      bank_transfer_amount: bankTransferAmount,
+      closing_note: closingNote,
+      saved_by: user.name,
+      saved_at: new Date().toISOString(),
+    };
+
+    await tx.crmCashControlLog.create({
+      data: {
+        register_id: register.id,
+        type: 'TEMP_CLOSE',
+        amount: physicalAmount,
+        notes: JSON.stringify(draft),
+      },
+    });
+
+    return { register_id: register.id, status: register.status, draft };
   });
 
-const cashControl = (id, body) =>
+const close = (id, body, user) =>
   crmTransaction(async (tx) => {
-    const input = parseFields(body, { type: f.oneOf(['CASH_IN', 'CASH_OUT'], { required: true }), amount: f.number({ required: true, min: 0.01 }), notes: f.string({ max: 1000, nullable: true }) });
-    const register = await lockOpen(tx, id);
+    const register = await lockOpen(tx, id, user);
+    const rawActual = body?.physical_drawer_amount ?? body?.actual_cash;
+    const actualCash = Number(rawActual);
+    if (rawActual === undefined || rawActual === null || rawActual === '' || !Number.isFinite(actualCash) || actualCash < 0) {
+      throw badRequest('Physical drawer amount is required and must be non-negative.');
+    }
+    if (body?.confirm_close === false) {
+      throw badRequest('Please confirm register close before submitting.');
+    }
+
+    const { counts: denominations, total: countedFromDenoms } = body?.denominations
+      ? normalizeDenominations(body.denominations)
+      : { counts: null, total: money(actualCash) };
+
+    const bankTransferAmount = money(Math.max(0, Number(body?.bank_transfer_amount || 0)));
+    const bankId = Number(body?.bank_id) > 0 ? Number(body.bank_id) : null;
+    if (bankTransferAmount > 0 && !bankId) {
+      throw badRequest('Please select a bank account for the bank transfer amount.');
+    }
+
+    let transferredBank = null;
+    if (bankTransferAmount > 0 && bankId) {
+      await tx.$queryRaw`SELECT id FROM "CrmMasterRecord" WHERE id = ${bankId} FOR UPDATE`;
+      const bank = await tx.crmMasterRecord.findFirst({ where: { id: bankId, collection: 'banks', active: 1 } });
+      if (!bank) throw badRequest('Selected bank account is inactive or does not exist.');
+      await tx.crmMasterRecord.update({
+        where: { id: bank.id },
+        data: { data: { ...bank.data, current_balance: money(Number(bank.data?.current_balance || 0) + bankTransferAmount) } },
+      });
+      transferredBank = { id: bank.id, name: bank.name, amount: bankTransferAmount };
+    }
+
+    const { savedDraft: _ignored, ...summary } = await computeSummary(tx, register);
+    const systemCash = summary.system_cash;
+    const finalActual = money(actualCash);
+    const difference = money(finalActual - systemCash);
+    const closingNote = String(body?.closing_note || body?.notes || '').trim().slice(0, 1000) || null;
+    const closedAt = new Date();
+
+    const updated = await tx.crmPosRegister.update({
+      where: { id },
+      data: {
+        status: 'CLOSED',
+        actual_cash: finalActual,
+        expected_cash: systemCash,
+        closed_by: user.name,
+        closed_at: closedAt,
+      },
+    });
+
+    await tx.crmCashControlLog.create({
+      data: {
+        register_id: register.id,
+        type: 'CLOSE_REGISTER',
+        amount: finalActual,
+        notes: JSON.stringify({
+          system_cash: systemCash,
+          counted_cash: countedFromDenoms,
+          physical_drawer_amount: finalActual,
+          difference,
+          denominations,
+          bank_transfer: transferredBank,
+          closing_note: closingNote,
+          closed_by_id: user.id ?? null,
+          closed_by: user.name,
+          branch_id: register.branch_id,
+          closed_at: closedAt.toISOString(),
+        }),
+      },
+    });
+
+    return {
+      ...updated,
+      register_no: `REG-${String(updated.id).padStart(4, '0')}`,
+      system_cash: systemCash,
+      counted_cash: countedFromDenoms,
+      cash_difference: difference,
+      bank_transfer: transferredBank,
+      summary,
+    };
+  });
+
+const cashControl = (id, body, user) =>
+  crmTransaction(async (tx) => {
+    const input = parseFields(body, {
+      type: f.oneOf(['CASH_IN', 'CASH_OUT'], { required: true }),
+      amount: f.number({ required: true, min: 0.01 }),
+      notes: f.string({ max: 1000, nullable: true }),
+    });
+    const register = await lockOpen(tx, id, user);
     const change = input.type === 'CASH_IN' ? input.amount : -input.amount;
     if (register.expected_cash + change < 0) throw badRequest(`Only ₹${money(register.expected_cash)} is in the register.`);
     await tx.crmPosRegister.update({ where: { id }, data: { expected_cash: money(register.expected_cash + change) } });
     return tx.crmCashControlLog.create({ data: { ...input, register_id: id } });
   });
 
-module.exports = { openRegister, list, findOpen, open, close, cashControl };
+module.exports = {
+  DENOMINATIONS,
+  openRegister,
+  list,
+  listActiveBanks,
+  findOpen,
+  getSummary,
+  open,
+  saveTempClose,
+  close,
+  cashControl,
+};

@@ -97,19 +97,39 @@ router.get('/exchanges', can('canView'), handle(async (req, res) => res.json(awa
 // Registers -----------------------------------------------------------------------------------
 
 const REGISTERS = ['/sales-register', '/registers'];
-router.get(REGISTERS, can('canView'), handle(async (req, res) => res.json({ items: await registers.list(req.query) })));
+router.get('/banks', can('canView'), handle(async (_req, res) => res.json({ success: true, banks: await registers.listActiveBanks() })));
+router.get(REGISTERS, can('canView'), handle(async (req, res) => res.json({ items: await registers.list(req.query, 50, req.crmUser) })));
+router.get(REGISTERS.map((path) => `${path}/:id/summary`), can('canView'), handle(async (req, res) => {
+  const data = await registers.getSummary(id(req), req.crmUser);
+  return res.json({ success: true, ...data });
+}));
 router.post(['/sales-register/open', '/registers', '/registers/open'], can('canCreate'), handle(async (req, res) => {
   const item = await registers.open(req.body, req.crmUser);
   await audit(req, 'CREATE', 'CrmPosRegister', item.id, `Opened the register of ${item.branch_name} with ₹${item.opening_cash}`);
   return res.status(201).json({ item });
 }));
+router.post(REGISTERS.map((path) => `${path}/:id/temp-close`), can('canCreate'), handle(async (req, res) => {
+  const result = await registers.saveTempClose(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmPosRegister', result.register_id, `Saved temporary close snapshot for register #${result.register_id}`, {
+    newValues: { physical_drawer_amount: result.draft.physical_drawer_amount, counted_cash: result.draft.counted_cash },
+  });
+  return res.json({ success: true, ...result });
+}));
 router.post(REGISTERS.map((path) => `${path}/:id/close`), can('canCreate'), handle(async (req, res) => {
   const item = await registers.close(id(req), req.body, req.crmUser);
-  await audit(req, 'UPDATE', 'CrmPosRegister', item.id, `Closed the register of ${item.branch_name}: ₹${item.actual_cash} counted, ₹${item.expected_cash} expected`);
-  return res.json({ item });
+  await audit(req, 'UPDATE', 'CrmPosRegister', item.id, `Closed the register of ${item.branch_name}: ₹${item.actual_cash} counted, ₹${item.expected_cash} expected (diff ₹${item.cash_difference})`, {
+    newValues: {
+      system_cash: item.system_cash,
+      counted_cash: item.counted_cash,
+      actual_cash: item.actual_cash,
+      cash_difference: item.cash_difference,
+      bank_transfer: item.bank_transfer,
+    },
+  });
+  return res.json({ success: true, item });
 }));
 router.post(REGISTERS.map((path) => `${path}/:id/cash-control`), can('canCreate'), handle(async (req, res) => {
-  const item = await registers.cashControl(id(req), req.body);
+  const item = await registers.cashControl(id(req), req.body, req.crmUser);
   await audit(req, 'UPDATE', 'CrmPosRegister', item.register_id, `${item.type === 'CASH_IN' ? 'Added' : 'Took out'} ₹${item.amount} of cash`);
   return res.status(201).json({ item });
 }));
@@ -123,6 +143,49 @@ router.get('/online-orders', can('canView'), handle(async (req, res) =>
   res.json({ success: true, ...(await onlineOrders.listOnlineOrders({ query: req.query, user: atBranch(req, req.query.branchId), enforceBranchIsolation: true })) })));
 router.get('/online-orders/:id', can('canView'), handle(async (req, res) =>
   res.json({ success: true, ...(await onlineOrders.getOnlineOrderById(req.params.id, { user: atBranch(req, req.query.branchId), enforceBranchIsolation: true })) })));
+router.get('/online-orders/:id/load', can('canView'), handle(async (req, res) => {
+  const { order, history } = await onlineOrders.getOnlineOrderById(req.params.id, { user: atBranch(req, req.query.branchId), enforceBranchIsolation: true });
+  const status = String(order.order_status || '').toUpperCase();
+  if (status === 'CANCELLED' || status === 'REJECTED') {
+    throw conflict(`Order ${order.order_no} cannot be loaded into POS because its status is ${status}.`);
+  }
+  const customer = order.customer_id
+    ? await crm.crmCustomer.findUnique({
+        where: { id: Number(order.customer_id) },
+        select: { id: true, name: true, mobile: true, email: true, loyalty_points: true, credit_balance: true },
+      })
+    : null;
+  const total = Math.round((Number(order.grand_total) || 0) * 100) / 100;
+  const paid = Math.round((Number(order.paid_amount) || 0) * 100) / 100;
+  const rawPay = String(order.payment_status || 'PENDING').toUpperCase();
+  const isPaid = rawPay === 'PAID' || (total > 0 && paid >= total);
+  const paymentStatus = rawPay === 'REFUNDED' ? 'REFUNDED' : rawPay === 'FAILED' ? 'FAILED' : isPaid ? 'PAID' : paid > 0 ? 'PARTIAL' : rawPay === 'COD_PENDING' ? 'COD_PENDING' : 'PENDING';
+  const due = isPaid || paymentStatus === 'REFUNDED' ? 0 : Math.max(0, Math.round((total - paid) * 100) / 100);
+  await audit(req, 'POS_LOAD_ONLINE_ORDER', 'OnlineOrder', order.id, `Loaded online order ${order.order_no} into POS billing screen`);
+  return res.json({
+    success: true,
+    eligible: true,
+    order,
+    history,
+    customer: customer || {
+      id: order.customer_id || null,
+      name: order.customer_name || 'Online Customer',
+      mobile: order.customer_mobile || '',
+      email: order.customer_email || null,
+      loyalty_points: 0,
+      credit_balance: 0,
+    },
+    paymentSummary: {
+      payment_mode: String(order.payment_mode || 'COD').toUpperCase(),
+      payment_status: paymentStatus,
+      is_already_paid: isPaid,
+      grand_total: total,
+      paid_amount: paid,
+      due_amount: due,
+      payment_txn_id: order.payment_txn_id || null,
+    },
+  });
+}));
 router.patch('/online-orders/:id/status', can('canEdit'), handle(async (req, res) => {
   const { status, reason = null, branchId } = req.body || {};
   const result = await onlineOrders.updateOrderStatus(req.params.id, { status, reason }, { actor: atBranch(req, branchId), requestId: req.requestId, enforceBranchIsolation: true });
