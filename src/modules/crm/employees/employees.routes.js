@@ -1,217 +1,69 @@
 const express = require('express');
-const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
-const {
-  listHrmEmployees,
-  getHrmEmployeeById,
-  getHrmEmployeeStats,
-  createHrmEmployee,
-  updateHrmEmployee,
-  setHrmEmployeeStatus,
-  previewNextEmployeeCode,
-} = require('./employees.service');
+const { handle } = require('../../../common/http/respond');
+const { ApiError, badRequest } = require('../../../common/http/errors');
+const { SUPER_ADMIN, authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
+const employees = require('./employees.service');
 
 const router = express.Router();
 router.use(authenticateCrm);
+const can = (action) => requireCrmPermission('masters', action);
 
-const canViewSalary = (crmUser) =>
-  crmUser?.roleName === 'Super Admin' ||
-  Boolean(crmUser?.permissions?.masters?.canEdit) ||
-  Boolean(crmUser?.permissions?.user_management?.canView);
+const canViewSalary = ({ roleName, permissions }) => roleName === SUPER_ADMIN || Boolean(permissions.masters?.canEdit) || Boolean(permissions.user_management?.canView);
+const present = (req, employee) => employees.toEmployee(employee, canViewSalary(req.crmUser));
 
-router.get('/stats', requireCrmPermission('masters', 'canView'), async (_req, res, next) => {
+const logged = ({ name, designation, phone, commissionPercentage, branchId, status }) => ({ name, designation, phone, commissionPercentage, branchId, status });
+const audit = (req, action, description, values = {}) => recordCrmAudit({ req, action, module: 'Employees', entityType: 'Employee', ...values, description });
+
+/** Failed changes are written to the activity log as well. */
+const change = (action, work) => handle(async (req, res) => {
   try {
-    const stats = await getHrmEmployeeStats();
-    return res.json({ success: true, data: stats, ...stats });
+    return await work(req, res);
   } catch (err) {
-    return next(err);
+    await audit(req, action, `Failed to ${action.toLowerCase()} employee: ${err.statusCode ? err.message : 'server error'}`, { entityId: req.params.id, status: 'FAILURE' });
+    throw err;
   }
 });
 
-router.get('/next-code', requireCrmPermission('masters', 'canCreate'), async (_req, res, next) => {
-  try {
-    const nextCode = await previewNextEmployeeCode();
-    return res.json({ success: true, nextCode, data: { nextCode } });
-  } catch (err) {
-    return next(err);
-  }
-});
+router.get('/stats', can('canView'), handle(async (_req, res) => {
+  const stats = await employees.stats();
+  return res.json({ success: true, data: stats, ...stats });
+}));
+router.get('/next-code', can('canCreate'), handle(async (_req, res) => {
+  const nextCode = await employees.previewNextEmployeeCode();
+  return res.json({ success: true, nextCode, data: { nextCode } });
+}));
+router.get('/', can('canView'), handle(async (req, res) => {
+  const data = await employees.listEmployees(req.query, canViewSalary(req.crmUser));
+  return res.json({ success: true, data, ...data });
+}));
+router.get('/:id', can('canView'), handle(async (req, res) => {
+  const employee = present(req, await employees.findEmployee(req.params.id));
+  return res.json({ success: true, data: employee, employee });
+}));
 
-router.get('/', requireCrmPermission('masters', 'canView'), async (req, res, next) => {
-  try {
-    const data = await listHrmEmployees({
-      page: req.query.page,
-      limit: req.query.limit,
-      search: req.query.search,
-      status: req.query.status,
-      branchId: req.query.branchId,
-      designation: req.query.designation,
-      sortBy: req.query.sortBy,
-      sortOrder: req.query.sortOrder,
-      includeSalary: canViewSalary(req.crmUser),
-    });
-    return res.json({ success: true, data, ...data });
-  } catch (err) {
-    return next(err);
-  }
-});
+router.post('/', can('canCreate'), change('CREATE', async (req, res) => {
+  const employee = present(req, await employees.createEmployee(req.body));
+  await audit(req, 'CREATE', `Created employee ${employee.name} (${employee.employeeCode})`, { entityId: employee.id, newValues: logged(employee) });
+  return res.status(201).json({ success: true, message: 'Employee created successfully', data: employee, employee });
+}));
 
-router.get('/:id', requireCrmPermission('masters', 'canView'), async (req, res, next) => {
-  try {
-    const employee = await getHrmEmployeeById(req.params.id, { includeSalary: canViewSalary(req.crmUser) });
-    if (!employee) return res.status(404).json({ success: false, error: 'Employee not found' });
-    return res.json({ success: true, data: employee, employee });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.post('/', requireCrmPermission('masters', 'canCreate'), async (req, res, next) => {
-  try {
-    // Always ignore client-supplied employeeCode; generate 3-digit numeric code server-side
-    const { employeeCode: _ignoredCode, code: _ignoredAlias, ...safePayload } = req.body || {};
-    const employee = await createHrmEmployee(safePayload, { includeSalary: canViewSalary(req.crmUser) });
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'CREATE',
-      module: 'Employees',
-      entityType: 'Employee',
-      entityId: employee.id,
-      description: `Created employee ${employee.name} (${employee.employeeCode})`,
-      newValues: {
-        employeeCode: employee.employeeCode,
-        name: employee.name,
-        designation: employee.designation,
-        branchId: employee.branchId,
-        status: employee.status,
-      },
-      status: 'SUCCESS',
-    });
-    return res.status(201).json({
-      success: true,
-      message: 'Employee created successfully',
-      data: employee,
-      employee,
-    });
-  } catch (err) {
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'CREATE',
-      module: 'Employees',
-      entityType: 'Employee',
-      description: `Failed to create employee: ${err?.message || 'Unknown error'}`,
-      status: 'FAILURE',
-    });
-    return next(err);
-  }
-});
-
-const handleUpdate = async (req, res, next) => {
-  try {
-    // Never allow changing employeeCode during update
-    const { employeeCode: _ignoredCode, code: _ignoredAlias, ...safePayload } = req.body || {};
-    const { existing, updated } = await updateHrmEmployee(req.params.id, safePayload, {
-      includeSalary: canViewSalary(req.crmUser),
-    });
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'UPDATE',
-      module: 'Employees',
-      entityType: 'Employee',
-      entityId: updated.id,
-      description: `Updated employee ${updated.name} (${updated.employeeCode})`,
-      oldValues: {
-        name: existing.name,
-        designation: existing.designation,
-        phone: existing.phone,
-        commissionPercentage: existing.commissionPercentage,
-        branchId: existing.branchId,
-        status: existing.status,
-      },
-      newValues: {
-        name: updated.name,
-        designation: updated.designation,
-        phone: updated.phone,
-        commissionPercentage: updated.commissionPercentage,
-        branchId: updated.branchId,
-        status: updated.status,
-      },
-      status: 'SUCCESS',
-    });
-    return res.json({
-      success: true,
-      message: 'Employee updated successfully',
-      data: updated,
-      employee: updated,
-    });
-  } catch (err) {
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'UPDATE',
-      module: 'Employees',
-      entityType: 'Employee',
-      entityId: req.params.id,
-      description: `Failed to update employee: ${err?.message || 'Unknown error'}`,
-      status: 'FAILURE',
-    });
-    return next(err);
-  }
+const save = async (req, res, body, verb = 'Updated') => {
+  const { existing, updated } = await employees.updateEmployee(req.params.id, body);
+  const employee = present(req, updated);
+  await audit(req, 'UPDATE', `${verb} employee ${employee.name} (${employee.employeeCode})`, { entityId: employee.id, oldValues: logged(present(req, existing)), newValues: logged(employee) });
+  return res.json({ success: true, message: `Employee ${verb.toLowerCase()} successfully`, data: employee, employee });
 };
+const update = change('UPDATE', (req, res) => save(req, res, req.body));
+router.put('/:id', can('canEdit'), update);
+router.patch('/:id', can('canEdit'), update);
+router.patch('/:id/status', can('canEdit'), change('UPDATE', async (req, res) => {
+  const status = String(req.body?.status || '').trim().toLowerCase();
+  if (!['active', 'inactive'].includes(status)) throw badRequest('Status must be ACTIVE or INACTIVE');
+  return save(req, res, { status }, status === 'active' ? 'Activated' : 'Deactivated');
+}));
 
-router.put('/:id', requireCrmPermission('masters', 'canEdit'), handleUpdate);
-router.patch('/:id', requireCrmPermission('masters', 'canEdit'), handleUpdate);
-
-router.patch('/:id/status', requireCrmPermission('masters', 'canEdit'), async (req, res, next) => {
-  try {
-    const requested = String(req.body?.status || '').trim().toUpperCase();
-    if (!['ACTIVE', 'INACTIVE'].includes(requested)) {
-      return res.status(400).json({ success: false, error: 'Status must be ACTIVE or INACTIVE' });
-    }
-    const { existing, updated } = await setHrmEmployeeStatus(req.params.id, requested.toLowerCase(), {
-      includeSalary: canViewSalary(req.crmUser),
-    });
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'UPDATE',
-      module: 'Employees',
-      entityType: 'Employee',
-      entityId: updated.id,
-      description: `${updated.isActive ? 'Activated' : 'Deactivated'} employee ${updated.name} (${updated.employeeCode})`,
-      oldValues: { status: existing.status },
-      newValues: { status: updated.status },
-      status: 'SUCCESS',
-    });
-    return res.json({
-      success: true,
-      message: updated.isActive ? 'Employee activated successfully' : 'Employee deactivated successfully',
-      data: updated,
-      employee: updated,
-    });
-  } catch (err) {
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'UPDATE',
-      module: 'Employees',
-      entityType: 'Employee',
-      entityId: req.params.id,
-      description: `Failed to update employee status: ${err?.message || 'Unknown error'}`,
-      status: 'FAILURE',
-    });
-    return next(err);
-  }
-});
-
-// Strict business rule: employees must never be permanently deleted
-router.delete('/:id', (_req, res) => {
-  return res.status(405).json({
-    success: false,
-    error: 'Employees cannot be permanently deleted. Use PATCH /api/v1/crm/employees/:id/status to deactivate.',
-  });
+router.delete('/:id', () => {
+  throw new ApiError(405, 'Employees cannot be permanently deleted. Use PATCH /api/v1/crm/employees/:id/status to deactivate.');
 });
 
 module.exports = router;

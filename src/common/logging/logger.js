@@ -5,11 +5,12 @@ const configuredLevel = String(process.env.LOG_LEVEL || 'info').toLowerCase();
 const minLevel = LEVELS[configuredLevel] ?? LEVELS.info;
 
 const SENSITIVE_KEY_RE =
-  /^(password|passwordhash|token|accesstoken|refreshtoken|refreshtokenhash|secret|apikey|authorization|cookie|set-cookie|card|cardnumber|cvv|pin|otp|razorpay_signature|webhooksecret)$/i;
+  /^(password|passwordhash|token|accesstoken|refreshtoken|refreshtokenhash|secret|apikey|authorization|cookie|set-cookie|card|cardnumber|cvv|pin|otp|razorpay_signature|webhooksecret|secretkey|currentpassword|newpassword|resettoken|token_hash|password_hash)$/i;
 
 const redact = (value, depth = 0) => {
   if (depth > 6 || value === null || value === undefined) return value;
   if (Array.isArray(value)) return value.slice(0, 50).map((v) => redact(v, depth + 1));
+  if (value instanceof Date) return value;
   if (typeof value === 'object') {
     const out = {};
     for (const [key, val] of Object.entries(value)) {

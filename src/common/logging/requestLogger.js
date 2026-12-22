@@ -18,11 +18,11 @@ const requestLogger = (req, res, next) => {
         category: 'HTTP_REQUEST',
         requestId,
         method: req.method,
-        path: req.originalUrl || req.url,
+        path: req.originalUrl,
         statusCode: res.statusCode,
         durationMs: Math.round(durationMs * 100) / 100,
         sourceApplication,
-        actorUserId: req.crmUser?.id ?? req.user?.sub ?? null,
+        actorUserId: req.crmUser?.id ?? req.admin?.id ?? req.customer?.id ?? null,
         branchId: req.crmUser?.branchId ?? null,
       };
 

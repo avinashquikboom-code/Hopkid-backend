@@ -1,64 +1,23 @@
+/** The till for a separate POS app. Billing is shared with the CRM. */
 const express = require('express');
-const crmPosRoutes = require('../crm/pos/pos.routes');
-const { crmPool } = require('../../common/services/db.service');
-const { authenticate } = require('../auth/authorization/authorize.middleware');
-const { moduleErrorHandler } = require('../../common/middleware/errorHandler');
+const { crm } = require('../../database');
+const { handle } = require('../../common/http/respond');
+const { authenticateCrm, requireCrmPermission } = require('../crm/middleware/crmAuth');
+const { listItems } = require('../crm/shared/records');
+const posRoutes = require('../crm/pos/pos.routes');
 
-const createPosRouter = () => {
-  const router = express.Router();
-  router.get('/health', (_req, res) => res.json({ success: true, domain: 'POS', status: 'UP' }));
+const router = express.Router();
+router.get('/health', (_req, res) => res.json({ success: true, domain: 'POS', status: 'UP' }));
 
-  // Reuse canonical POS routes & expose domain submodules
-  router.use('/', crmPosRoutes);
-  router.use('/billing', crmPosRoutes);
+const list = (path, model, options) =>
+  router.get(path, authenticateCrm, requireCrmPermission('pos', 'canView'), handle(async (req, res) => res.json({ success: true, ...(await listItems(model, req.query, { defaultLimit: 100, ...options })) })));
+list('/payments', crm.crmPayment);
+list('/returns', crm.crmMasterRecord, { where: { collection: 'exchanges' } });
+list('/cash-management', crm.crmCashControlLog);
+list('/loyalty', crm.crmMasterRecord, { where: { collection: 'loyalty-rules' } });
+list('/shifts', crm.crmPosRegister);
 
-  router.get('/payments', authenticate, async (_req, res, next) => {
-    try {
-      const r = await crmPool.query(`SELECT * FROM "CrmPayment" ORDER BY id DESC LIMIT 100`);
-      return res.json({ success: true, items: r.rows });
-    } catch (err) {
-      return next(err);
-    }
-  });
+router.use('/billing', posRoutes);
+router.use(posRoutes);
 
-  router.get('/returns', authenticate, async (_req, res, next) => {
-    try {
-      const r = await crmPool.query(`SELECT * FROM "CrmMasterRecord" WHERE collection = 'exchanges' ORDER BY id DESC`);
-      return res.json({ success: true, items: r.rows });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  router.get('/cash-management', authenticate, async (_req, res, next) => {
-    try {
-      const r = await crmPool.query(`SELECT * FROM "CrmCashControlLog" ORDER BY id DESC LIMIT 100`);
-      return res.json({ success: true, items: r.rows });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  router.get('/loyalty', authenticate, async (_req, res, next) => {
-    try {
-      const r = await crmPool.query(`SELECT * FROM "CrmMasterRecord" WHERE collection = 'loyalty-rules' ORDER BY id DESC`);
-      return res.json({ success: true, items: r.rows });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  router.get('/shifts', authenticate, async (_req, res, next) => {
-    try {
-      const r = await crmPool.query(`SELECT * FROM "CrmPosRegister" ORDER BY id DESC LIMIT 50`);
-      return res.json({ success: true, items: r.rows });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  router.use(moduleErrorHandler('POS'));
-  return router;
-};
-
-module.exports = { createPosRouter };
+module.exports = router;

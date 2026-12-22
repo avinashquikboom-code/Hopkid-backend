@@ -1,61 +1,36 @@
-# QuickBoom Backend – Modular Monolith Architecture
+# How the backend is organised
 
-## Overview
-`QuickBoom-HRM-Backend` is organized as a domain-based Modular Monolith with **five independent business/platform modules** and shared infrastructure, **without** a separate `src/modules/hrm/` module.
-
-## Module Structure
+One Express app, split by business area. Routes read the request and choose the answer; services hold the rules and talk to the database through Prisma.
 
 ```text
-QuickBoom-HRM-Backend/src/
-├── common/
-│   ├── constants/index.js
-│   ├── middleware/errorHandler.js
-│   ├── services/db.service.js
-│   ├── utils/response.js
-│   └── validators/common.validator.js
-├── modules/
-│   ├── ecommerce/
-│   │   ├── products/products.routes.js
-│   │   ├── orders/orders.routes.js
-│   │   └── index.js
-│   ├── delivery-agent/
-│   │   └── index.js
-│   ├── pos/
-│   │   └── index.js
-│   ├── crm/
-│   │   ├── activity-logs/
-│   │   ├── auth/
-│   │   ├── barcode/
-│   │   ├── config/
-│   │   ├── contacts/
-│   │   ├── dashboard/
-│   │   ├── employees/
-│   │   ├── integrations/
-│   │   ├── masters/
-│   │   ├── middleware/
-│   │   ├── operations/
-│   │   ├── pos/
-│   │   ├── products/
-│   │   ├── users/
-│   │   └── index.js
-│   └── auth/
-│       ├── authentication/auth.routes.js
-│       ├── authorization/authorize.middleware.js
-│       ├── permissions/permissions.routes.js
-│       ├── roles/roles.routes.js
-│       ├── sessions/sessions.routes.js
-│       └── index.js
-└── routes/
-    └── index.js
+prisma/{main,crm}/    schema.prisma, migrations and Prisma config of each database
+db/                   migrate.js (deploy runner), bootstrap.js (first admins), seed.dev.js
+src/
+  app.js, server.js   the Express app, and starting and stopping it
+  routes/index.js     every address under /api/v1 in one place
+  config/env.js       all environment variables
+  database/           the two Prisma clients, their pools and transactions
+  common/             errors, answers, pagination, field checks, tokens, logging, middleware
+  modules/
+    auth/             sign-in of customers and of ecommerce admins
+    catalog/          products, categories and brands
+    inventory/        stock.service.js, the only code that changes stock
+    cart/ orders/ coupons/ loyalty/ customers/ reviews/ marketing/ settings/ files/ reports/
+                      rules shared by the store, the admin and the till
+    storefront/       what the website reads
+    ecommerce/        coupons, banners and staff orders under /ecommerce
+    ecommerce-admin/  what the ecommerce admin calls
+    crm/              what the CRM panel calls, till included
+    pos/ delivery-agent/   addresses for the till and delivery apps
+tests/                rules, routes and whole flows; support/routes.txt lists every route the front ends call
 ```
 
-## API Namespaces (`src/routes/index.js`)
-- `/api/v1/ecommerce/*` – Products, categories, brands, customers, cart, wishlist, orders, payments, coupons, reviews, shipping, returns.
-- `/api/v1/delivery-agent/*` – Agents, assignments, deliveries, tracking, proof-of-delivery, settlements.
-- `/api/v1/pos/*` – POS billing, invoices, payments, returns, exchanges, cash management, loyalty, cashier shifts.
-- `/api/v1/crm/*` – Retail dashboard, branches, canonical employees, customers, inventory, suppliers, purchases, reports, activity logs, CRM auth.
-- `/api/v1/auth/*` – Central authentication, authorization middleware, sessions, roles, and permissions.
+## Rules to keep
 
-## Shared Infrastructure & Database Ownership
-- `src/common/services/db.service.js` provides shared PostgreSQL `pg.Pool` access (`crmPool` for `hopkid_crm` operational tables and `hrmPool` for `quickboom_hrm` canonical `"Employee"` and `"SalaryStructure"` tables).
-- `src/common/middleware/errorHandler.js`, `src/common/utils/response.js`, and `src/common/validators/common.validator.js` standardize error handling, pagination, and input validation across all domains.
+- **Stock** changes only through `inventory/stock.service.js`, in a transaction. `CrmVariant.stock_qty` is the free stock of all branches; `CrmInventoryLevel` has it per branch. An online order holds its goods from the moment it is placed until it is dispatched or cancelled.
+- **Errors**: throw one from `common/http/errors.js`. The error handler writes the answer. `message` is read by the store and the ecommerce admin, `error` by the CRM. Unexpected errors are logged and answered with a general message.
+- **Answers**: the store and the ecommerce admin get `{ success, data, meta }`, the CRM gets `{ items }` or `{ item }`.
+- **Sign-ins are separate**: customers, ecommerce admins and CRM users each have their own kind of token, and one never works for another.
+- **Input** goes through `parseFields`, which converts, limits and requires fields.
+- **Dates**: a business day is a day in India (`todayIso()`).
+- A new route that a front end calls also goes into `tests/support/routes.txt`.

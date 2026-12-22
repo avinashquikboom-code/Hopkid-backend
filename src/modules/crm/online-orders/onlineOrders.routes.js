@@ -1,132 +1,48 @@
+/** Online orders for head office: choosing the store, following the order and the delivery. */
 const express = require('express');
-const { crmPool } = require('../config/crmDatabase');
+const { crm } = require('../../../database');
+const { handle } = require('../../../common/http/respond');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
-const {
-  checkOrderStockForBranch,
-  listOnlineOrders,
-  getOnlineOrderById,
-  assignOrderToStore,
-  updateOrderStatus,
-  assignDeliveryAgent,
-} = require('./onlineOrders.service');
+const orders = require('../../orders/onlineOrder.service');
 
 const router = express.Router();
 router.use(authenticateCrm);
+const can = (action) => requireCrmPermission('pos', action);
 
-router.get('/', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
-  try {
-    const data = await listOnlineOrders({ query: req.query, user: req.crmUser, enforceBranchIsolation: false });
-    return res.json({ success: true, ...data });
-  } catch (err) {
-    return next(err);
-  }
-});
+const get = (req) => orders.getOnlineOrderById(req.params.id, { user: req.crmUser });
+const context = (req) => ({ actor: req.crmUser, requestId: req.requestId });
+const audit = (req, action, order, description, newValues) =>
+  recordCrmAudit({ req, action, module: 'Online Orders', entityType: 'OnlineOrder', entityId: order.id, description, newValues });
 
-router.get('/:id', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
-  try {
-    const data = await getOnlineOrderById(req.params.id, { user: req.crmUser, enforceBranchIsolation: false });
-    if (!data) return res.status(404).json({ success: false, error: 'Online order not found' });
-    return res.json({ success: true, ...data });
-  } catch (err) {
-    return next(err);
-  }
-});
+router.get('/', can('canView'), handle(async (req, res) => res.json({ success: true, ...(await orders.listOnlineOrders({ query: req.query, user: req.crmUser })) })));
+router.get('/:id', can('canView'), handle(async (req, res) => res.json({ success: true, ...(await get(req)) })));
+router.get('/:id/assignment-history', can('canView'), handle(async (req, res) => res.json({ success: true, items: (await get(req)).history })));
+router.get('/:id/check-stock', can('canView'), handle(async (req, res) => {
+  const { order } = await get(req);
+  return res.json({ success: true, ...(await orders.checkOrderStockForBranch(crm, order, Number(req.query.branchId) || null)) });
+}));
 
-router.get('/:id/assignment-history', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
-  try {
-    const data = await getOnlineOrderById(req.params.id, { user: req.crmUser, enforceBranchIsolation: false });
-    if (!data) return res.status(404).json({ success: false, error: 'Online order not found' });
-    return res.json({ success: true, items: data.history });
-  } catch (err) {
-    return next(err);
-  }
-});
+router.patch('/:id/assign-store', can('canEdit'), handle(async (req, res) => {
+  const { branchId, branch_id, reason = null, force = false } = req.body || {};
+  const result = await orders.assignOrderToStore(req.params.id, { branchId: branchId ?? branch_id, reason, force: Boolean(force) }, context(req));
+  await audit(req, 'ASSIGN_STORE', result.order, `Assigned online order ${result.order.order_no} to ${result.branch.name}`, {
+    assigned_branch_id: result.branch.id, assigned_branch_name: result.branch.name, order_status: result.order.order_status,
+  });
+  return res.json({ success: true, ...result });
+}));
 
-router.get('/:id/check-stock', requireCrmPermission('pos', 'canView'), async (req, res, next) => {
-  try {
-    const data = await getOnlineOrderById(req.params.id, { user: req.crmUser, enforceBranchIsolation: false });
-    if (!data) return res.status(404).json({ success: false, error: 'Online order not found' });
-    const branchId = req.query.branchId ? Number(req.query.branchId) : null;
-    const stock = await checkOrderStockForBranch(crmPool, data.order.items || [], branchId);
-    return res.json({ success: true, ...stock });
-  } catch (err) {
-    return next(err);
-  }
-});
+router.patch('/:id/status', can('canEdit'), handle(async (req, res) => {
+  const { status, reason = null } = req.body || {};
+  const result = await orders.updateOrderStatus(req.params.id, { status, reason }, context(req));
+  await audit(req, 'STATUS_CHANGE', result.order, `Updated online order ${result.order.order_no} to ${result.order.order_status}`, { order_status: result.order.order_status, reason });
+  return res.json({ success: true, ...result });
+}));
 
-router.patch('/:id/assign-store', requireCrmPermission('pos', 'canEdit'), async (req, res, next) => {
-  try {
-    const result = await assignOrderToStore(
-      req.params.id,
-      {
-        branchId: req.body?.branchId ?? req.body?.branch_id,
-        reason: req.body?.reason || null,
-        force: Boolean(req.body?.force),
-      },
-      { actor: req.crmUser, requestId: req.requestId }
-    );
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'ASSIGN_STORE',
-      module: 'Online Orders',
-      entityType: 'OnlineOrder',
-      entityId: result.order.id,
-      description: `Assigned online order ${result.order.order_no} to ${result.branch.name}`,
-      newValues: { assigned_branch_id: result.branch.id, assigned_branch_name: result.branch.name, order_status: result.order.order_status },
-    });
-    return res.json({ success: true, ...result });
-  } catch (err) {
-    if (err.details) {
-      return res.status(err.statusCode || 409).json({ success: false, error: err.message, ...err.details });
-    }
-    return next(err);
-  }
-});
-
-router.patch('/:id/status', requireCrmPermission('pos', 'canEdit'), async (req, res, next) => {
-  try {
-    const result = await updateOrderStatus(
-      req.params.id,
-      { status: req.body?.status, reason: req.body?.reason || null },
-      { actor: req.crmUser, requestId: req.requestId, enforceBranchIsolation: false }
-    );
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'STATUS_CHANGE',
-      module: 'Online Orders',
-      entityType: 'OnlineOrder',
-      entityId: result.order.id,
-      description: `Updated online order ${result.order.order_no} to ${result.order.order_status}`,
-      newValues: { order_status: result.order.order_status, reason: req.body?.reason || null },
-    });
-    return res.json({ success: true, ...result });
-  } catch (err) {
-    return next(err);
-  }
-});
-
-router.post('/:id/assign-delivery', requireCrmPermission('pos', 'canEdit'), async (req, res, next) => {
-  try {
-    const result = await assignDeliveryAgent(
-      req.params.id,
-      { agentId: req.body?.agentId ?? req.body?.agent_id, agentName: req.body?.agentName ?? req.body?.agent_name },
-      { actor: req.crmUser, requestId: req.requestId }
-    );
-    await recordCrmAudit({
-      req,
-      actor: req.crmUser,
-      action: 'ASSIGN_DELIVERY',
-      module: 'Online Orders',
-      entityType: 'OnlineOrder',
-      entityId: result.order.id,
-      description: `Assigned delivery agent ${result.order.delivery_agent_name} to ${result.order.order_no}`,
-    });
-    return res.json({ success: true, ...result });
-  } catch (err) {
-    return next(err);
-  }
-});
+router.post('/:id/assign-delivery', can('canEdit'), handle(async (req, res) => {
+  const { agentId, agent_id, agentName, agent_name } = req.body || {};
+  const result = await orders.assignDeliveryAgent(req.params.id, { agentId: agentId ?? agent_id, agentName: agentName ?? agent_name }, context(req));
+  await audit(req, 'ASSIGN_DELIVERY', result.order, `Assigned delivery agent ${result.order.delivery_agent_name} to ${result.order.order_no}`);
+  return res.json({ success: true, ...result });
+}));
 
 module.exports = router;

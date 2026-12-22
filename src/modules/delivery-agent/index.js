@@ -1,68 +1,33 @@
+/** Orders that are ready for the courier. Used with a CRM login. */
 const express = require('express');
-const { authenticate } = require('../auth/authorization/authorize.middleware');
-const { moduleErrorHandler } = require('../../common/middleware/errorHandler');
-const {
-  listOnlineOrders,
-  assignDeliveryAgent,
-  updateOrderStatus,
-} = require('../crm/online-orders/onlineOrders.service');
+const { handle } = require('../../common/http/respond');
+const { authenticateCrm } = require('../crm/middleware/crmAuth');
+const orders = require('../orders/onlineOrder.service');
 
-const subRouter = (subDomain) => {
-  const r = express.Router();
-  r.use(authenticate);
-  r.get('/', (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', module: subDomain, items: [] }));
-  return r;
-};
+const router = express.Router();
+router.get('/health', (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', status: 'UP' }));
+router.use(authenticateCrm);
 
-const createDeliveryAgentRouter = () => {
-  const router = express.Router();
-  router.get('/health', (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', status: 'UP' }));
+/** Couriers pick up at every store, so their list is not limited to one branch. */
+const EVERY_BRANCH = { roleName: 'Super Admin' };
 
-  router.get('/orders', authenticate, async (req, res, next) => {
-    try {
-      const status = req.query.status || 'READY_FOR_DISPATCH';
-      const data = await listOnlineOrders({ query: { ...req.query, status }, user: { roleName: 'Super Admin' }, enforceBranchIsolation: false });
-      return res.json({ success: true, ...data });
-    } catch (err) {
-      return next(err);
-    }
-  });
+router.get('/orders', handle(async (req, res) => {
+  const query = { ...req.query, status: req.query.status || 'READY_FOR_DISPATCH' };
+  return res.json({ success: true, ...(await orders.listOnlineOrders({ query, user: EVERY_BRANCH })) });
+}));
+router.post('/orders/:id/assign', handle(async (req, res) => {
+  const { agentId = req.crmUser.id, agentName = req.crmUser.name } = req.body || {};
+  return res.json({ success: true, ...(await orders.assignDeliveryAgent(req.params.id, { agentId, agentName }, { actor: req.crmUser, requestId: req.requestId })) });
+}));
+router.patch('/orders/:id/status', handle(async (req, res) => {
+  const { status, reason = null } = req.body || {};
+  const actor = { ...req.crmUser, ...EVERY_BRANCH };
+  return res.json({ success: true, ...(await orders.updateOrderStatus(req.params.id, { status, reason }, { actor, requestId: req.requestId })) });
+}));
 
-  router.post('/orders/:id/assign', authenticate, async (req, res, next) => {
-    try {
-      const result = await assignDeliveryAgent(
-        req.params.id,
-        { agentId: req.body?.agentId ?? req.user?.id, agentName: req.body?.agentName ?? req.user?.name },
-        { actor: req.user, requestId: req.requestId }
-      );
-      return res.json({ success: true, ...result });
-    } catch (err) {
-      return next(err);
-    }
-  });
+// Not built yet. The addresses answer with an empty list, as before.
+for (const module of ['agents', 'assignments', 'deliveries', 'tracking', 'proof-of-delivery', 'settlements']) {
+  router.get(`/${module}`, (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', module, items: [] }));
+}
 
-  router.patch('/orders/:id/status', authenticate, async (req, res, next) => {
-    try {
-      const result = await updateOrderStatus(
-        req.params.id,
-        { status: req.body?.status, reason: req.body?.reason || null },
-        { actor: { ...req.user, roleName: 'Super Admin' }, requestId: req.requestId }
-      );
-      return res.json({ success: true, ...result });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  router.use('/agents', subRouter('agents'));
-  router.use('/assignments', subRouter('assignments'));
-  router.use('/deliveries', subRouter('deliveries'));
-  router.use('/tracking', subRouter('tracking'));
-  router.use('/proof-of-delivery', subRouter('proof-of-delivery'));
-  router.use('/settlements', subRouter('settlements'));
-
-  router.use(moduleErrorHandler('DELIVERY_AGENT'));
-  return router;
-};
-
-module.exports = { createDeliveryAgentRouter };
+module.exports = router;

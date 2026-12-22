@@ -1,456 +1,152 @@
-const { crmPool } = require('../config/crmDatabase');
+/** Store staff. They are never deleted, because bills and commissions refer to them. */
+const { crm, crmPool, crmTransaction } = require('../../../database');
+const { badRequest, notFound } = require('../../../common/http/errors');
+const { parsePage, pageMeta } = require('../../../common/http/pagination');
+const { f, parseFields, idOf } = require('../../../common/validators/fields');
+const { searchIn } = require('../shared/records');
 
-const CRM_OWNED_SQL = `e.source = 'HOPKID_CRM' AND e."employeeCode" NOT ILIKE 'SUPERADMIN%'`;
+const ACTIVE = { equals: 'active', mode: 'insensitive' };
+/** Rows of the old HR import and the hidden super admin are not shop staff. */
+const SHOP_STAFF = { source: 'HOPKID_CRM', NOT: { employeeCode: { startsWith: 'SUPERADMIN', mode: 'insensitive' } } };
+const SORT_COLUMNS = { createdAt: 'createdAt', name: 'firstName', employeeCode: 'employeeCode', designation: 'designation', status: 'status' };
+const SEARCH_COLUMNS = ['firstName', 'lastName', 'employeeCode', 'mobileNumber', 'designation', 'email'];
 
-const ELIGIBLE_SALES_SQL = `
-  LOWER(COALESCE(e.status, '')) = 'active'
-  AND e.source = 'HOPKID_CRM'
-  AND e."employeeCode" NOT ILIKE 'SUPERADMIN%'
-`;
-
-const SORT_COLUMNS = {
-  createdAt: 'e."createdAt"',
-  name: 'e."firstName"',
-  employeeCode: 'e."employeeCode"',
-  designation: 'e.designation',
-  status: 'e.status',
-};
-
-const formatEmployeeCode = (num) => String(num).padStart(3, '0');
-
-let tableAndSeqReady = false;
-async function ensureCrmEmployeeSchema(client = crmPool) {
-  if (tableAndSeqReady) return;
-  await client.query(`
-    CREATE TABLE IF NOT EXISTS "CrmEmployee" (
-      id SERIAL PRIMARY KEY,
-      "employeeCode" text UNIQUE NOT NULL,
-      "firstName" text NOT NULL,
-      "lastName" text NOT NULL DEFAULT '',
-      designation text NOT NULL DEFAULT 'Sales Executive',
-      "mobileNumber" text,
-      email text,
-      department text,
-      "branchId" integer REFERENCES "CrmBranch"(id) ON UPDATE CASCADE ON DELETE SET NULL,
-      "joiningDate" date,
-      "commissionPercentage" double precision NOT NULL DEFAULT 0,
-      salary double precision NOT NULL DEFAULT 0,
-      status text NOT NULL DEFAULT 'active',
-      source text NOT NULL DEFAULT 'HOPKID_CRM',
-      "createdAt" timestamp(3) without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      "updatedAt" timestamp(3) without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  await client.query(`CREATE SEQUENCE IF NOT EXISTS crm_numeric_employee_code_seq START WITH 1 INCREMENT BY 1`);
-  const maxRes = await client.query(`
-    SELECT COALESCE(MAX(CAST("employeeCode" AS INTEGER)), 0) AS max_num
-    FROM "CrmEmployee"
-    WHERE "employeeCode" ~ '^[0-9]+$'
-  `);
-  const seqRes = await client.query(`SELECT last_value, is_called FROM crm_numeric_employee_code_seq`);
-  const currentMax = Number(maxRes.rows[0]?.max_num || 0);
-  const seqVal = Number(seqRes.rows[0]?.last_value || 1);
-  const isCalled = Boolean(seqRes.rows[0]?.is_called);
-  // With no numeric codes yet (currentMax 0) there is nothing to sync, and setval(seq, 0) is an
-  // error because a sequence starts at 1. That made every employees request fail on a new database.
-  if (currentMax > 0 && currentMax >= (isCalled ? seqVal : seqVal - 1)) {
-    await client.query(`SELECT setval('crm_numeric_employee_code_seq', $1, true)`, [currentMax]);
-  }
-  tableAndSeqReady = true;
-}
-
-const mapEmployeeRow = (r) => ({
-  id: r.id,
-  employeeCode: r.employeeCode,
-  name: `${r.firstName || ''} ${r.lastName || ''}`.trim() || r.employeeCode,
-  designation: r.designation || 'Sales Associate',
-  branchId: r.branchId ?? null,
-  isActive: String(r.status || '').toLowerCase() === 'active',
-});
-
-const mapFullEmployeeRow = (r, includeSalary = false) => ({
-  id: r.id,
-  employeeCode: r.employeeCode,
-  firstName: r.firstName || '',
-  lastName: r.lastName || '',
-  name: `${r.firstName || ''} ${r.lastName || ''}`.trim() || r.employeeCode,
-  designation: r.designation || '—',
-  phone: r.mobileNumber || '',
-  email: r.email || '',
-  department: r.department || '',
-  branchId: r.branchId ?? null,
-  branchName: r.branchName || '',
-  commissionPercentage: Number(r.commissionPercentage || 0),
-  salary: includeSalary ? Number(r.salary || 0) : null,
+const nameOf = (e) => `${e.firstName || ''} ${e.lastName || ''}`.trim() || e.employeeCode;
+const isActive = (e) => String(e.status || '').toLowerCase() === 'active';
+const toSalesman = (e) => ({ id: e.id, employeeCode: e.employeeCode, name: nameOf(e), designation: e.designation || 'Sales Associate', branchId: e.branchId ?? null, isActive: isActive(e) });
+const toEmployee = (e, includeSalary = false) => ({
+  id: e.id,
+  employeeCode: e.employeeCode,
+  firstName: e.firstName || '',
+  lastName: e.lastName || '',
+  name: nameOf(e),
+  designation: e.designation || '—',
+  phone: e.mobileNumber || '',
+  email: e.email || '',
+  department: e.department || '',
+  branchId: e.branchId ?? null,
+  branchName: e.branch?.name || '',
+  commissionPercentage: Number(e.commissionPercentage || 0),
+  salary: includeSalary ? Number(e.salary || 0) : null,
   salaryRestricted: !includeSalary,
-  joiningDate: r.joiningDate ? new Date(r.joiningDate).toISOString().slice(0, 10) : null,
-  status: String(r.status || '').toLowerCase() === 'active' ? 'ACTIVE' : 'INACTIVE',
-  isActive: String(r.status || '').toLowerCase() === 'active',
-  createdAt: r.createdAt,
-  updatedAt: r.updatedAt,
+  joiningDate: e.joiningDate ? e.joiningDate.toISOString().slice(0, 10) : null,
+  status: isActive(e) ? 'ACTIVE' : 'INACTIVE',
+  isActive: isActive(e),
+  createdAt: e.createdAt,
+  updatedAt: e.updatedAt,
 });
 
-const splitFullName = (fullName, firstName, lastName) => {
-  if (firstName !== undefined && String(firstName).trim()) {
-    return { firstName: String(firstName).trim(), lastName: String(lastName || '').trim() };
-  }
-  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
-  return { firstName: parts[0] || '', lastName: parts.slice(1).join(' ') || '' };
-};
+/** Every word has to match, so that "Asha Patil" finds first and last name. */
+const searchWhere = (search) => ({ AND: String(search || '').trim().split(/\s+/).filter(Boolean).map((word) => searchIn(word, ...SEARCH_COLUMNS)) });
 
-async function resolveCrmBranchId(branchId) {
-  if (branchId === undefined || branchId === null || branchId === '') return null;
-  const numericId = Number(branchId);
-  if (!Number.isInteger(numericId) || numericId <= 0) return null;
-  const res = await crmPool.query(`SELECT id FROM "CrmBranch" WHERE id = $1 LIMIT 1`, [numericId]);
-  return res.rows[0]?.id ?? null;
-}
-
-async function listEligibleSalesmen({ branchId, search, page = 1, limit = 50 } = {}) {
-  await ensureCrmEmployeeSchema();
-  const params = [];
-  const clauses = [ELIGIBLE_SALES_SQL];
-
-  if (branchId !== undefined && branchId !== null && String(branchId).trim() !== '') {
-    const bId = Number(branchId);
-    if (!Number.isNaN(bId) && bId > 0) {
-      params.push(bId);
-      clauses.push(`(e."branchId" = $${params.length} OR e."branchId" IS NULL)`);
-    }
-  }
-
-  if (search && String(search).trim()) {
-    params.push(`%${String(search).trim()}%`);
-    const p = `$${params.length}`;
-    clauses.push(
-      `(e."firstName" ILIKE ${p} OR e."lastName" ILIKE ${p} OR CONCAT(e."firstName", ' ', e."lastName") ILIKE ${p} OR e."employeeCode" ILIKE ${p} OR COALESCE(e."mobileNumber", '') ILIKE ${p} OR COALESCE(e.designation, '') ILIKE ${p})`
-    );
-  }
-
-  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 50));
-  const safePage = Math.max(1, Number(page) || 1);
-  const offset = (safePage - 1) * safeLimit;
-
-  const result = await crmPool.query(
-    `
-      SELECT e.id, e."employeeCode", e."firstName", e."lastName", e.designation, e.status, e."branchId"
-      FROM "CrmEmployee" e
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY e."firstName" ASC, e."lastName" ASC
-      LIMIT ${safeLimit} OFFSET ${offset}
-    `,
-    params
-  );
-  return result.rows.map(mapEmployeeRow);
+async function listEligibleSalesmen({ branchId, search, page, limit } = {}) {
+  const { skip, take } = parsePage({ page, limit }, 50);
+  const branch = Number(branchId);
+  const rows = await crm.crmEmployee.findMany({
+    where: { ...SHOP_STAFF, status: ACTIVE, ...(branch > 0 ? { OR: [{ branchId: branch }, { branchId: null }] } : {}), ...searchWhere(search) },
+    orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+    skip,
+    take,
+  });
+  return rows.map(toSalesman);
 }
 
 async function validateEligibleSalesman(salesmanId, branchId) {
-  await ensureCrmEmployeeSchema();
   const id = Number(salesmanId);
   if (!Number.isInteger(id) || id <= 0) return { valid: false, error: 'Invalid salesmanId' };
-
-  const res = await crmPool.query(
-    `SELECT id, "employeeCode", "firstName", "lastName", designation, status, "branchId" FROM "CrmEmployee" WHERE id = $1 LIMIT 1`,
-    [id]
-  );
-  const row = res.rows[0];
-  if (!row) return { valid: false, error: 'Selected salesman does not exist' };
-  if (String(row.status || '').toLowerCase() !== 'active') {
-    return { valid: false, error: 'Selected salesman is inactive' };
-  }
-  if (branchId && row.branchId && Number(row.branchId) !== Number(branchId)) {
-    return { valid: false, error: 'Selected salesman is not assigned to this branch/store' };
-  }
-  return { valid: true, salesman: mapEmployeeRow(row) };
+  const employee = await crm.crmEmployee.findUnique({ where: { id } });
+  if (!employee) return { valid: false, error: 'Selected salesman does not exist' };
+  if (!isActive(employee)) return { valid: false, error: 'Selected salesman is inactive' };
+  if (branchId && employee.branchId && employee.branchId !== Number(branchId)) return { valid: false, error: 'Selected salesman is not assigned to this branch/store' };
+  return { valid: true, salesman: toSalesman(employee) };
 }
 
-async function listHrmEmployees({
-  page = 1,
-  limit = 20,
-  search = '',
-  status = 'ALL',
-  branchId,
-  designation = '',
-  sortBy = 'createdAt',
-  sortOrder = 'desc',
-  includeSalary = false,
-} = {}) {
-  await ensureCrmEmployeeSchema();
-  const params = [];
-  const clauses = [CRM_OWNED_SQL];
-  const normalizedStatus = String(status || 'ALL').toUpperCase();
-  if (normalizedStatus === 'ACTIVE') clauses.push(`LOWER(COALESCE(e.status, '')) = 'active'`);
-  else if (normalizedStatus === 'INACTIVE') clauses.push(`LOWER(COALESCE(e.status, '')) <> 'active'`);
-
-  if (branchId !== undefined && branchId !== null && String(branchId).trim() !== '') {
-    const bId = Number(branchId);
-    if (!Number.isNaN(bId) && bId > 0) {
-      params.push(bId);
-      clauses.push(`e."branchId" = $${params.length}`);
-    }
-  }
-
-  if (designation && String(designation).trim()) {
-    params.push(String(designation).trim());
-    clauses.push(`LOWER(COALESCE(e.designation, '')) = LOWER($${params.length})`);
-  }
-
-  if (search && String(search).trim()) {
-    params.push(`%${String(search).trim()}%`);
-    const p = `$${params.length}`;
-    clauses.push(
-      `(e."firstName" ILIKE ${p} OR e."lastName" ILIKE ${p} OR CONCAT(e."firstName", ' ', e."lastName") ILIKE ${p} OR e."employeeCode" ILIKE ${p} OR COALESCE(e."mobileNumber", '') ILIKE ${p} OR COALESCE(e.designation, '') ILIKE ${p} OR COALESCE(e.email, '') ILIKE ${p})`
-    );
-  }
-
-  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 20));
-  const safePage = Math.max(1, Number(page) || 1);
-  const offset = (safePage - 1) * safeLimit;
-  const sortCol = SORT_COLUMNS[String(sortBy)] || SORT_COLUMNS.createdAt;
-  const sortDir = String(sortOrder).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
-  const whereSql = clauses.join(' AND ');
-
-  const [countRes, listRes, desigRes] = await Promise.all([
-    crmPool.query(`SELECT COUNT(*)::int AS total FROM "CrmEmployee" e WHERE ${whereSql}`, params),
-    crmPool.query(
-      `
-        SELECT e.*, b.name AS "branchName"
-        FROM "CrmEmployee" e
-        LEFT JOIN "CrmBranch" b ON b.id = e."branchId"
-        WHERE ${whereSql}
-        ORDER BY ${sortCol} ${sortDir}, e.id DESC
-        LIMIT ${safeLimit} OFFSET ${offset}
-      `,
-      params
-    ),
-    crmPool.query(
-      `SELECT DISTINCT e.designation FROM "CrmEmployee" e WHERE ${CRM_OWNED_SQL} AND e.designation IS NOT NULL AND TRIM(e.designation) <> '' ORDER BY e.designation ASC`
-    ),
+async function listEmployees(query, includeSalary) {
+  const status = String(query.status || 'ALL').toUpperCase();
+  const where = {
+    ...SHOP_STAFF,
+    ...(status === 'ACTIVE' ? { status: ACTIVE } : status === 'INACTIVE' ? { NOT: [SHOP_STAFF.NOT, { status: ACTIVE }] } : {}),
+    ...(Number(query.branchId) > 0 ? { branchId: Number(query.branchId) } : {}),
+    ...(query.designation ? { designation: { equals: String(query.designation).trim(), mode: 'insensitive' } } : {}),
+    ...searchWhere(query.search),
+  };
+  const paging = parsePage(query);
+  const orderBy = [{ [SORT_COLUMNS[query.sortBy] || 'createdAt']: String(query.sortOrder).toLowerCase() === 'asc' ? 'asc' : 'desc' }, { id: 'desc' }];
+  const [rows, total, designations] = await Promise.all([
+    crm.crmEmployee.findMany({ where, include: { branch: true }, orderBy, skip: paging.skip, take: paging.take }),
+    crm.crmEmployee.count({ where }),
+    crm.crmEmployee.findMany({ where: SHOP_STAFF, distinct: ['designation'], select: { designation: true }, orderBy: { designation: 'asc' } }),
   ]);
-
-  const total = Number(countRes.rows[0]?.total || 0);
   return {
-    employees: listRes.rows.map((r) => mapFullEmployeeRow(r, includeSalary)),
-    pagination: { page: safePage, limit: safeLimit, total, totalPages: Math.max(1, Math.ceil(total / safeLimit)) },
-    filterOptions: { designations: desigRes.rows.map((r) => r.designation) },
+    employees: rows.map((e) => toEmployee(e, includeSalary)),
+    pagination: pageMeta(paging, total),
+    filterOptions: { designations: designations.map((d) => d.designation).filter(Boolean) },
   };
 }
 
-async function getHrmEmployeeById(id, { includeSalary = false } = {}) {
-  await ensureCrmEmployeeSchema();
-  const numericId = Number(id);
-  if (!Number.isInteger(numericId) || numericId <= 0) return null;
-  const res = await crmPool.query(
-    `
-      SELECT e.*, b.name AS "branchName"
-      FROM "CrmEmployee" e
-      LEFT JOIN "CrmBranch" b ON b.id = e."branchId"
-      WHERE e.id = $1 AND ${CRM_OWNED_SQL} LIMIT 1
-    `,
-    [numericId]
-  );
-  return res.rows[0] ? mapFullEmployeeRow(res.rows[0], includeSalary) : null;
+async function findEmployee(id, tx = crm) {
+  const employee = await tx.crmEmployee.findFirst({ where: { id: idOf(id, 'employee'), ...SHOP_STAFF }, include: { branch: true } });
+  if (!employee) throw notFound('Employee not found');
+  return employee;
 }
 
+async function stats() {
+  const [total, active] = await Promise.all([crm.crmEmployee.count({ where: SHOP_STAFF }), crm.crmEmployee.count({ where: { ...SHOP_STAFF, status: ACTIVE } })]);
+  return { total, active, inactive: total - active };
+}
+
+const formatCode = (number) => String(number).padStart(3, '0');
+
+/** What the next code will probably be. Another new employee can still take it first. */
 async function previewNextEmployeeCode() {
-  await ensureCrmEmployeeSchema();
-  const seqRes = await crmPool.query(`SELECT last_value, is_called FROM crm_numeric_employee_code_seq`);
-  const lastVal = Number(seqRes.rows[0]?.last_value || 0);
-  const isCalled = Boolean(seqRes.rows[0]?.is_called);
-  const nextNum = isCalled ? lastVal + 1 : Math.max(1, lastVal);
-  return formatEmployeeCode(nextNum);
+  const { rows: [{ last_value: last, is_called: used }] } = await crmPool.query('SELECT last_value::int, is_called FROM crm_numeric_employee_code_seq');
+  return formatCode(used ? last + 1 : last);
 }
 
-async function allocateNextEmployeeCode(client) {
-  await ensureCrmEmployeeSchema(client);
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    const seqRes = await client.query(`SELECT nextval('crm_numeric_employee_code_seq')::int AS num`);
-    const candidate = formatEmployeeCode(seqRes.rows[0].num);
-    const exists = await client.query(`SELECT 1 FROM "CrmEmployee" WHERE "employeeCode" = $1 LIMIT 1`, [candidate]);
-    if (exists.rowCount === 0) return candidate;
-  }
-  const err = new Error('Unable to allocate a unique employee code');
-  err.statusCode = 500;
-  throw err;
-}
-
-async function createHrmEmployee(payload, { includeSalary = true } = {}) {
-  const { firstName, lastName } = splitFullName(payload.name, payload.firstName, payload.lastName);
-  if (!firstName) {
-    const err = new Error('Employee name is required');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const phone =
-    payload.phone || payload.mobileNumber
-      ? String(payload.phone || payload.mobileNumber).trim()
-      : null;
-  if (phone && !/^[0-9+\-\s()]{7,20}$/.test(phone)) {
-    const err = new Error('Please enter a valid phone number');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const commissionPercentage =
-    payload.commissionPercentage !== undefined && payload.commissionPercentage !== ''
-      ? Number(payload.commissionPercentage)
-      : 0;
-  if (!Number.isFinite(commissionPercentage) || commissionPercentage < 0 || commissionPercentage > 100) {
-    const err = new Error('Commission percentage must be between 0 and 100');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const salary = payload.salary !== undefined && payload.salary !== '' ? Number(payload.salary) : 0;
-  if (!Number.isFinite(salary) || salary < 0) {
-    const err = new Error('Salary must be a non-negative number');
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const status = String(payload.status || 'active').toLowerCase() === 'inactive' ? 'inactive' : 'active';
-  const branchId = await resolveCrmBranchId(payload.branchId);
-  const joiningDate = payload.joiningDate ? String(payload.joiningDate).slice(0, 10) : null;
-
-  const client = await crmPool.connect();
-  try {
-    await client.query('BEGIN');
-    const employeeCode = await allocateNextEmployeeCode(client);
-    const ins = await client.query(
-      `
-        INSERT INTO "CrmEmployee" (
-          "employeeCode", "firstName", "lastName", designation, "mobileNumber", email, department,
-          "joiningDate", status, "commissionPercentage", salary, "branchId", source, "createdAt", "updatedAt"
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'HOPKID_CRM', NOW(), NOW())
-        RETURNING id
-      `,
-      [
-        employeeCode,
-        firstName,
-        lastName,
-        payload.designation ? String(payload.designation).trim() : 'Sales Executive',
-        phone,
-        payload.email ? String(payload.email).trim() : null,
-        payload.department ? String(payload.department).trim() : null,
-        joiningDate && /^\d{4}-\d{2}-\d{2}$/.test(joiningDate) ? joiningDate : null,
-        status,
-        commissionPercentage,
-        salary,
-        branchId,
-      ]
-    );
-    await client.query('COMMIT');
-    return getHrmEmployeeById(ins.rows[0].id, { includeSalary });
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
-  } finally {
-    client.release();
+/** Skips codes that were typed in by hand. */
+async function nextEmployeeCode(tx) {
+  for (;;) {
+    const [{ num }] = await tx.$queryRaw`SELECT nextval('crm_numeric_employee_code_seq')::int AS num`;
+    const code = formatCode(num);
+    if (!(await tx.crmEmployee.findUnique({ where: { employeeCode: code } }))) return code;
   }
 }
 
-async function updateHrmEmployee(id, payload, { includeSalary = true } = {}) {
-  const numericId = Number(id);
-  const existing = await getHrmEmployeeById(numericId, { includeSalary: true });
-  if (!existing) {
-    const err = new Error('Employee not found');
-    err.statusCode = 404;
-    throw err;
-  }
-
-  const { firstName, lastName } = splitFullName(payload.name ?? existing.name, payload.firstName, payload.lastName);
-  const status =
-    payload.status !== undefined
-      ? String(payload.status).toLowerCase() === 'inactive'
-        ? 'inactive'
-        : 'active'
-      : existing.isActive
-      ? 'active'
-      : 'inactive';
-  const commissionPercentage =
-    payload.commissionPercentage !== undefined ? Number(payload.commissionPercentage) : existing.commissionPercentage;
-  const salary =
-    payload.salary !== undefined && payload.salary !== '' ? Number(payload.salary) : Number(existing.salary || 0);
-  const branchId = payload.branchId !== undefined ? await resolveCrmBranchId(payload.branchId) : existing.branchId;
-  const joiningDate =
-    payload.joiningDate !== undefined
-      ? payload.joiningDate
-        ? String(payload.joiningDate).slice(0, 10)
-        : null
-      : existing.joiningDate;
-
-  await crmPool.query(
-    `
-      UPDATE "CrmEmployee"
-      SET "firstName" = $1,
-          "lastName" = $2,
-          designation = $3,
-          "mobileNumber" = $4,
-          "joiningDate" = $5,
-          status = $6,
-          "commissionPercentage" = $7,
-          salary = $8,
-          "branchId" = $9,
-          "updatedAt" = NOW()
-      WHERE id = $10
-    `,
-    [
-      firstName || existing.firstName,
-      lastName,
-      payload.designation !== undefined ? String(payload.designation).trim() : existing.designation,
-      payload.phone !== undefined || payload.mobileNumber !== undefined
-        ? String(payload.phone ?? payload.mobileNumber ?? '').trim() || null
-        : existing.phone || null,
-      joiningDate && /^\d{4}-\d{2}-\d{2}$/.test(joiningDate) ? joiningDate : null,
-      status,
-      Number.isFinite(commissionPercentage) ? commissionPercentage : 0,
-      Number.isFinite(salary) && salary >= 0 ? salary : 0,
-      branchId,
-      numericId,
-    ]
-  );
-
-  const updated = await getHrmEmployeeById(numericId, { includeSalary });
-  return { existing, updated };
-}
-
-async function getHrmEmployeeStats() {
-  await ensureCrmEmployeeSchema();
-  const res = await crmPool.query(`
-    SELECT
-      COUNT(*)::int AS total,
-      COUNT(*) FILTER (WHERE LOWER(COALESCE(e.status, '')) = 'active')::int AS active,
-      COUNT(*) FILTER (WHERE LOWER(COALESCE(e.status, '')) <> 'active')::int AS inactive
-    FROM "CrmEmployee" e
-    WHERE ${CRM_OWNED_SQL}
-  `);
-  return res.rows[0] || { total: 0, active: 0, inactive: 0 };
-}
-
-async function setHrmEmployeeStatus(id, nextStatus, { includeSalary = false } = {}) {
-  const numericId = Number(id);
-  const existing = await getHrmEmployeeById(numericId, { includeSalary: true });
-  if (!existing) {
-    const err = new Error('Employee not found');
-    err.statusCode = 404;
-    throw err;
-  }
-  const normalized = String(nextStatus || '').toLowerCase() === 'inactive' ? 'inactive' : 'active';
-  await crmPool.query(`UPDATE "CrmEmployee" SET status = $1, "updatedAt" = NOW() WHERE id = $2`, [normalized, numericId]);
-  const updated = await getHrmEmployeeById(numericId, { includeSalary });
-  return { existing, updated };
-}
-
-module.exports = {
-  listEligibleSalesmen,
-  validateEligibleSalesman,
-  listHrmEmployees,
-  getHrmEmployeeById,
-  createHrmEmployee,
-  updateHrmEmployee,
-  setHrmEmployeeStatus,
-  getHrmEmployeeStats,
-  previewNextEmployeeCode,
+const FIELDS = {
+  firstName: f.string({ max: 80 }),
+  lastName: f.string({ max: 80, allowEmpty: true }),
+  designation: f.string({ max: 100 }),
+  mobileNumber: f.string({ max: 20, nullable: true, pattern: /^[0-9+\-\s()]{7,20}$/, message: 'Please enter a valid phone number' }),
+  email: f.email({ nullable: true }),
+  department: f.string({ max: 100, nullable: true }),
+  branchId: f.int({ min: 1, nullable: true }),
+  joiningDate: f.date({ nullable: true }),
+  commissionPercentage: f.number({ min: 0, max: 100 }),
+  salary: f.number({ min: 0 }),
+  status: f.oneOf(['active', 'inactive']),
 };
+
+async function readEmployee(body = {}) {
+  const input = { ...body, mobileNumber: body.phone ?? body.mobileNumber };
+  if (!String(body.firstName || '').trim() && body.name) {
+    const [first, ...rest] = String(body.name).trim().split(/\s+/);
+    Object.assign(input, { firstName: first, lastName: rest.join(' ') });
+  }
+  const data = parseFields(input, FIELDS);
+  if (data.branchId && !(await crm.crmBranch.findUnique({ where: { id: data.branchId } }))) throw badRequest('Branch not found.');
+  return data;
+}
+
+async function createEmployee(body) {
+  const data = await readEmployee(body);
+  if (!data.firstName) throw badRequest('Employee name is required');
+  return crmTransaction(async (tx) => tx.crmEmployee.create({ data: { ...data, employeeCode: await nextEmployeeCode(tx) }, include: { branch: true } }));
+}
+
+async function updateEmployee(id, body) {
+  const existing = await findEmployee(id);
+  const updated = await crm.crmEmployee.update({ where: { id: existing.id }, data: await readEmployee(body), include: { branch: true } });
+  return { existing, updated };
+}
+
+module.exports = { toEmployee, listEligibleSalesmen, validateEligibleSalesman, listEmployees, findEmployee, stats, previewNextEmployeeCode, createEmployee, updateEmployee };

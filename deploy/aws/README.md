@@ -29,22 +29,22 @@ Names are snake_case: stack `hopkid`, containers `hopkid_*`, network `hopkid_net
 - `nginx/<domain>.conf`: HTTP vhosts. certbot added the TLS blocks on the server.
 - `setup_domain.sh`: one Let's Encrypt certificate for all four names. Renewal is automatic.
 - `migrate.sh`: runs `db/migrate.js` from the pinned API image in a one-off container. `backend.sh` calls it on every deploy.
-- `secrets/crm_admin.env` (mode 600, on the server only): `CRM_ADMIN_EMAIL` and `CRM_ADMIN_PASSWORD` for the first CRM Super Admin. `migrate.sh` passes them to the runner, never to the live container.
+- `secrets/crm_admin.env` (mode 600, on the server only): the email and password of the first CRM and ecommerce Super Admins (see below). `migrate.sh` passes them to the runner, never to the live container.
 
 ## Database migrations
 
-- Files live in the backend repo: `db/migrations/crm/NNNN_name.sql` for `hopkid_crm`, and `db/migrations/main/NNNN_name.sql` for `hopkid` (none yet).
-- Each file runs once, in name order, in one transaction, and is recorded in `public.schema_migrations` of its database. A failed file is rolled back completely.
-- To change the schema, add a new, higher-numbered file. Never edit a file that has shipped.
-- `0001_crm_baseline.sql` is the full CRM schema (a `pg_dump`). A database that already has `"CrmUser"` records it as applied without running it.
-- First admin: while `"CrmUser"` is empty and `secrets/crm_admin.env` is present, the runner creates one Super Admin (role `Super Admin`, default branch `HK-MUM-01`). Once any CRM user exists it does nothing, so it never resets a password.
+- Files live in the backend repo: `prisma/crm/migrations/NNNN_name/migration.sql` for `hopkid_crm`, and `prisma/main/migrations/NNNN_name/migration.sql` for `hopkid`.
+- Each file runs once, in name order, in one transaction, and is recorded in Prisma's `_prisma_migrations` table of its database. A failed file is rolled back completely. Older entries in `schema_migrations` still count as applied.
+- To change the schema, edit `schema.prisma` and add a new, higher-numbered folder. Never edit a file that has shipped.
+- `crm/0001_crm_baseline` is the first CRM schema. A database that already has `"CrmUser"` records it as applied without running it.
+- First admins: `secrets/crm_admin.env` can hold `CRM_ADMIN_EMAIL`, `CRM_ADMIN_PASSWORD`, `ECOM_ADMIN_EMAIL` and `ECOM_ADMIN_PASSWORD`. While a panel has no users, the runner creates its Super Admin from them. Once any user exists it does nothing, so it never resets a password.
 - Check without changing anything: `./migrate.sh --status`. Run by hand: `./migrate.sh`. Locally: `npm run migrate` or `npm run migrate:status` (reads `.env`).
 
 ## State (2026-12-21)
 
 - First version live on all four names over HTTPS. The certificate covers the four names and expires 2027-03-21 (auto-renews).
 - Databases `hopkid` and `hopkid_crm` on the shared RDS instance `main-postgresql` (the qbapp instance), each with its own role and generated password. TLS to RDS is verified.
-- `db/init.sql` was applied to `hopkid` by hand at setup. The CRM schema is applied to `hopkid_crm` by the migration runner on deploy.
+- The unused `users` table in `hopkid` is from the first setup. The CRM schema is applied to `hopkid_crm` by the migration runner on deploy.
 - A restricted deploy key is in `ubuntu`'s `authorized_keys` (comment `github-actions-hopkid-deploy`). Remove that line to revoke it.
 - The repo secrets `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are set in all four repos.
 - ECR repositories `hopkid-backend`, `hopkid-ecom-site`, `hopkid-ecom-admin` and `hopkid-crm-admin` have a lifecycle policy: keep 5 tagged images, expire untagged images after 1 day.
