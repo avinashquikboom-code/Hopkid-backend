@@ -206,10 +206,28 @@ async function withTaxonomy(tx, lines) {
 }
 
 async function checkout(body, user) {
+  const onlineOrderRef = body?.online_order_id ?? body?.onlineOrderId ?? null;
+  const orderType = String(body?.order_type || '').trim().toUpperCase();
+  const isHold = body.hold === true || String(body.status).toUpperCase() === 'HOLD';
+
+  // Never allow an imported E-commerce online order to create a duplicate Walk-in POS invoice or payment.
+  if (!isHold && (orderType === 'ONLINE_ORDER' || onlineOrderRef)) {
+    throw conflict('Payment and discounts are managed through the original E-commerce order. Process this order via Online Order fulfillment actions to avoid duplicate sales, invoices, or payments.');
+  }
+  const refNo = String(body?.ref_no || '').trim();
+  if (!isHold && /^ONL-/i.test(refNo)) {
+    const existingOnline = await crm.onlineOrder.findFirst({
+      where: { order_no: { equals: refNo, mode: 'insensitive' } },
+      select: { id: true, order_no: true },
+    });
+    if (existingOnline) {
+      throw conflict(`Order ${existingOnline.order_no} is an E-commerce online order. Payment and discounts are managed through the original E-commerce order.`);
+    }
+  }
+
   const items = readItems(body?.items);
   const input = parseFields({ ...body, salesman_id: body.salesman_id ?? body.salesmanId }, FIELDS);
   input.payment_mode = input.payment_mode.toUpperCase();
-  const isHold = body.hold === true || String(body.status).toUpperCase() === 'HOLD';
 
   let salesman = null;
   if (input.salesman_id) {

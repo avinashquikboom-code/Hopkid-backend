@@ -1,5 +1,5 @@
 /** Finding, showing and correcting till bills. */
-const { crm } = require('../../../database');
+const { crm, crmPool } = require('../../../database');
 const { badRequest, forbidden, notFound } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
 const { f, parseFields } = require('../../../common/validators/fields');
@@ -17,19 +17,29 @@ const PAY_LATER = ['CREDIT', 'PAY_LATER', 'PAY LATER'];
 
 /** Older bills have no branch id or no mobile number, so both are looked up by name and customer. */
 async function attach(invoices) {
-  const [branches, customers] = await Promise.all([
+  const customerIds = [...new Set(invoices.map((i) => i.customer_id).filter(Boolean))];
+  const [branches, customers, gstinMap] = await Promise.all([
     crm.crmBranch.findMany(),
-    crm.crmCustomer.findMany({ where: { id: { in: invoices.map((i) => i.customer_id).filter(Boolean) } }, select: { id: true, mobile: true, email: true, city: true } }),
+    crm.crmCustomer.findMany({ where: { id: { in: customerIds } }, select: { id: true, mobile: true, email: true, city: true } }),
+    customerIds.length
+      ? crmPool
+          .query(`SELECT id, gstin FROM "CrmCustomer" WHERE id = ANY($1::int[])`, [customerIds])
+          .then((r) => new Map(r.rows.map((row) => [row.id, row.gstin || null])))
+          .catch(() => new Map())
+      : Promise.resolve(new Map()),
   ]);
   const customerOf = new Map(customers.map((c) => [c.id, c]));
   return invoices.map((invoice) => {
     const branch = branches.find((b) => (invoice.branch_id ? b.id === invoice.branch_id : b.name.toLowerCase() === (invoice.branch_name || '').toLowerCase()));
     const customer = customerOf.get(invoice.customer_id);
+    const adjGstin = invoice.adjustments && typeof invoice.adjustments === 'object' ? invoice.adjustments.customerGstin : null;
+    const customerGstin = adjGstin || gstinMap.get(invoice.customer_id) || null;
     return {
       ...invoice,
       customer_mobile: invoice.customer_mobile || customer?.mobile || null,
       customer_email: customer?.email ?? null,
       customer_city: customer?.city ?? null,
+      customer_gstin: customerGstin || null,
       branch_address: branch?.address ?? null,
       branch_city: branch?.city ?? null,
       branch_state: branch?.state ?? null,

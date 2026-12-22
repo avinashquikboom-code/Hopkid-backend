@@ -58,6 +58,10 @@ const buildInvoicePdfBuffer = ({ invoice, items = [], branch = null }) => {
   drawText(marginX, y, `Customer: ${invoice.customer_name || 'Walk-in Customer'}`, 9.5);
   drawText(330, y, `Mobile: ${invoice.customer_mobile || '-'}`, 9.5);
   y -= 14;
+  if (invoice.customer_gstin) {
+    drawText(marginX, y, `Customer GSTIN: ${invoice.customer_gstin}`, 9.5);
+    y -= 14;
+  }
   drawText(marginX, y, `Salesman: ${invoice.salesman_name || '-'}`, 9.5);
   drawText(330, y, `Payment Mode: ${invoice.payment_mode || 'CASH'}`, 9.5);
   y -= 14;
