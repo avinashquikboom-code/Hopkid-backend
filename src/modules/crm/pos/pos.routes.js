@@ -267,17 +267,36 @@ router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (
         payment_txn_id: txnRef,
       },
     });
-    if (mode === 'CASH') {
-      const openReg = await tx.crmPosRegister.findFirst({
-        where: { status: 'OPEN', ...(order.assigned_branch_id ? { branch_id: order.assigned_branch_id } : {}) },
-        orderBy: { id: 'desc' },
-      });
-      if (openReg) {
+    const targetBranchId = order.assigned_branch_id || actor.branchId || null;
+    const openReg = await tx.crmPosRegister.findFirst({
+      where: { status: 'OPEN', ...(targetBranchId ? { branch_id: Number(targetBranchId) } : {}) },
+      orderBy: { id: 'desc' },
+    });
+    if (openReg) {
+      if (mode === 'CASH') {
         await tx.crmPosRegister.update({
           where: { id: openReg.id },
           data: { expected_cash: { increment: amtP / 100 } },
         });
       }
+      await tx.crmCashControlLog.create({
+        data: {
+          register_id: openReg.id,
+          type: 'ECOMMERCE_PAYMENT',
+          amount: amtP / 100,
+          notes: JSON.stringify({
+            order_id: order.id,
+            order_no: order.order_no,
+            payment_mode: mode,
+            payment_status: nextPaymentStatus,
+            payment_txn_id: txnRef,
+            branch_id: targetBranchId,
+            collected_by_id: actor?.id ?? null,
+            collected_by: actor?.name || 'Staff',
+            collected_at: new Date().toISOString(),
+          }),
+        },
+      });
     }
     await onlineOrders.recordHistory(tx, order, {
       action: 'PAYMENT_COLLECTED',
