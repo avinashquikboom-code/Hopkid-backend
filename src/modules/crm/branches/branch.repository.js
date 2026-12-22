@@ -4,18 +4,44 @@ const { searchIn } = require('../shared/records');
 const insensitive = (value) => ({ equals: value, mode: 'insensitive' });
 
 const listBranches = async ({ search, type, city, active, sortBy, sortOrder, limit, offset }) => {
-  const where = {
-    ...(active === null ? {} : { active }),
-    ...(type ? { type: insensitive(type) } : {}),
-    ...(city ? { city: insensitive(city) } : {}),
-    ...searchIn(search, 'name', 'code', 'city', 'phone', 'gstin'),
-  };
-  const [items, total, cities] = await Promise.all([
-    crm.crmBranch.findMany({ where, orderBy: [{ is_default: 'desc' }, { [sortBy]: sortOrder.toLowerCase() }, { id: 'asc' }], take: limit, skip: offset }),
-    crm.crmBranch.count({ where }),
-    crm.crmBranch.findMany({ distinct: ['city'], select: { city: true }, orderBy: { city: 'asc' } }),
+  const params = [];
+  const clauses = ['1=1'];
+  if (active === 0 || active === 1) {
+    params.push(active);
+    clauses.push(`active = $${params.length}`);
+  }
+  if (type) {
+    params.push(type);
+    clauses.push(`LOWER(type) = LOWER($${params.length})`);
+  }
+  if (city) {
+    params.push(city);
+    clauses.push(`LOWER(COALESCE(city, '')) = LOWER($${params.length})`);
+  }
+  if (search) {
+    params.push(`%${search}%`);
+    const p = `$${params.length}`;
+    clauses.push(`(name ILIKE ${p} OR code ILIKE ${p} OR COALESCE(city, '') ILIKE ${p} OR COALESCE(phone, '') ILIKE ${p} OR COALESCE(gstin, '') ILIKE ${p})`);
+  }
+  const whereSql = clauses.join(' AND ');
+  const allowedSort = new Set(['name', 'code', 'type', 'city', 'active', 'createdAt', 'updatedAt']);
+  const safeSortCol = allowedSort.has(sortBy) ? `"${sortBy}"` : '"createdAt"';
+  const safeSortDir = String(sortOrder).toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
+  const [rowsRes, countRes, citiesRes] = await Promise.all([
+    crmPool.query(
+      `SELECT * FROM "CrmBranch" WHERE ${whereSql} ORDER BY is_default DESC, ${safeSortCol} ${safeSortDir}, id ASC LIMIT ${Number(limit)} OFFSET ${Number(offset)}`,
+      params
+    ),
+    crmPool.query(`SELECT COUNT(*)::int AS total FROM "CrmBranch" WHERE ${whereSql}`, params),
+    crmPool.query(`SELECT DISTINCT city FROM "CrmBranch" WHERE city IS NOT NULL AND TRIM(city) <> '' ORDER BY city ASC`),
   ]);
-  return { items, total, cities: cities.map((c) => c.city).filter((c) => c?.trim()) };
+
+  return {
+    items: rowsRes.rows,
+    total: Number(countRes.rows[0]?.total || 0),
+    cities: citiesRes.rows.map((c) => c.city),
+  };
 };
 
 const getStats = async () => {
