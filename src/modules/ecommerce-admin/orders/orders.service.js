@@ -1,10 +1,10 @@
 /** Online orders for the ecommerce admin. The order rules are in modules/orders. */
-const { crm } = require('../../../database');
+const { crm, crmPool } = require('../../../database');
 const { badRequest, conflict, notFound } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
 const { money } = require('../../../common/utils/documentNumber');
 const { f, parseFields } = require('../../../common/validators/fields');
-const { moveToShopStatus, withBranch } = require('../../orders/onlineOrder.service');
+const { assignOrderToStore, moveToShopStatus, withBranch } = require('../../orders/onlineOrder.service');
 const { SHOP_TRANSITIONS, shopStatusWhere, paymentStatusWhere } = require('../../orders/orderStatus');
 const { toAdminOrder, toStatusHistory } = require('../../orders/order.presenter');
 const { readPeriod } = require('../../reports/sales.query');
@@ -36,8 +36,35 @@ function buildWhere(query) {
 const orderOf = (query) => [{ [SORTS[query.sortBy] || 'createdAt']: query.sortOrder === 'asc' ? 'asc' : 'desc' }, { id: 'desc' }];
 
 async function list(query) {
-  const { rows, meta } = await findPage(crm.onlineOrder, query, { where: buildWhere(query), orderBy: orderOf(query) });
-  return { data: rows.map(toAdminOrder), meta };
+  const { rows, meta } = await findPage(crm.onlineOrder, query, {
+    where: buildWhere(query),
+    orderBy: orderOf(query),
+    include: { branch: true },
+  });
+  return { data: rows.map((r) => toAdminOrder(withBranch(r))), meta };
+}
+
+async function listAssignableBranches() {
+  const res = await crmPool.query(`
+    SELECT id, code, name, city, type, active, pos_login_enabled
+    FROM "CrmBranch"
+    WHERE active = 1 AND pos_login_enabled = true AND pos_password_hash IS NOT NULL
+    ORDER BY is_default DESC, name ASC
+  `);
+  return res.rows;
+}
+
+async function assignStore(id, body, { actor, requestId }) {
+  const branchId = Number(body?.branchId ?? body?.branch_id);
+  if (!Number.isInteger(branchId) || branchId <= 0) {
+    throw badRequest('Please select a valid active store/branch.');
+  }
+  await assignOrderToStore(
+    id,
+    { branchId, reason: body?.reason ? String(body.reason).trim() : null, force: Boolean(body?.force) },
+    { actor: actor ? { id: actor.id, name: actor.fullName || actor.name || actor.email || 'Ecom Admin' } : null, requestId }
+  );
+  return get(id);
 }
 
 const exportRows = async (query) =>
@@ -83,4 +110,4 @@ async function invoice(id) {
   return { invoice: current.invoice, order: current };
 }
 
-module.exports = { list, exportRows, stats, get, updateStatus, invoice };
+module.exports = { list, listAssignableBranches, assignStore, exportRows, stats, get, updateStatus, invoice };
