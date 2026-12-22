@@ -7,6 +7,10 @@ const { resolveBranch } = require('../../inventory/stock.service');
 const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 
 const DENOMINATIONS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+const toPaise = (value) => Math.round((Number(value) || 0) * 100);
+const fromPaise = (paise) => Math.round(paise) / 100;
+const PAY_LATER_MODES = ['CREDIT', 'PAY_LATER', 'PAY LATER'];
+const ECOM_MODES = ['ONLINE', 'ECOMMERCE', 'RAZORPAY'];
 
 const inBranch = (branch) => ({ OR: [{ branch_id: branch.id }, { branch_id: null, branch_name: branch.name }] });
 const openRegister = (tx, branch) => tx.crmPosRegister.findFirst({ where: { status: 'OPEN', ...inBranch(branch) }, orderBy: { id: 'desc' } });
@@ -135,114 +139,154 @@ async function computeSummary(tx, register) {
     }),
   ]);
 
-  let totalSales = 0;
-  let cashPayment = 0;
-  let cardPayment = 0;
-  let upiPayment = 0;
-  let ecommercePayment = 0;
-  let walletPayment = 0;
-  let payLater = 0;
-  let salesReturn = 0;
-  let cashRefund = 0;
-  let bankRefund = 0;
-  let pointsRedeemed = 0;
-  let creditNoteRedeemed = 0;
+  let totalSalesP = 0;
+  let cashPaymentP = 0;
+  let cardPaymentP = 0;
+  let upiPaymentP = 0;
+  let ecommercePaymentP = 0;
+  let walletPaymentP = 0;
+  let payLaterP = 0;
+  let salesReturnP = 0;
+  let cashRefundP = 0;
+  let bankRefundP = 0;
+  let pointsRedeemedP = 0;
+  let creditNoteRedeemedP = 0;
 
   for (const inv of invoices) {
     const status = String(inv.status || '').toUpperCase();
     const adj = inv.adjustments && typeof inv.adjustments === 'object' ? inv.adjustments : {};
-    const total = money(inv.total_amount);
+    const totalP = toPaise(inv.total_amount);
+    const paidP = Math.max(0, toPaise(inv.paid_amount));
+    const dueP = Math.max(0, toPaise(inv.due_amount));
+    const splitPayments = Array.isArray(adj.payments) ? adj.payments : [];
 
     if (status === 'CANCELLED') {
-      salesReturn += total;
-      const mode = String(inv.payment_mode || '').toUpperCase();
-      if (mode === 'CASH') cashRefund += money(inv.paid_amount || total);
-      else bankRefund += money(inv.paid_amount || total);
+      salesReturnP += totalP;
+      // Only refund actually paid amounts (never treat unpaid due/pay-later as cash refunded).
+      if (splitPayments.length > 0) {
+        for (const p of splitPayments) {
+          const mode = String(p?.payment_mode || '').toUpperCase();
+          const amtP = Math.max(0, toPaise(p?.amount));
+          if (amtP <= 0) continue;
+          if (mode === 'CASH') cashRefundP += amtP;
+          else if (!PAY_LATER_MODES.includes(mode)) bankRefundP += amtP;
+        }
+      } else if (paidP > 0) {
+        const mode = String(inv.payment_mode || '').toUpperCase();
+        if (mode === 'CASH') cashRefundP += paidP;
+        else if (!PAY_LATER_MODES.includes(mode)) bankRefundP += paidP;
+      }
       continue;
     }
     if (status !== 'COMPLETED') continue;
 
-    totalSales += total;
-    pointsRedeemed += money(Number(adj.redeemedLoyalty || 0));
-    creditNoteRedeemed += money(Number(adj.redeemedCredits || 0));
+    totalSalesP += totalP;
+    pointsRedeemedP += Math.max(0, toPaise(adj.redeemedLoyalty));
+    creditNoteRedeemedP += Math.max(0, toPaise(adj.redeemedCredits));
 
-    const splitPayments = Array.isArray(adj.payments) ? adj.payments : [];
     if (splitPayments.length > 0) {
+      let splitPayLaterAdded = 0;
       for (const p of splitPayments) {
         const mode = String(p?.payment_mode || '').toUpperCase();
-        const amt = money(Number(p?.amount || 0));
-        if (mode === 'CASH') cashPayment += amt;
-        else if (mode === 'CARD') cardPayment += amt;
-        else if (mode === 'UPI') upiPayment += amt;
-        else if (mode === 'WALLET') walletPayment += amt;
-        else if (mode === 'ONLINE' || mode === 'ECOMMERCE' || mode === 'RAZORPAY') ecommercePayment += amt;
-        else if (mode === 'CREDIT' || mode === 'PAY_LATER' || mode === 'PAY LATER') payLater += amt;
+        const amtP = Math.max(0, toPaise(p?.amount));
+        if (amtP <= 0) continue;
+        if (mode === 'CASH') cashPaymentP += amtP;
+        else if (mode === 'CARD') cardPaymentP += amtP;
+        else if (mode === 'UPI') upiPaymentP += amtP;
+        else if (mode === 'WALLET') walletPaymentP += amtP;
+        else if (ECOM_MODES.includes(mode)) ecommercePaymentP += amtP;
+        else if (PAY_LATER_MODES.includes(mode)) {
+          payLaterP += amtP;
+          splitPayLaterAdded += amtP;
+        }
+      }
+      // Capture any remaining unpaid balance on partially paid split invoices without double counting.
+      if (dueP > 0 && splitPayLaterAdded === 0) {
+        payLaterP += dueP;
       }
     } else {
       const mode = String(inv.payment_mode || 'CASH').toUpperCase();
-      const paid = money(inv.paid_amount);
-      const due = money(inv.due_amount);
-      if (mode === 'CASH') cashPayment += paid;
-      else if (mode === 'CARD') cardPayment += paid;
-      else if (mode === 'UPI') upiPayment += paid;
-      else if (mode === 'WALLET') walletPayment += paid;
-      else if (mode === 'ONLINE' || mode === 'ECOMMERCE' || mode === 'RAZORPAY') ecommercePayment += paid;
-      else if (mode === 'CREDIT' || mode === 'PAY_LATER' || mode === 'PAY LATER') payLater += total;
-      if (due > 0 && mode !== 'CREDIT' && mode !== 'PAY_LATER' && mode !== 'PAY LATER') payLater += due;
+      if (mode === 'CASH') cashPaymentP += paidP;
+      else if (mode === 'CARD') cardPaymentP += paidP;
+      else if (mode === 'UPI') upiPaymentP += paidP;
+      else if (mode === 'WALLET') walletPaymentP += paidP;
+      else if (ECOM_MODES.includes(mode)) ecommercePaymentP += paidP;
+      else if (PAY_LATER_MODES.includes(mode)) payLaterP += Math.max(0, totalP - paidP);
+      if (dueP > 0 && !PAY_LATER_MODES.includes(mode)) payLaterP += dueP;
     }
   }
 
-  let addedCash = 0;
-  let withdrawal = 0;
+  let addedCashP = 0;
+  let withdrawalP = 0;
   let savedDraft = null;
   for (const log of cashLogs) {
-    if (log.type === 'CASH_IN') addedCash += money(log.amount);
-    else if (log.type === 'CASH_OUT') withdrawal += money(log.amount);
+    if (log.type === 'CASH_IN') addedCashP += Math.max(0, toPaise(log.amount));
+    else if (log.type === 'CASH_OUT') withdrawalP += Math.max(0, toPaise(log.amount));
     else if (log.type === 'TEMP_CLOSE' && !savedDraft) savedDraft = parseJsonSafe(log.notes);
   }
 
-  let expense = 0;
-  let cashExpense = 0;
+  let expenseP = 0;
+  let cashExpenseP = 0;
   for (const exp of expenses) {
-    const amt = money(exp.amount);
-    expense += amt;
-    if (String(exp.payment_mode || '').toUpperCase() === 'CASH') cashExpense += amt;
+    const amtP = Math.max(0, toPaise(exp.amount));
+    expenseP += amtP;
+    if (String(exp.payment_mode || '').toUpperCase() === 'CASH') cashExpenseP += amtP;
   }
 
-  let payLaterReceived = 0;
-  let purchasePayment = 0;
+  let payLaterReceivedP = 0;
+  let cashPayLaterReceivedP = 0;
+  let purchasePaymentP = 0;
+  let cashPurchasePaymentP = 0;
   for (const p of payments) {
-    const amt = money(p.amount);
-    if (p.party_type === 'CUSTOMER' && p.txn_type === 'RECEIPT') payLaterReceived += amt;
-    else if (p.party_type === 'SUPPLIER' && p.txn_type === 'PAYMENT') purchasePayment += amt;
+    const amtP = Math.max(0, toPaise(p.amount));
+    const isCash = String(p.payment_mode || '').toUpperCase() === 'CASH';
+    if (p.party_type === 'CUSTOMER' && p.txn_type === 'RECEIPT') {
+      payLaterReceivedP += amtP;
+      if (isCash) cashPayLaterReceivedP += amtP;
+    } else if (p.party_type === 'SUPPLIER' && p.txn_type === 'PAYMENT') {
+      purchasePaymentP += amtP;
+      if (isCash) cashPurchasePaymentP += amtP;
+    }
   }
 
-  const openingCash = money(register.opening_cash);
-  // System Cash = Opening Cash + Cash Added + Cash Sales - Cash Refunds - Cash Withdrawals - Cash Expenses
-  const systemCash = money(openingCash + addedCash + cashPayment - cashRefund - withdrawal - cashExpense);
+  const openingCashP = toPaise(register.opening_cash);
+  // Authoritative decimal-safe System Cash (physical drawer cash movements only):
+  // Opening Cash + Cash Sales + Cash Added + Cash PayLater Receipts
+  // - Cash Refunds - Cash Withdrawals - Cash Expenses - Cash Purchase Payments
+  const systemCashP =
+    openingCashP +
+    cashPaymentP +
+    addedCashP +
+    cashPayLaterReceivedP -
+    cashRefundP -
+    withdrawalP -
+    cashExpenseP -
+    cashPurchasePaymentP;
 
   return {
-    opening_cash: openingCash,
-    added_cash: money(addedCash),
-    cash_payment: money(cashPayment),
-    card_payment: money(cardPayment),
-    upi_payment: money(upiPayment),
-    ecommerce_payment: money(ecommercePayment),
-    wallet_payment: money(walletPayment),
-    sales_return: money(salesReturn),
-    cash_refund: money(cashRefund),
-    bank_refund: money(bankRefund),
-    points_redeemed: money(pointsRedeemed),
-    credit_note_redeemed: money(creditNoteRedeemed),
+    opening_cash: fromPaise(openingCashP),
+    added_cash: fromPaise(addedCashP),
+    cash_payment: fromPaise(cashPaymentP),
+    card_payment: fromPaise(cardPaymentP),
+    upi_payment: fromPaise(upiPaymentP),
+    ecommerce_payment: fromPaise(ecommercePaymentP),
+    wallet_payment: fromPaise(walletPaymentP),
+    sales_return: fromPaise(salesReturnP),
+    cash_refund: fromPaise(cashRefundP),
+    bank_refund: fromPaise(bankRefundP),
+    points_redeemed: fromPaise(pointsRedeemedP),
+    credit_note_redeemed: fromPaise(creditNoteRedeemedP),
     credit_note_given: 0,
-    pay_later: money(payLater),
-    pay_later_received: money(payLaterReceived),
-    expense: money(expense),
-    cash_expense: money(cashExpense),
-    purchase_payment: money(purchasePayment),
-    withdrawal: money(withdrawal),
-    total_sales: money(totalSales),
-    system_cash: systemCash,
+    pay_later: fromPaise(payLaterP),
+    pay_later_received: fromPaise(payLaterReceivedP),
+    cash_pay_later_received: fromPaise(cashPayLaterReceivedP),
+    expense: fromPaise(expenseP),
+    cash_expense: fromPaise(cashExpenseP),
+    purchase_payment: fromPaise(purchasePaymentP),
+    cash_purchase_payment: fromPaise(cashPurchasePaymentP),
+    withdrawal: fromPaise(withdrawalP),
+    total_sales: fromPaise(totalSalesP),
+    system_cash: fromPaise(systemCashP),
     savedDraft,
   };
 }
@@ -391,8 +435,8 @@ const close = (id, body, user) =>
 
     const { savedDraft: _ignored, ...summary } = await computeSummary(tx, register);
     const systemCash = summary.system_cash;
-    const finalActual = money(actualCash);
-    const difference = money(finalActual - systemCash);
+    const finalActual = fromPaise(toPaise(actualCash));
+    const difference = fromPaise(toPaise(finalActual) - toPaise(systemCash));
     const closingNote = String(body?.closing_note || body?.notes || '').trim().slice(0, 1000) || null;
     const closedAt = new Date();
 
@@ -459,6 +503,7 @@ module.exports = {
   list,
   listActiveBanks,
   findOpen,
+  computeSummary,
   getSummary,
   open,
   saveTempClose,
