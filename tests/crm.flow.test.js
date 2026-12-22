@@ -92,6 +92,14 @@ test('a bill on credit is paid off later and never more than is due', { skip }, 
   assert.equal((await findCustomer()).due_payment, 0);
 });
 
+test('empty form fields are accepted for payments and bills', { skip }, async () => {
+  const { item } = await post('/payments', { txn_type: 'ADD_MONEY', party_name: '', payment_mode: 'CASH', amount: 50, reference_no: '', branch_id: branches[0].id, notes: '' });
+  assert.equal(item.party_name, '');
+  const line = { variant_id: variant.id, qty: 1, unit_cost: 500, discount_percent: '', additional_discount_percent: '', tax_rate: '' };
+  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, items: [line], payment_mode: '', flat_discount: '', additional_charges: '', coupon_discount: '', voucher_amount: '', redeemed_credits: '', redeemed_loyalty: '' });
+  assert.equal(invoice.total_amount, 500);
+});
+
 test('a held bill sells nothing', { skip }, async () => {
   const before = (await findVariant()).stock_qty;
   const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], status: 'HOLD' });
