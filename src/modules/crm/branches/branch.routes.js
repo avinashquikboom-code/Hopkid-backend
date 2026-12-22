@@ -1,6 +1,22 @@
 const express = require('express');
-const { authenticateCrm, requireCrmPermission } = require('../middleware/crmAuth');
+const bcrypt = require('bcryptjs');
+const { crmPool } = require('../../../database');
+const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const controller = require('./branch.controller');
+
+let posColsReady = false;
+const ensurePosCols = async () => {
+  if (posColsReady) return;
+  await crmPool.query(`
+    ALTER TABLE "CrmBranch"
+      ADD COLUMN IF NOT EXISTS pos_login_enabled boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS pos_password_hash text,
+      ADD COLUMN IF NOT EXISTS pos_last_login_at timestamp(3) without time zone,
+      ADD COLUMN IF NOT EXISTS pos_failed_attempts integer NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS pos_locked_until timestamp(3) without time zone;
+  `);
+  posColsReady = true;
+};
 
 const router = express.Router();
 router.use(authenticateCrm);
@@ -13,9 +29,7 @@ router.put('/:id', requireCrmPermission('masters', 'canEdit'), controller.update
 router.patch('/:id/status', requireCrmPermission('masters', 'canEdit'), controller.updateBranchStatus);
 router.patch('/:id/pos-login', requireCrmPermission('masters', 'canEdit'), async (req, res, next) => {
   try {
-    const bcrypt = require('bcryptjs');
-    const { crmPool } = require('../config/crmDatabase');
-    const { recordCrmAudit } = require('../middleware/crmAuth');
+    await ensurePosCols();
     const branchId = Number(req.params.id);
     const enabled = Boolean(req.body?.enabled);
     const password = req.body?.password ? String(req.body.password) : '';
@@ -69,9 +83,7 @@ router.patch('/:id/pos-login', requireCrmPermission('masters', 'canEdit'), async
 
 router.post('/:id/reset-pos-password', requireCrmPermission('masters', 'canEdit'), async (req, res, next) => {
   try {
-    const bcrypt = require('bcryptjs');
-    const { crmPool } = require('../config/crmDatabase');
-    const { recordCrmAudit } = require('../middleware/crmAuth');
+    await ensurePosCols();
     const branchId = Number(req.params.id);
     const password = String(req.body?.password || '');
     if (password.length < 6) {
