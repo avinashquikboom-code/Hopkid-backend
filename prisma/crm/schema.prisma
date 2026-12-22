@@ -61,8 +61,13 @@ model CrmBranch {
   state        String?
   gstin        String?
   is_default   Int                 @default(0)
-  active       Int                 @default(1)
-  createdAt    DateTime            @default(now())
+  active              Int                 @default(1)
+  pos_login_enabled   Boolean             @default(false)
+  pos_password_hash   String?
+  pos_last_login_at   DateTime?
+  pos_failed_attempts Int                 @default(0)
+  pos_locked_until    DateTime?
+  createdAt           DateTime            @default(now())
   updatedAt    DateTime            @updatedAt
   employees    CrmEmployee[]
   users        CrmUser[]

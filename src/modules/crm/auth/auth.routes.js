@@ -80,8 +80,21 @@ router.get('/stores', async (req, res, next) => {
       where.push(`(name ILIKE $${params.length} OR code ILIKE $${params.length} OR COALESCE(city, '') ILIKE $${params.length})`);
     }
     const r = await crmPool.query(
-      `SELECT id, code, name, city, type FROM "CrmBranch" WHERE ${where.join(' AND ')} ORDER BY is_default DESC, name ASC LIMIT 100`,
+      `SELECT id, code, name, city, type, active, pos_login_enabled
+       FROM "CrmBranch"
+       WHERE ${where.join(' AND ')}
+       ORDER BY is_default DESC, name ASC
+       LIMIT 100`,
       params
+    );
+    console.info(
+      JSON.stringify({
+        level: 'info',
+        domain: 'POS_STORE_LIST',
+        requestId: req.requestId || req.headers?.['x-request-id'] || null,
+        search: search || null,
+        eligibleCount: r.rows.length,
+      })
     );
     return res.json({ success: true, stores: r.rows });
   } catch (err) {
