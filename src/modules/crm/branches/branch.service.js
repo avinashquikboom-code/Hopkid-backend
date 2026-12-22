@@ -1,22 +1,11 @@
+const bcrypt = require('bcryptjs');
 const repo = require('./branch.repository');
 const { validateBranchPayload } = require('./branch.validation');
-const { conflict, notFound } = require('../../../common/http/errors');
-const { pageMeta } = require('../../../common/http/pagination');
-const { idOf } = require('../../../common/validators/fields');
 
-const format = (branch) => ({ ...branch, status: branch.active === 1 ? 'ACTIVE' : 'INACTIVE' });
-
-const find = async (id) => {
-  const branch = await repo.findById(idOf(id, 'branch'));
-  if (!branch) throw notFound('Branch not found');
-  return branch;
-};
-
-const assertCodeFree = async (code, exceptId) => {
-  if (code && (await repo.findByCode(code, exceptId))) throw conflict(`Branch code "${code}" already exists`, { code: 'DUPLICATE' });
-};
-
-const change = async (existing, data) => ({ existing: format(existing), updated: format(await repo.updateBranch(existing.id, data)) });
+const formatBranch = (row) => ({
+  ...row,
+  status: row.active === 1 ? 'ACTIVE' : 'INACTIVE',
+});
 
 const list = async (filters) => {
   const { items, total, cities } = await repo.listBranches(filters);
@@ -30,9 +19,15 @@ const getById = async (id) => {
 };
 
 const create = async (body) => {
-  const data = validateBranchPayload(body);
-  await assertCodeFree(data.code);
-  return format(await repo.createBranch(data));
+  const data = validateBranchPayload(body, { isUpdate: false });
+  const duplicate = await repo.findByCode(data.code);
+  if (duplicate) {
+    const err = new Error(`Branch code "${data.code}" already exists`);
+    err.statusCode = 409;
+    throw err;
+  }
+  const created = await repo.createBranch(data);
+  return formatBranch(created);
 };
 
 const update = async (id, body) => {

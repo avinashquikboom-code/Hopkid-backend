@@ -29,26 +29,68 @@ const getStats = async () => {
   return rows[0];
 };
 
-const findById = (id) => crm.crmBranch.findUnique({ where: { id } });
-const findByCode = (code, excludeId = 0) => crm.crmBranch.findFirst({ where: { code: insensitive(code), id: { not: excludeId } } });
+const findById = async (id) => {
+  const res = await crmPool.query(`SELECT * FROM "CrmBranch" WHERE id = $1 LIMIT 1`, [Number(id)]);
+  return res.rows[0] || null;
+};
 
-/** Only one branch is the default one. */
-const save = (write, isDefault) =>
-  crm.$transaction(async (tx) => {
-    const branch = await write(tx);
-    if (isDefault) await tx.crmBranch.updateMany({ where: { id: { not: branch.id } }, data: { is_default: 0 } });
-    return branch;
-  });
-const createBranch = (data) => save((tx) => tx.crmBranch.create({ data }), data.is_default);
-const updateBranch = (id, data) => save((tx) => tx.crmBranch.update({ where: { id }, data }), data.is_default);
+const findByCode = async (code, excludeId = null) => {
+  const res = excludeId
+    ? await crmPool.query(`SELECT id FROM "CrmBranch" WHERE UPPER(code) = UPPER($1) AND id <> $2 LIMIT 1`, [code, Number(excludeId)])
+    : await crmPool.query(`SELECT id FROM "CrmBranch" WHERE UPPER(code) = UPPER($1) LIMIT 1`, [code]);
+  return res.rows[0] || null;
+};
 
-const getBranchDependencies = async ({ id, name }) => {
-  const here = { OR: [{ branch_id: id }, { branch_id: null, branch_name: name }] };
-  const [users, invoices, variants, registers] = await Promise.all([
-    crm.crmUser.count({ where: { branchId: id } }),
-    crm.crmInvoice.count({ where: here }),
-    crm.crmInventoryLevel.count({ where: { branch_id: id, on_hand: { gt: 0 } } }),
-    crm.crmPosRegister.count({ where: here }),
+const createBranch = async (data) => {
+  const res = await crmPool.query(
+    `
+      INSERT INTO "CrmBranch" (code, name, type, phone, email, address, city, state, gstin, is_default, active, "createdAt", "updatedAt")
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
+      RETURNING *
+    `,
+    [
+      data.code,
+      data.name,
+      data.type || 'Retail Store',
+      data.phone ?? null,
+      data.email ?? null,
+      data.address ?? null,
+      data.city ?? null,
+      data.state ?? null,
+      data.gstin ?? null,
+      data.is_default ?? 0,
+      data.active ?? 1,
+    ]
+  );
+  return res.rows[0];
+};
+
+const updateBranch = async (id, data) => {
+  const fields = [];
+  const params = [];
+  const allowed = ['code', 'name', 'type', 'phone', 'email', 'address', 'city', 'state', 'gstin', 'is_default', 'active'];
+  for (const key of allowed) {
+    if (data[key] !== undefined) {
+      params.push(data[key]);
+      fields.push(`${key} = $${params.length}`);
+    }
+  }
+  if (fields.length === 0) return findById(id);
+
+  params.push(Number(id));
+  const res = await crmPool.query(
+    `UPDATE "CrmBranch" SET ${fields.join(', ')}, "updatedAt" = NOW() WHERE id = $${params.length} RETURNING *`,
+    params
+  );
+  return res.rows[0] || null;
+};
+
+const getBranchDependencies = async (branch) => {
+  const [usersRes, invRes, varRes, regRes] = await Promise.all([
+    crmPool.query(`SELECT COUNT(*)::int AS c FROM "CrmUser" WHERE "branchId" = $1`, [branch.id]),
+    crmPool.query(`SELECT COUNT(*)::int AS c FROM "CrmInvoice" WHERE branch_name = $1`, [branch.name]),
+    crmPool.query(`SELECT COUNT(*)::int AS c FROM "CrmVariant" WHERE branch_name = $1`, [branch.name]),
+    crmPool.query(`SELECT COUNT(*)::int AS c FROM "CrmPosRegister" WHERE branch_name = $1`, [branch.name]),
   ]);
   return { users, invoices, variants, registers };
 };
