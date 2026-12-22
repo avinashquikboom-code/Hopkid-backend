@@ -199,4 +199,84 @@ router.post('/online-orders/:id/handover', can('canEdit'), handle(async (req, re
   return res.json({ success: true, ...result });
 }));
 
+/** Collects an outstanding balance on an existing online order without creating a duplicate POS invoice. */
+router.post('/online-orders/:id/collect-payment', can('canEdit'), handle(async (req, res) => {
+  const { crmTransaction } = require('../../../database');
+  const { badRequest } = require('../../../common/http/errors');
+  const actor = atBranch(req, req.body?.branchId);
+  const mode = String(req.body?.payment_mode || req.body?.paymentMode || 'CASH').trim().toUpperCase();
+  if (!['CASH', 'UPI', 'CARD'].includes(mode)) throw badRequest('Payment mode must be CASH, UPI, or CARD.');
+
+  const result = await crmTransaction(async (tx) => {
+    const order = await onlineOrders.lockOrder(tx, req.params.id);
+    if (!onlineOrders.isUnrestrictedAdmin(actor) && actor.branchId && Number(order.assigned_branch_id) !== Number(actor.branchId)) {
+      throw conflict('Not authorized to collect payment for an order assigned to another branch.');
+    }
+    const status = String(order.order_status || '').toUpperCase();
+    if (status === 'CANCELLED' || status === 'REJECTED') {
+      throw conflict(`Cannot collect payment for a ${status} order.`);
+    }
+    const totalP = Math.round((Number(order.grand_total) || 0) * 100);
+    const paidP = Math.max(0, Math.round((Number(order.paid_amount) || 0) * 100));
+    const dueP = Math.max(0, totalP - paidP);
+    if (dueP <= 0 || String(order.payment_status || '').toUpperCase() === 'PAID') {
+      throw conflict(`Order ${order.order_no} is already fully paid.`);
+    }
+
+    const rawAmt = req.body?.amount !== undefined && req.body?.amount !== null && req.body?.amount !== ''
+      ? Number(req.body.amount)
+      : dueP / 100;
+    const amtP = Math.round(rawAmt * 100);
+    if (!Number.isFinite(rawAmt) || amtP <= 0) throw badRequest('Payment amount must be greater than zero.');
+    if (amtP > dueP) throw badRequest(`Payment amount cannot exceed the outstanding balance of ₹${(dueP / 100).toFixed(2)}.`);
+
+    const nextPaidP = paidP + amtP;
+    const nextDueP = totalP - nextPaidP;
+    const nextPaymentStatus = nextDueP <= 0 ? 'PAID' : 'PARTIAL';
+
+    const updated = await tx.onlineOrder.update({
+      where: { id: order.id },
+      data: {
+        paid_amount: nextPaidP / 100,
+        payment_status: nextPaymentStatus,
+        payment_mode: mode,
+      },
+    });
+    if (mode === 'CASH') {
+      const openReg = await tx.crmPosRegister.findFirst({
+        where: { status: 'OPEN', ...(order.assigned_branch_id ? { branch_id: order.assigned_branch_id } : {}) },
+        orderBy: { id: 'desc' },
+      });
+      if (openReg) {
+        await tx.crmPosRegister.update({
+          where: { id: openReg.id },
+          data: { expected_cash: { increment: amtP / 100 } },
+        });
+      }
+    }
+    await onlineOrders.recordHistory(tx, order, {
+      action: 'PAYMENT_COLLECTED',
+      newStatus: order.order_status, // Keep order status separate from payment status.
+      reason: `Collected ₹${(amtP / 100).toFixed(2)} via ${mode} (payment status: ${nextPaymentStatus})`,
+      actor,
+      requestId: req.requestId,
+    });
+    return {
+      order: updated,
+      paymentSummary: {
+        payment_mode: mode,
+        payment_status: nextPaymentStatus,
+        is_already_paid: nextDueP <= 0,
+        grand_total: totalP / 100,
+        paid_amount: nextPaidP / 100,
+        due_amount: nextDueP / 100,
+        payment_txn_id: updated.payment_txn_id || null,
+      },
+    };
+  });
+
+  await audit(req, 'POS_COLLECT_ONLINE_PAYMENT', 'OnlineOrder', result.order.id, `Collected payment via ${mode} for online order ${result.order.order_no} (paid ₹${result.paymentSummary.paid_amount}, due ₹${result.paymentSummary.due_amount})`);
+  return res.json({ success: true, ...result });
+}));
+
 module.exports = router;
