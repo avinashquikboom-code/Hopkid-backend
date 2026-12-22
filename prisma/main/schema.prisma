@@ -1,0 +1,329 @@
+// Main database (DATABASE_URL): ecommerce admin accounts, store settings and marketing content.
+// Catalogue, stock, customers and orders live in the CRM database: see prisma/crm.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../generated/main"
+  // Needs about 40 MB less memory than the default build. The API container has only 256 MB.
+  compilerBuild = "small"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model Role {
+  id          Int                  @id @default(autoincrement())
+  name        String               @unique
+  code        String?              @unique
+  description String?
+  isSystem    Boolean              @default(false)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @default(now()) @updatedAt
+  users       User[]
+  permissions EcomRolePermission[]
+}
+
+model User {
+  id                      Int                 @id @default(autoincrement())
+  email                   String              @unique
+  phone                   String?
+  passwordHash            String
+  fullName                String
+  isActive                Boolean             @default(true)
+  roleId                  Int
+  department              String?
+  designation             String?
+  preferredLanguage       String?
+  timeZone                String?
+  avatarUrl               String?
+  notificationPreferences Json                @default("{}")
+  lastLoginAt             DateTime?
+  deletedAt               DateTime?
+  createdAt               DateTime            @default(now())
+  updatedAt               DateTime            @default(now()) @updatedAt
+  role                    Role                @relation(fields: [roleId], references: [id])
+  sessions                EcomAdminSession[]
+  passwordResets          EcomPasswordReset[]
+}
+
+model EcomAdminSession {
+  id               String    @id
+  userId           Int
+  refreshTokenHash String    @unique
+  deviceName       String?
+  ipAddress        String?
+  userAgent        String?
+  revokedAt        DateTime?
+  expiresAt        DateTime
+  createdAt        DateTime  @default(now())
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([userId], map: "idx_ecom_admin_session_user")
+}
+
+model EcomPasswordReset {
+  id        Int       @id @default(autoincrement())
+  userId    Int
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model EcomPermission {
+  id          Int                  @id @default(autoincrement())
+  code        String               @unique
+  module      String
+  description String
+  roles       EcomRolePermission[]
+}
+
+model EcomRolePermission {
+  roleId       Int
+  permissionId Int
+  role         Role           @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   EcomPermission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+model EcomAuditLog {
+  id            Int      @id @default(autoincrement())
+  actorUserId   Int?
+  actorName     String?
+  actorEmail    String?
+  actorRole     String?
+  action        String
+  module        String
+  entityType    String?
+  entityId      String?
+  description   String   @default("")
+  beforeData    Json?
+  afterData     Json?
+  metadata      Json     @default("{}")
+  ipAddress     String?
+  userAgent     String?
+  requestMethod String?
+  apiRoute      String?
+  requestId     String?
+  status        String   @default("SUCCESS")
+  errorCode     String?
+  createdAt     DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([module, createdAt])
+  @@index([actorUserId, createdAt])
+}
+
+/// Store-wide settings documents: "general", "gst".
+model EcomSetting {
+  key       String   @id
+  value     Json     @default("{}")
+  updatedAt DateTime @default(now()) @updatedAt
+}
+
+model EcomPaymentMethod {
+  id             Int      @id @default(autoincrement())
+  code           String   @unique
+  displayName    String
+  description    String?
+  isEnabled      Boolean  @default(false)
+  displayOrder   Int      @default(0)
+  minOrderAmount Float?
+  maxOrderAmount Float?
+  updatedAt      DateTime @default(now()) @updatedAt
+}
+
+model EcomPaymentGateway {
+  id               Int      @id @default(autoincrement())
+  code             String   @unique
+  name             String
+  mode             String   @default("test")
+  isEnabled        Boolean  @default(false)
+  publicKey        String?
+  /// Encrypted by src/common/security/secretBox.js
+  secretKeyEnc     String?
+  webhookSecretEnc String?
+  updatedAt        DateTime @default(now()) @updatedAt
+}
+
+model EcomShippingZone {
+  id                    Int      @id @default(autoincrement())
+  zoneName              String
+  description           String?
+  country               String   @default("India")
+  state                 String?
+  city                  String?
+  district              String?
+  pincodes              Json     @default("[]")
+  shippingCharge        Float    @default(0)
+  freeShippingThreshold Float?
+  minOrderAmount        Float?
+  maxOrderWeight        Float?
+  estimatedDays         String?
+  priority              Int      @default(0)
+  isActive              Boolean  @default(true)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @default(now()) @updatedAt
+}
+
+model EcomShippingMethod {
+  id                    Int      @id @default(autoincrement())
+  code                  String   @unique
+  name                  String
+  charge                Float    @default(0)
+  estimatedDeliveryTime String?
+  isActive              Boolean  @default(true)
+  updatedAt             DateTime @default(now()) @updatedAt
+}
+
+model EcomCourierPartner {
+  id                Int      @id @default(autoincrement())
+  code              String   @unique
+  name              String
+  supportedServices Json     @default("[]")
+  isEnabled         Boolean  @default(false)
+  mode              String   @default("test")
+  publicConfig      Json     @default("{}")
+  passwordEnc       String?
+  updatedAt         DateTime @default(now()) @updatedAt
+}
+
+model EcomIntegration {
+  provider      String    @id
+  environment   String    @default("test")
+  isEnabled     Boolean   @default(false)
+  status        String    @default("NOT_CONFIGURED")
+  publicConfig  Json      @default("{}")
+  secretsEnc    Json      @default("{}")
+  lastCheckedAt DateTime?
+  lastSuccessAt DateTime?
+  lastError     String?
+  updatedAt     DateTime  @default(now()) @updatedAt
+}
+
+model EcomBanner {
+  id              Int       @id @default(autoincrement())
+  title           String
+  subtitle        String?
+  description     String?
+  internalName    String?
+  imageUrl        String?
+  desktopImageUrl String?
+  tabletImageUrl  String?
+  mobileImageUrl  String?
+  thumbnailUrl    String?
+  ctaText         String?
+  redirectType    String?
+  linkUrl         String?
+  placement       String    @default("HOME_HERO")
+  status          String    @default("DRAFT")
+  priority        Int       @default(0)
+  startsAt        DateTime?
+  endsAt          DateTime?
+  websiteVisible  Boolean   @default(true)
+  appVisible      Boolean   @default(true)
+  autoPublish     Boolean   @default(false)
+  autoExpire      Boolean   @default(false)
+  isActive        Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+
+  @@index([status, placement, priority])
+}
+
+model EcomCampaign {
+  id              Int       @id @default(autoincrement())
+  name            String
+  description     String?
+  campaignCode    String    @unique
+  campaignType    String    @default("PROMOTIONAL")
+  destinationType String?
+  destinationUrl  String?
+  internalRoute   String?
+  platforms       Json      @default("[]")
+  audienceType    String    @default("ALL")
+  startAt         DateTime?
+  endAt           DateTime?
+  timezone        String    @default("Asia/Kolkata")
+  priority        Int       @default(0)
+  displayOrder    Int       @default(0)
+  isFeatured      Boolean   @default(false)
+  status          String    @default("DRAFT")
+  assets          Json      @default("[]")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+
+  @@index([status, priority])
+}
+
+model EcomNotificationTemplate {
+  id        Int      @id @default(autoincrement())
+  name      String
+  category  String   @default("GENERAL")
+  channel   String   @default("PUSH")
+  subject   String?
+  title     String?
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+}
+
+model EcomNotification {
+  id             Int                        @id @default(autoincrement())
+  name           String
+  description    String?
+  channelType    String                     @default("PUSH")
+  audienceType   String                     @default("ALL_CUSTOMERS")
+  channels       Json                       @default("[]")
+  status         String                     @default("DRAFT")
+  scheduledAt    DateTime?
+  sentAt         DateTime?
+  recipientCount Int                        @default(0)
+  sentCount      Int                        @default(0)
+  deliveredCount Int                        @default(0)
+  failedCount    Int                        @default(0)
+  createdAt      DateTime                   @default(now())
+  updatedAt      DateTime                   @default(now()) @updatedAt
+  deliveries     EcomNotificationDelivery[]
+}
+
+model EcomNotificationDelivery {
+  id             Int              @id @default(autoincrement())
+  notificationId Int
+  customerId     Int?
+  channel        String
+  status         String
+  failureReason  String?
+  createdAt      DateTime         @default(now())
+  notification   EcomNotification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@index([notificationId, createdAt])
+}
+
+model EcomDataResetRun {
+  id              Int      @id @default(autoincrement())
+  idempotencyKey  String?  @unique
+  requestedById   Int?
+  requestedBy     String?
+  categories      Json     @default("[]")
+  scope           String
+  status          String
+  affectedCounts  Json     @default("{}")
+  retainedCounts  Json     @default("{}")
+  backupReference String?
+  failureReason   String?
+  createdAt       DateTime @default(now())
+}
+
+/// Uploaded images. Kept in the database because the API container has no persistent disk.
+model EcomFile {
+  id        String   @id
+  fileName  String
+  mimeType  String
+  size      Int
+  data      Bytes
+  createdAt DateTime @default(now())
+}

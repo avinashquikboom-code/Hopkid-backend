@@ -1,7 +1,9 @@
-const { crmPool } = require('../../modules/crm/config/crmDatabase');
+const { crmPool } = require('../../database');
+const { clientInfo } = require('../security/tokens');
 const { getContext } = require('./logContext');
 const { logger, redact } = require('./logger');
 
+/** Writes one row of the CRM activity log. A failure is logged and never stops the request. */
 const recordAudit = async ({
   req,
   actor,
@@ -23,7 +25,7 @@ const recordAudit = async ({
   metadata = {},
 }) => {
   const ctx = getContext();
-  const resolvedActor = actor || req?.crmUser || req?.user || null;
+  const resolvedActor = actor || req?.crmUser || null;
   const resolvedRequestId = requestId || req?.requestId || ctx.requestId || null;
   const resolvedSource =
     sourceApplication ||
@@ -31,17 +33,9 @@ const recordAudit = async ({
     ctx.sourceApplication ||
     'BACKEND';
 
-  const forwarded = req?.headers?.['x-forwarded-for'];
-  const resolvedIp =
-    ipAddress ??
-    (Array.isArray(forwarded)
-      ? forwarded[0]
-      : typeof forwarded === 'string'
-      ? forwarded.split(',')[0].trim()
-      : req?.ip || req?.socket?.remoteAddress || null);
-  const resolvedAgent =
-    userAgent ??
-    (req?.headers?.['user-agent'] ? String(req.headers['user-agent']).slice(0, 255) : null);
+  const client = req ? clientInfo(req) : {};
+  const resolvedIp = ipAddress ?? client.ipAddress ?? null;
+  const resolvedAgent = userAgent ?? client.userAgent ?? null;
   const resolvedBranchId =
     branchId !== undefined
       ? branchId
@@ -65,7 +59,7 @@ const recordAudit = async ({
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10, $11, $12, $13, $14, $15::jsonb, NOW())
       `,
       [
-        actorUserId ?? resolvedActor?.id ?? resolvedActor?.sub ?? null,
+        actorUserId ?? resolvedActor?.id ?? null,
         actorName || resolvedActor?.name || resolvedActor?.username || 'System',
         String(action || 'UPDATE').toUpperCase(),
         String(module || 'SYSTEM'),

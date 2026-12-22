@@ -41,7 +41,6 @@ const createBranch = async (req, res, next) => {
       entityId: item.id,
       description: `Created branch ${item.name} (${item.code})`,
       newValues: { code: item.code, name: item.name, type: item.type, city: item.city, status: item.status },
-      status: 'SUCCESS',
     });
     return res.status(201).json({ success: true, message: 'Branch created successfully', data: item, item });
   } catch (err) {
@@ -71,7 +70,6 @@ const updateBranch = async (req, res, next) => {
       description: `Updated branch ${updated.name} (${updated.code})`,
       oldValues: { code: existing.code, name: existing.name, type: existing.type, city: existing.city, phone: existing.phone, gstin: existing.gstin, status: existing.status },
       newValues: { code: updated.code, name: updated.name, type: updated.type, city: updated.city, phone: updated.phone, gstin: updated.gstin, status: updated.status },
-      status: 'SUCCESS',
     });
     return res.json({ success: true, message: 'Branch updated successfully', data: updated, item: updated });
   } catch (err) {
@@ -92,7 +90,6 @@ const updateBranchStatus = async (req, res, next) => {
       description: `${updated.active ? 'Activated' : 'Deactivated'} branch ${updated.name} (${updated.code})`,
       oldValues: { status: existing.status },
       newValues: { status: updated.status },
-      status: 'SUCCESS',
     });
     return res.json({ success: true, data: updated, item: updated });
   } catch (err) {
@@ -102,7 +99,7 @@ const updateBranchStatus = async (req, res, next) => {
 
 const deleteBranch = async (req, res, next) => {
   try {
-    const { existing, updated, dependencies } = await service.deactivateOrDelete(req.params.id);
+    const { existing, updated, dependencies } = await service.deactivate(req.params.id);
     await recordCrmAudit({
       req,
       actor: req.crmUser,
@@ -114,7 +111,6 @@ const deleteBranch = async (req, res, next) => {
       oldValues: { status: existing.status },
       newValues: { status: updated.status },
       metadata: { dependencies },
-      status: 'SUCCESS',
     });
     return res.json({
       success: true,

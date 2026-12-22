@@ -1,8 +1,10 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const { logger, redact } = require('../../common/logging');
-const { CRM_JWT_SECRET } = require('../crm/middleware/crmAuth');
 const env = require('../../config/env');
+const { badRequest } = require('../../common/http/errors');
+const { rateLimit } = require('../../common/middleware/rateLimit');
+const { bearerToken } = require('../../common/security/tokens');
 
 const router = express.Router();
 
@@ -16,33 +18,11 @@ const ALLOWED_APPS = new Set([
 ]);
 
 const ALLOWED_LEVELS = new Set(['debug', 'info', 'warn', 'error']);
-const RATE_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX = 60;
-const ipHits = new Map();
-
-const rateLimit = (req, res, next) => {
-  const key = req.ip || req.socket?.remoteAddress || 'unknown';
-  const now = Date.now();
-  const entry = ipHits.get(key);
-  if (!entry || now - entry.windowStart > RATE_WINDOW_MS) {
-    ipHits.set(key, { windowStart: now, count: 1 });
-    return next();
-  }
-  entry.count += 1;
-  if (entry.count > RATE_LIMIT_MAX) {
-    return res.status(429).json({
-      success: false,
-      error: 'Too many log events. Please slow down.',
-    });
-  }
-  return next();
-};
 
 const extractVerifiedActorId = (req) => {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
-  for (const secret of [CRM_JWT_SECRET, env.jwtSecret]) {
+  const token = bearerToken(req);
+  if (!token) return null;
+  for (const secret of [env.crmJwtSecret, env.jwtSecret]) {
     try {
       const decoded = jwt.verify(token, secret);
       return decoded?.sub ?? null;
@@ -53,14 +33,10 @@ const extractVerifiedActorId = (req) => {
   return null;
 };
 
-router.post('/client-events', rateLimit, (req, res) => {
+router.post('/client-events', rateLimit({ max: 60, message: 'Too many log events. Please slow down.' }), (req, res) => {
   const rawEvents = Array.isArray(req.body?.events) ? req.body.events : req.body ? [req.body] : [];
-  if (rawEvents.length === 0) {
-    return res.status(400).json({ success: false, error: 'At least one log event is required' });
-  }
-  if (rawEvents.length > 25) {
-    return res.status(400).json({ success: false, error: 'Maximum 25 events per batch allowed' });
-  }
+  if (rawEvents.length === 0) throw badRequest('At least one log event is required');
+  if (rawEvents.length > 25) throw badRequest('Maximum 25 events per batch allowed');
 
   const verifiedActorId = extractVerifiedActorId(req);
   const accepted = [];

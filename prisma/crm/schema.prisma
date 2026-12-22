@@ -1,0 +1,826 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../../generated/crm"
+  // Needs about 40 MB less memory than the default build. The API container has only 256 MB.
+  compilerBuild = "small"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model CrmAuditLog {
+  id          Int      @id @default(autoincrement())
+  actorId     Int?
+  actorName   String?
+  action      String
+  module      String
+  entityType  String?
+  entityId    String?
+  description String
+  metadata    Json     @default("{}")
+  createdAt   DateTime @default(now())
+  branchId    Int?
+  ipAddress   String?
+  newValues   Json?
+  oldValues   Json?
+  requestId   String?
+  status      String   @default("SUCCESS")
+  userAgent   String?
+
+  @@index([action, createdAt])
+  @@index([actorId, createdAt])
+  @@index([branchId, createdAt])
+  @@index([module, createdAt])
+  @@index([status, createdAt])
+}
+
+model CrmBarcodeScan {
+  id           Int      @id @default(autoincrement())
+  barcode      String
+  variant_id   Int?
+  product_id   Int?
+  product_name String?
+  matched      Boolean  @default(true)
+  scanned_by   String?
+  device_type  String?  @default("MOBILE")
+  createdAt    DateTime @default(now())
+
+  @@index([barcode, createdAt])
+}
+
+model CrmBranch {
+  id           Int                 @id @default(autoincrement())
+  code         String              @unique
+  name         String
+  type         String              @default("Retail Store")
+  phone        String?
+  email        String?
+  address      String?
+  city         String?
+  state        String?
+  gstin        String?
+  is_default   Int                 @default(0)
+  active       Int                 @default(1)
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+  employees    CrmEmployee[]
+  users        CrmUser[]
+  onlineOrders OnlineOrder[]
+  manager_name String?
+  inventory    CrmInventoryLevel[]
+}
+
+model CrmCashControlLog {
+  id          Int      @id @default(autoincrement())
+  register_id Int
+  type        String
+  amount      Float
+  notes       String?
+  createdAt   DateTime @default(now())
+}
+
+/// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
+model CrmCustomer {
+  id                     Int                          @id @default(autoincrement())
+  name                   String
+  mobile                 String                       @unique
+  email                  String?
+  city                   String?
+  membership_tier        String                       @default("Silver")
+  loyalty_points         Int                          @default(0)
+  credit_balance         Float                        @default(0)
+  due_payment            Float                        @default(0)
+  total_purchase         Float                        @default(0)
+  last_visited           String?
+  last_bill_no           String?
+  last_bill_amount       Float                        @default(0)
+  most_purchased_item    String?
+  preferred_payment_mode String?
+  active                 Int                          @default(1)
+  createdAt              DateTime                     @default(now())
+  updatedAt              DateTime                     @updatedAt
+  password_hash          String?
+  is_active              Boolean                      @default(true)
+  last_login_at          DateTime?
+  addresses              CrmCustomerAddress[]
+  passwordResets         CustomerPasswordReset[]
+  sessions               CustomerSession[]
+  address                String?
+  notes                  String?
+  status_reason          String?
+  acquisition_channel    String                       @default("STORE")
+  cartItems              CustomerCartItem[]
+  wishlistItems          CustomerWishlistItem[]
+  loyaltyTransactions    CustomerLoyaltyTransaction[]
+  reviews                ProductReview[]
+}
+
+model CrmCustomerAddress {
+  id                    Int         @id @default(autoincrement())
+  customerId            Int
+  fullName              String
+  mobileNumber          String
+  alternateMobileNumber String?
+  pincode               String
+  houseNumber           String
+  streetAddress         String      @default("")
+  landmark              String?
+  city                  String
+  state                 String
+  addressType           String      @default("Home")
+  isDefault             Boolean     @default(false)
+  createdAt             DateTime    @default(now())
+  updatedAt             DateTime    @default(now()) @updatedAt
+  customer              CrmCustomer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([customerId], map: "idx_crm_customer_addr_cust")
+  @@index([customerId, isDefault], map: "idx_crm_customer_addr_default")
+}
+
+model CrmEmployee {
+  id                   Int        @id @default(autoincrement())
+  employeeCode         String     @unique
+  firstName            String
+  lastName             String     @default("")
+  designation          String     @default("Sales Executive")
+  mobileNumber         String?
+  email                String?
+  department           String?
+  branchId             Int?
+  joiningDate          DateTime?  @db.Date
+  commissionPercentage Float      @default(0)
+  salary               Float      @default(0)
+  status               String     @default("active")
+  source               String     @default("HOPKID_CRM")
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @default(now()) @updatedAt
+  branch               CrmBranch? @relation(fields: [branchId], references: [id])
+
+  @@index([branchId], map: "idx_crm_employee_branch")
+  @@index([source, status], map: "idx_crm_employee_source_status")
+}
+
+model CrmExpense {
+  id              Int      @id @default(autoincrement())
+  expense_no      String   @unique
+  expense_type    String
+  amount          Float    @default(0)
+  expense_date    String
+  payment_mode    String   @default("CASH")
+  notes           String?
+  createdAt       DateTime @default(now())
+  expense_type_id Int?
+  bank_id         Int?
+  branch_id       Int?
+  financial_year  String?
+  vendor_name     String?
+}
+
+model CrmInvoice {
+  id              Int       @id @default(autoincrement())
+  invoice_no      String    @unique
+  invoice_date    String
+  customer_id     Int?
+  customer_name   String    @default("Walk-in Customer")
+  salesman_name   String?
+  branch_name     String?   @default("Hopkid Flagship - Bandra")
+  payment_mode    String    @default("CASH")
+  total_amount    Float     @default(0)
+  paid_amount     Float     @default(0)
+  due_amount      Float     @default(0)
+  payment_status  String    @default("PAID")
+  status          String    @default("COMPLETED")
+  items           Json      @default("[]")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  salesman_code   String?
+  salesman_id     Int?
+  customer_mobile String?
+  branch_id       Int?
+  created_by_id   Int?
+  created_by_name String?
+  ref_no          String?
+  notes           String?
+  adjustments     Json?     @default("{}")
+  cancel_reason   String?
+  cancelled_by    String?
+  cancelled_at    DateTime?
+  register_id     Int?
+
+  @@index([branch_name], map: "idx_crm_invoice_branch")
+  @@index([created_by_id], map: "idx_crm_invoice_created_by")
+  @@index([invoice_date(sort: Desc)], map: "idx_crm_invoice_date")
+  @@index([payment_mode], map: "idx_crm_invoice_payment_mode")
+  @@index([status], map: "idx_crm_invoice_status")
+}
+
+model CrmMasterRecord {
+  id         Int      @id @default(autoincrement())
+  collection String
+  code       String?
+  name       String
+  data       Json     @default("{}")
+  active     Int      @default(1)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([collection, active])
+}
+
+model CrmNotification {
+  id        Int      @id @default(autoincrement())
+  userId    Int?
+  title     String
+  message   String
+  type      String   @default("INFO")
+  is_read   Int      @default(0)
+  createdAt DateTime @default(now())
+  user      CrmUser? @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model CrmPayment {
+  id             Int      @id @default(autoincrement())
+  payment_no     String   @unique
+  party_type     String   @default("CUSTOMER")
+  party_name     String
+  payment_mode   String   @default("UPI")
+  amount         Float    @default(0)
+  payment_date   String
+  reference_no   String?
+  notes          String?
+  createdAt      DateTime @default(now())
+  txn_type       String   @default("RECEIPT")
+  account_id     Int?
+  branch_id      Int?
+  financial_year String?
+  invoice_id     Int?
+}
+
+model CrmPosRegister {
+  id            Int       @id @default(autoincrement())
+  register_name String
+  branch_name   String
+  opened_by     String?
+  opening_cash  Float     @default(0)
+  expected_cash Float     @default(0)
+  status        String    @default("OPEN")
+  opened_at     DateTime  @default(now())
+  branch_id     Int?
+  actual_cash   Float?
+  closed_by     String?
+  closed_at     DateTime?
+}
+
+model CrmProduct {
+  id                 Int             @id @default(autoincrement())
+  name               String
+  sku                String          @unique
+  barcode            String?         @unique
+  brand_id           Int?
+  brand_name         String?
+  category_id        Int?
+  category_name      String?
+  mrp                Float           @default(0)
+  purchase_price     Float           @default(0)
+  selling_price      Float           @default(0)
+  commission_percent Float           @default(0)
+  total_stock        Int             @default(0)
+  variant_count      Int             @default(0)
+  active             Int             @default(1)
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+  variants           CrmVariant[]
+  slug               String?         @unique
+  sku_prefix         String?
+  short_description  String?
+  description        String?
+  product_type       String?
+  age_group          String?
+  tax_rate           Float           @default(5)
+  discount           Float           @default(0)
+  discount_type      String          @default("PERCENTAGE")
+  status             String          @default("ACTIVE")
+  track_inventory    Boolean         @default(true)
+  allow_backorders   Boolean         @default(false)
+  website_visible    Boolean         @default(true)
+  app_visible        Boolean         @default(true)
+  is_featured        Boolean         @default(false)
+  is_best_seller     Boolean         @default(false)
+  is_new_arrival     Boolean         @default(false)
+  hsn_code           String?
+  department_id      Int?
+  tax_group_id       Int?
+  seo_title          String?
+  seo_description    String?
+  tags               Json            @default("[]")
+  images             ProductImage[]
+  reviews            ProductReview[]
+
+  @@index([active, status])
+  @@index([category_id])
+  @@index([brand_id])
+}
+
+model CrmPurchase {
+  id             Int      @id @default(autoincrement())
+  bill_no        String   @unique
+  purchase_date  String
+  supplier_id    Int?
+  supplier_name  String
+  total_amount   Float    @default(0)
+  paid_amount    Float    @default(0)
+  due_amount     Float    @default(0)
+  payment_status String   @default("PAID")
+  items          Json     @default("[]")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  branch_id      Int?
+  financial_year String?
+}
+
+model CrmRole {
+  id          Int       @id @default(autoincrement())
+  name        String    @unique
+  permissions Json      @default("{}")
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  users       CrmUser[]
+}
+
+model CrmSession {
+  id               String    @id
+  userId           Int
+  refreshTokenHash String    @unique
+  deviceName       String?
+  expiresAt        DateTime
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  ipAddress        String?
+  lastActivityAt   DateTime  @default(now())
+  userAgent        String?
+  user             CrmUser   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model CrmSetting {
+  key       String   @id
+  value     Json     @default("{}")
+  updatedAt DateTime @updatedAt
+}
+
+model CrmStockMovement {
+  id                Int      @id @default(autoincrement())
+  variant_id        Int?
+  item_code         String?
+  product_name      String?
+  branch_name       String?
+  type              String
+  qty_change        Int
+  reference         String?
+  createdAt         DateTime @default(now())
+  branch_id         Int?
+  previous_quantity Int?
+  balance_after     Int?
+  reference_type    String?
+  reason            String?
+  created_by        String?
+
+  @@index([variant_id, createdAt])
+  @@index([createdAt])
+}
+
+model CrmStockRequest {
+  id                 Int       @id @default(autoincrement())
+  request_no         String    @unique
+  branch_name        String
+  requested_by       String?
+  requested_qty      Int       @default(0)
+  status             String    @default("PENDING")
+  notes              String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  source_branch_id   Int?
+  source_branch_name String?
+  dest_branch_id     Int?
+  items              Json      @default("[]")
+  decided_by         String?
+  decided_at         DateTime?
+}
+
+model CrmStockTransfer {
+  id               Int       @id @default(autoincrement())
+  transfer_no      String    @unique
+  from_branch_name String
+  to_branch_name   String
+  transfer_date    String
+  total_qty        Int       @default(0)
+  status           String    @default("COMPLETED")
+  items            Json      @default("[]")
+  createdAt        DateTime  @default(now())
+  from_branch_id   Int?
+  to_branch_id     Int?
+  reference        String?
+  notes            String?
+  created_by       String?
+  received_at      DateTime?
+}
+
+model CrmSupplier {
+  id              Int      @id @default(autoincrement())
+  name            String
+  company_name    String?
+  phone           String   @unique
+  email           String?
+  gstin           String?
+  city            String?
+  payable_balance Float    @default(0)
+  total_purchased Float    @default(0)
+  active          Int      @default(1)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  opening_balance Float    @default(0)
+  address         String?
+}
+
+model CrmUser {
+  id              Int               @id @default(autoincrement())
+  username        String            @unique
+  name            String
+  email           String            @unique
+  passwordHash    String
+  roleId          Int
+  branchId        Int?
+  warehouseAccess Json              @default("[1]")
+  active          Int               @default(1)
+  lastLoginAt     DateTime?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  notifications   CrmNotification[]
+  sessions        CrmSession[]
+  branch          CrmBranch?        @relation(fields: [branchId], references: [id])
+  role            CrmRole           @relation(fields: [roleId], references: [id])
+}
+
+model CrmVariant {
+  id                 Int                 @id @default(autoincrement())
+  product_id         Int
+  product_name       String
+  item_code          String              @unique
+  barcode            String              @unique
+  color_name         String?
+  size_name          String?
+  branch_name        String?             @default("Hopkid Flagship - Bandra")
+  mrp                Float               @default(0)
+  purchase_price     Float               @default(0)
+  selling_price      Float               @default(0)
+  stock_qty          Int                 @default(0)
+  tax_rate           Float               @default(5)
+  commission_percent Float               @default(0)
+  active             Int                 @default(1)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  product            CrmProduct          @relation(fields: [product_id], references: [id], onDelete: Cascade)
+  inventory          CrmInventoryLevel[]
+  cartItems          CustomerCartItem[]
+
+  @@index([barcode])
+  @@index([product_id])
+}
+
+model CrmVoucher {
+  id              Int      @id @default(autoincrement())
+  code            String   @unique
+  style_name      String?
+  initial_value   Float    @default(0)
+  balance_value   Float    @default(0)
+  expiry_date     String?
+  active          Int      @default(1)
+  createdAt       DateTime @default(now())
+  title           String?
+  min_bill_amount Float    @default(0)
+  status          String   @default("ACTIVE")
+  updatedAt       DateTime @default(now()) @updatedAt
+}
+
+model CrmWebhook {
+  id               Int      @id @default(autoincrement())
+  name             String
+  event_type       String
+  url              String
+  secret           String?
+  active           Int      @default(1)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  http_method      String   @default("POST")
+  auth_type        String   @default("NONE")
+  auth_config      Json     @default("{}")
+  headers          Json     @default("{}")
+  payload_template Json     @default("{}")
+}
+
+model CrmWebhookLog {
+  id              Int      @id @default(autoincrement())
+  webhook_name    String
+  event_type      String
+  response_status Int      @default(200)
+  duration_ms     Int      @default(0)
+  status          String   @default("SUCCESS")
+  createdAt       DateTime @default(now())
+  webhook_id      Int?
+  payload         Json     @default("{}")
+  error_message   String?
+}
+
+model CustomerPasswordReset {
+  id          Int         @id @default(autoincrement())
+  customer_id Int
+  token_hash  String
+  expires_at  DateTime
+  used_at     DateTime?
+  created_at  DateTime    @default(now())
+  customer    CrmCustomer @relation(fields: [customer_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+}
+
+model CustomerSession {
+  id                 String      @id
+  customer_id        Int
+  refresh_token_hash String
+  device_name        String?
+  revoked_at         DateTime?
+  expires_at         DateTime
+  created_at         DateTime    @default(now())
+  customer           CrmCustomer @relation(fields: [customer_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([refresh_token_hash], map: "idx_customer_session_hash")
+}
+
+model OnlineOrder {
+  id                   Int                            @id @default(autoincrement())
+  order_no             String                         @unique
+  idempotency_key      String?                        @unique
+  source_channel       String                         @default("WEBSITE")
+  customer_id          Int?
+  customer_name        String                         @default("Walk-in Customer")
+  customer_mobile      String?
+  customer_email       String?
+  delivery_address     Json                           @default("{}")
+  items                Json                           @default("[]")
+  subtotal             Float                          @default(0)
+  discount_amount      Float                          @default(0)
+  shipping_charges     Float                          @default(0)
+  tax_amount           Float                          @default(0)
+  grand_total          Float                          @default(0)
+  payment_mode         String                         @default("COD")
+  payment_status       String                         @default("COD_PENDING")
+  payment_txn_id       String?
+  paid_amount          Float                          @default(0)
+  assigned_branch_id   Int?
+  assigned_branch_name String?
+  assigned_at          DateTime?
+  assigned_by          String?
+  delivery_agent_id    Int?
+  delivery_agent_name  String?
+  delivery_status      String?
+  dispatched_at        DateTime?
+  delivered_at         DateTime?
+  order_status         String                         @default("PENDING_STORE_ASSIGNMENT")
+  rejection_reason     String?
+  cancel_reason        String?
+  special_instructions String?
+  stock_reserved       Boolean                        @default(false)
+  /// Branch whose shelf holds the reserved goods. It can differ from the assigned store until one is chosen.
+  stock_branch_id      Int?
+  stock_deducted       Boolean                        @default(false)
+  createdAt            DateTime                       @default(now())
+  updatedAt            DateTime                       @default(now()) @updatedAt
+  branch               CrmBranch?                     @relation(fields: [assigned_branch_id], references: [id])
+  history              OnlineOrderAssignmentHistory[]
+  delivery_method      String?
+  coupon_code          String?
+  coupon_discount      Float                          @default(0)
+  voucher_code         String?
+  voucher_amount       Float                          @default(0)
+  refunded_amount      Float                          @default(0)
+  loyalty_earned       Int                            @default(0)
+  invoice_no           String?                        @unique
+  invoice_issued_at    DateTime?
+  internal_notes       String?
+  returns              OnlineOrderReturn[]
+
+  @@index([assigned_branch_id], map: "idx_online_order_branch")
+  @@index([createdAt(sort: Desc)], map: "idx_online_order_created")
+  @@index([customer_mobile], map: "idx_online_order_mobile")
+  @@index([order_status], map: "idx_online_order_status")
+  @@index([customer_id, createdAt])
+}
+
+model OnlineOrderAssignmentHistory {
+  id               Int         @id @default(autoincrement())
+  order_id         Int
+  from_branch_id   Int?
+  from_branch_name String?
+  to_branch_id     Int?
+  to_branch_name   String?
+  action           String
+  previous_status  String?
+  new_status       String?
+  reason           String?
+  actor_id         Int?
+  actor_name       String?
+  request_id       String?
+  createdAt        DateTime    @default(now())
+  order            OnlineOrder @relation(fields: [order_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([order_id, id(sort: Desc)], map: "idx_online_order_hist_order")
+}
+
+/// Stock of one variant in one branch or warehouse. CrmVariant.stock_qty is kept as the
+/// sum of (on_hand - reserved) over all branches by the stock service.
+model CrmInventoryLevel {
+  id                  Int        @id @default(autoincrement())
+  variant_id          Int
+  branch_id           Int
+  on_hand             Int        @default(0)
+  reserved            Int        @default(0)
+  low_stock_threshold Int        @default(5)
+  reorder_quantity    Int        @default(0)
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @default(now()) @updatedAt
+  variant             CrmVariant @relation(fields: [variant_id], references: [id], onDelete: Cascade)
+  branch              CrmBranch  @relation(fields: [branch_id], references: [id], onDelete: Restrict)
+
+  @@unique([variant_id, branch_id])
+  @@index([branch_id])
+}
+
+model ProductImage {
+  id         Int        @id @default(autoincrement())
+  product_id Int
+  url        String
+  file_name  String?
+  is_primary Boolean    @default(false)
+  position   Int        @default(0)
+  createdAt  DateTime   @default(now())
+  product    CrmProduct @relation(fields: [product_id], references: [id], onDelete: Cascade)
+
+  @@index([product_id, position])
+}
+
+model ProductReview {
+  id                 Int          @id @default(autoincrement())
+  product_id         Int
+  customer_id        Int?
+  author_name        String
+  author_email       String?
+  rating             Int
+  title              String?
+  comment            String?
+  status             String       @default("PENDING")
+  admin_notes        String?
+  moderation_history Json         @default("[]")
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @default(now()) @updatedAt
+  product            CrmProduct   @relation(fields: [product_id], references: [id], onDelete: Cascade)
+  customer           CrmCustomer? @relation(fields: [customer_id], references: [id], onDelete: SetNull)
+
+  @@unique([product_id, customer_id])
+  @@index([status, createdAt])
+}
+
+model CustomerCartItem {
+  id          Int         @id @default(autoincrement())
+  customer_id Int
+  variant_id  Int
+  quantity    Int
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @default(now()) @updatedAt
+  customer    CrmCustomer @relation(fields: [customer_id], references: [id], onDelete: Cascade)
+  variant     CrmVariant  @relation(fields: [variant_id], references: [id], onDelete: Cascade)
+
+  @@unique([customer_id, variant_id])
+}
+
+model CustomerWishlistItem {
+  id          Int         @id @default(autoincrement())
+  customer_id Int
+  product_id  Int
+  createdAt   DateTime    @default(now())
+  customer    CrmCustomer @relation(fields: [customer_id], references: [id], onDelete: Cascade)
+
+  @@unique([customer_id, product_id])
+}
+
+model CustomerLoyaltyTransaction {
+  id            Int         @id @default(autoincrement())
+  customer_id   Int
+  type          String
+  points        Int
+  balance_after Int
+  description   String?
+  reference_id  String?
+  createdAt     DateTime    @default(now())
+  customer      CrmCustomer @relation(fields: [customer_id], references: [id], onDelete: Cascade)
+
+  @@index([customer_id, createdAt])
+}
+
+model NewsletterSubscriber {
+  id        Int      @id @default(autoincrement())
+  email     String   @unique
+  source    String   @default("WEBSITE")
+  createdAt DateTime @default(now())
+}
+
+/// Online store coupons. In-store coupons stay in CrmMasterRecord (collection "coupons").
+model EcomCoupon {
+  id                      Int                @id @default(autoincrement())
+  code                    String             @unique
+  name                    String
+  description             String?
+  internal_notes          String?
+  type                    String             @default("PERCENTAGE")
+  status                  String             @default("DRAFT")
+  discount_value          Float              @default(0)
+  max_discount_amount     Float?
+  min_order_amount        Float              @default(0)
+  min_item_quantity       Int                @default(0)
+  buy_quantity            Int?
+  get_quantity            Int?
+  reward_discount_percent Float?
+  first_order_only        Boolean            @default(false)
+  customer_eligibility    String             @default("ALL")
+  target_category_ids     Json               @default("[]")
+  target_brand_ids        Json               @default("[]")
+  usage_limit             Int?
+  per_customer_limit      Int?
+  daily_usage_limit       Int?
+  one_time_use            Boolean            @default(false)
+  is_stackable            Boolean            @default(false)
+  priority                Int                @default(0)
+  starts_at               DateTime?
+  ends_at                 DateTime?
+  channels                Json               @default("[]")
+  used_count              Int                @default(0)
+  createdAt               DateTime           @default(now())
+  updatedAt               DateTime           @default(now()) @updatedAt
+  redemptions             CouponRedemption[]
+
+  @@index([status])
+}
+
+model CouponRedemption {
+  id              Int        @id @default(autoincrement())
+  coupon_id       Int
+  customer_id     Int?
+  order_id        Int?
+  channel         String     @default("WEBSITE")
+  status          String     @default("REDEEMED")
+  discount_amount Float      @default(0)
+  redeemed_at     DateTime   @default(now())
+  coupon          EcomCoupon @relation(fields: [coupon_id], references: [id], onDelete: Cascade)
+
+  @@index([coupon_id, redeemed_at])
+  @@index([customer_id])
+  @@index([order_id])
+}
+
+model OnlineOrderReturn {
+  id             Int                 @id @default(autoincrement())
+  order_id       Int
+  customer_id    Int?
+  status         String              @default("REQUESTED")
+  reason         String
+  description    String?
+  items          Json                @default("[]")
+  admin_notes    String?
+  refund_amount  Float               @default(0)
+  pickup         Json                @default("{}")
+  status_history Json                @default("[]")
+  restocked      Boolean             @default(false)
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @default(now()) @updatedAt
+  order          OnlineOrder         @relation(fields: [order_id], references: [id], onDelete: Cascade)
+  refunds        OnlineOrderRefund[]
+
+  @@index([order_id])
+  @@index([status])
+}
+
+model OnlineOrderRefund {
+  id                Int                @id @default(autoincrement())
+  order_id          Int
+  return_id         Int?
+  amount            Float
+  method            String             @default("ORIGINAL_PAYMENT")
+  gateway_refund_id String?
+  notes             String?
+  status            String             @default("PENDING")
+  processed_by      String?
+  processed_at      DateTime?
+  createdAt         DateTime           @default(now())
+  orderReturn       OnlineOrderReturn? @relation(fields: [return_id], references: [id], onDelete: SetNull)
+
+  @@index([order_id])
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# HopKid API — apply pending database migrations (db/migrations in the backend repo).
+# HopKid API — apply pending database migrations (prisma/*/migrations in the backend repo).
 #
 # backend.sh runs this on every deploy, before it replaces the live container, so a
 # failed migration stops the deploy and the running API is left alone. It runs
@@ -9,8 +9,8 @@
 # Usage on the server:  cd /var/www/hopkid && ./migrate.sh            apply pending
 #                       cd /var/www/hopkid && ./migrate.sh --status   list, change nothing
 #
-# First CRM admin: secrets/crm_admin.env (mode 600) holds CRM_ADMIN_EMAIL and
-# CRM_ADMIN_PASSWORD. They are used only while the CRM has no users at all.
+# First admins: secrets/crm_admin.env (mode 600) holds CRM_ADMIN_EMAIL, CRM_ADMIN_PASSWORD,
+# ECOM_ADMIN_EMAIL and ECOM_ADMIN_PASSWORD. Each pair is used only while that panel has no users at all.
 # ============================================================================
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

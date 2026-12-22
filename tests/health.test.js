@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+require('./support/api'); // points the app at the test databases when they are set
 const app = require('../src/app');
 
 const request = (server, method, path) =>

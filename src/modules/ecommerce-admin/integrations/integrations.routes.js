@@ -1,0 +1,111 @@
+const express = require('express');
+const { main } = require('../../../database');
+const { ok, handle } = require('../../../common/http/respond');
+const { badRequest, notFound } = require('../../../common/http/errors');
+const { f, parseFields, isBlank } = require('../../../common/validators/fields');
+const { encrypt, mask } = require('../../../common/security/secretBox');
+const { requirePermission } = require('../../auth/authenticate');
+const { recordAdminAudit } = require('../audit/audit.service');
+const { CATEGORIES, PROVIDERS } = require('./integrations.catalog');
+
+const router = express.Router();
+const view = requirePermission('integrations.view');
+const manage = requirePermission('integrations.manage');
+const MODULE = 'Integrations';
+
+function findProvider(code) {
+  const provider = PROVIDERS.find((p) => p.provider === code);
+  if (!provider) throw notFound('Integration not found.');
+  return provider;
+}
+
+const EMPTY = { environment: 'test', isEnabled: false, status: 'NOT_CONFIGURED', publicConfig: {}, secretsEnc: {}, lastCheckedAt: null, lastSuccessAt: null, lastError: null, updatedAt: null };
+
+function present({ idPattern, ...provider }, row) {
+  const { secretsEnc, status, ...saved } = row || EMPTY;
+  const secrets = provider.fields.filter((field) => field.secret).map((field) => [field.key, secretsEnc[field.key]]);
+  return {
+    ...provider,
+    ...saved,
+    status: row && !row.isEnabled ? 'DISABLED' : status,
+    source: row ? 'DATABASE' : 'NONE',
+    secretMasks: Object.fromEntries(secrets.filter(([, value]) => value).map(([key, value]) => [key, mask(value)])),
+    hasSecrets: Object.fromEntries(secrets.map(([key, value]) => [key, Boolean(value)])),
+  };
+}
+
+const findRow = (provider) => main.ecomIntegration.findUnique({ where: { provider } });
+const audit = (req, { provider, displayName }, action, description) =>
+  recordAdminAudit({ req, action, module: MODULE, entityType: 'Integration', entityId: provider, description: `${description} ${displayName}` });
+
+router.get('/', view, handle(async (_req, res) => {
+  const rows = new Map((await main.ecomIntegration.findMany()).map((row) => [row.provider, row]));
+  return ok(res, { categories: CATEGORIES, items: PROVIDERS.map((p) => present(p, rows.get(p.provider))) });
+}));
+
+router.get('/:provider', view, handle(async (req, res) => {
+  const provider = findProvider(req.params.provider);
+  const auditLogs = await main.ecomAuditLog.findMany({
+    where: { module: MODULE, entityId: provider.provider },
+    select: { id: true, action: true, description: true, actorName: true, status: true, createdAt: true },
+    orderBy: { id: 'desc' },
+    take: 20,
+  });
+  return ok(res, { ...present(provider, await findRow(provider.provider)), auditLogs });
+}));
+
+/** Secrets left blank on the form keep their saved value. */
+router.put('/:provider', manage, handle(async (req, res) => {
+  const provider = findProvider(req.params.provider);
+  const { environment, isEnabled = true, config } = parseFields(req.body, { environment: f.oneOf(['test', 'live']), isEnabled: f.bool(), config: f.object({ required: true }) });
+  const current = (await findRow(provider.provider)) || EMPTY;
+  const [publicConfig, secretsEnc] = [{ ...current.publicConfig }, { ...current.secretsEnc }];
+  for (const field of provider.fields) {
+    const value = config[field.key];
+    if (field.secret) {
+      if (!isBlank(value)) secretsEnc[field.key] = encrypt(f.string({ max: 20000 }).convert(value, field.key));
+    } else if (value !== undefined) {
+      publicConfig[field.key] = f.string({ max: 1000 }).convert(value ?? '', field.key);
+    }
+    if (isEnabled && field.required && isBlank(field.secret ? secretsEnc[field.key] : publicConfig[field.key])) throw badRequest(`${field.label} is required.`);
+  }
+  const data = { environment, isEnabled, publicConfig, secretsEnc, status: 'DISCONNECTED', lastError: null };
+  const row = await main.ecomIntegration.upsert({ where: { provider: provider.provider }, create: { provider: provider.provider, ...data }, update: data });
+  await audit(req, provider, 'UPDATE', 'Changed the settings of');
+  return ok(res, present(provider, row));
+}));
+
+router.patch('/:provider/status', manage, handle(async (req, res) => {
+  const provider = findProvider(req.params.provider);
+  if (!(await findRow(provider.provider))) throw badRequest(`Set up ${provider.displayName} first.`);
+  const isEnabled = f.bool().convert(req.body?.isEnabled);
+  const row = await main.ecomIntegration.update({ where: { provider: provider.provider }, data: { isEnabled } });
+  await audit(req, provider, 'UPDATE', isEnabled ? 'Turned on' : 'Turned off');
+  return ok(res, present(provider, row));
+}));
+
+/** Only ids can be checked here. For the rest the answer says that nothing was verified. */
+function checkConfig({ displayName, idPattern }, row) {
+  if (!idPattern) return { verified: false, message: `The settings of ${displayName} are saved. This server cannot check them automatically yet.` };
+  const [key, pattern] = idPattern;
+  const valid = pattern.test(row.publicConfig[key] || '');
+  return { verified: valid, error: !valid, message: valid ? `The ${displayName} ID has the right form.` : `This does not look like a ${displayName} ID.` };
+}
+
+router.post('/:provider/test', manage, handle(async (req, res) => {
+  const provider = findProvider(req.params.provider);
+  const saved = await findRow(provider.provider);
+  if (!saved) throw badRequest(`Set up ${provider.displayName} first.`);
+  const result = checkConfig(provider, saved);
+  const now = new Date();
+  const row = await main.ecomIntegration.update({
+    where: { provider: provider.provider },
+    data: {
+      lastCheckedAt: now, lastSuccessAt: result.verified ? now : undefined, lastError: result.error ? result.message : null, status: result.verified ? 'CONNECTED' : result.error ? 'ERROR' : 'DISCONNECTED',
+    },
+  });
+  await audit(req, provider, 'TEST', 'Tested');
+  return ok(res, { ok: result.verified, message: result.message, integration: present(provider, row) });
+}));
+
+module.exports = router;
