@@ -6,6 +6,24 @@ const env = require('../../config/env');
 const { pool: mainPool } = require('../../config/database');
 const { crmPool } = require('../crm/config/crmDatabase');
 const router = express.Router();
+let adminSessionSchemaReady = false;
+
+async function ensureAdminSessionSchema() {
+  if (adminSessionSchemaReady) return;
+  await mainPool.query(`
+    CREATE TABLE IF NOT EXISTS "EcomAdminSession" (
+      id text PRIMARY KEY,
+      "userId" integer NOT NULL REFERENCES "User"(id) ON DELETE CASCADE,
+      "refreshTokenHash" text NOT NULL UNIQUE,
+      "deviceName" text,
+      "revokedAt" timestamp(3) without time zone,
+      "expiresAt" timestamp(3) without time zone NOT NULL,
+      "createdAt" timestamp(3) without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_ecom_admin_session_user ON "EcomAdminSession"("userId");
+  `);
+  adminSessionSchemaReady = true;
+}
 
 const CUSTOMER_REFRESH_SECRET =
   process.env.CUSTOMER_JWT_REFRESH_SECRET || `${env.jwtSecret}_customer_refresh`;
@@ -232,16 +250,54 @@ router.post('/login', async (req, res, next) => {
 
 router.post('/refresh', async (req, res, next) => {
   try {
-    await ensureCustomerAuthSchema();
     const refreshToken = String(req.body?.refreshToken || '');
     if (!refreshToken) {
       return res.status(400).json({ success: false, message: 'Refresh token is required.' });
     }
+    let decoded;
     try {
-      jwt.verify(refreshToken, CUSTOMER_REFRESH_SECRET);
+      decoded = jwt.verify(refreshToken, CUSTOMER_REFRESH_SECRET);
     } catch {
+      decoded = null;
+    }
+
+    if (decoded?.domain === 'ECOM_ADMIN') {
+      await ensureAdminSessionSchema();
+      const sessionResult = await mainPool.query(
+        `SELECT s.id, s."userId", s."expiresAt", u.email, u."fullName", u."isActive", r.name AS "roleName"
+         FROM "EcomAdminSession" s
+         JOIN "User" u ON u.id = s."userId"
+         JOIN "Role" r ON r.id = u."roleId"
+         WHERE s."refreshTokenHash" = $1 LIMIT 1`,
+        [hashToken(refreshToken)]
+      );
+      const session = sessionResult.rows[0];
+      if (!session || session.revokedAt || new Date(session.expiresAt) <= new Date() || !session.isActive) {
+        return res.status(401).json({ success: false, message: 'Your session has expired. Please log in again.' });
+      }
+      const sessionId = crypto.randomUUID();
+      const nextAccess = jwt.sign(
+        { sub: session.userId, email: session.email, role: session.roleName, domain: 'ECOM_ADMIN', sid: sessionId },
+        env.jwtSecret,
+        { expiresIn: env.jwtExpiresIn || '1d' }
+      );
+      const nextRefresh = jwt.sign(
+        { sub: session.userId, domain: 'ECOM_ADMIN', sid: sessionId, jti: crypto.randomUUID() },
+        CUSTOMER_REFRESH_SECRET,
+        { expiresIn: '7d' }
+      );
+      await mainPool.query(`UPDATE "EcomAdminSession" SET "revokedAt" = NOW() WHERE id = $1`, [session.id]);
+      await mainPool.query(
+        `INSERT INTO "EcomAdminSession" (id, "userId", "refreshTokenHash", "deviceName", "expiresAt") VALUES ($1, $2, $3, $4, $5)`,
+        [sessionId, session.userId, hashToken(nextRefresh), 'Hopkid Ecom Admin Web', new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)]
+      );
+      return res.json({ success: true, data: { accessToken: nextAccess, refreshToken: nextRefresh } });
+    }
+
+    if (!decoded || decoded.domain !== 'ECOM_CUSTOMER') {
       return res.status(401).json({ success: false, message: 'Your session has expired. Please log in again.' });
     }
+    await ensureCustomerAuthSchema();
 
     const sRes = await crmPool.query(
       `
@@ -416,6 +472,13 @@ router.post('/admin/login', async (req, res, next) => {
         { sub: ecomUser.id, domain: 'ECOM_ADMIN', sid: sessionId, jti: crypto.randomUUID() },
         CUSTOMER_REFRESH_SECRET,
         { expiresIn: '7d' }
+      );
+
+      await ensureAdminSessionSchema();
+      await mainPool.query(
+        `INSERT INTO "EcomAdminSession" (id, "userId", "refreshTokenHash", "deviceName", "expiresAt")
+         VALUES ($1, $2, $3, $4, $5)`,
+        [sessionId, ecomUser.id, hashToken(refreshToken), req.body?.deviceName || 'Hopkid Ecom Admin Web', new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)]
       );
 
       await mainPool
