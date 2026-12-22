@@ -51,7 +51,9 @@ async function ensureCrmEmployeeSchema(client = crmPool) {
   const currentMax = Number(maxRes.rows[0]?.max_num || 0);
   const seqVal = Number(seqRes.rows[0]?.last_value || 1);
   const isCalled = Boolean(seqRes.rows[0]?.is_called);
-  if (currentMax >= (isCalled ? seqVal : seqVal - 1)) {
+  // With no numeric codes yet (currentMax 0) there is nothing to sync, and setval(seq, 0) is an
+  // error because a sequence starts at 1. That made every employees request fail on a new database.
+  if (currentMax > 0 && currentMax >= (isCalled ? seqVal : seqVal - 1)) {
     await client.query(`SELECT setval('crm_numeric_employee_code_seq', $1, true)`, [currentMax]);
   }
   tableAndSeqReady = true;
