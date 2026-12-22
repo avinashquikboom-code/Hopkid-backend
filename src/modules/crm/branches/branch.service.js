@@ -79,7 +79,61 @@ const update = async (id, body) => {
   const existing = await findOrFail(id);
   const data = validateBranchPayload(body, { isUpdate: true });
   await assertCodeFree(data.code, existing.id);
+
+  // Handle POS Store Login updates atomically inside the same update
+  const hasPosToggle =
+    body?.pos_login_enabled !== undefined || body?.enablePosLogin !== undefined;
+  const rawPassword =
+    body?.pos_password !== undefined
+      ? String(body.pos_password)
+      : body?.posPassword !== undefined
+      ? String(body.posPassword)
+      : '';
+
+  if (hasPosToggle) {
+    const enablePos = Boolean(body?.pos_login_enabled ?? body?.enablePosLogin);
+    if (enablePos && !existing.pos_password_hash && rawPassword.length < 6) {
+      const err = new Error(
+        'POS login password (min 6 characters) is required when enabling POS Store Login'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+    data.pos_login_enabled = enablePos;
+    if (!enablePos) {
+      data.pos_failed_attempts = 0;
+      data.pos_locked_until = null;
+    }
+  }
+
+  if (rawPassword) {
+    if (rawPassword.length < 6) {
+      const err = new Error('POS login password must be at least 6 characters');
+      err.statusCode = 400;
+      throw err;
+    }
+    data.pos_password_hash = await bcrypt.hash(rawPassword, 10);
+    data.pos_failed_attempts = 0;
+    data.pos_locked_until = null;
+  }
+
   const updated = await repo.updateBranch(existing.id, data);
+
+  // Revoke active POS store sessions if store login was disabled, store deactivated, or password changed
+  if (
+    updated.pos_login_enabled === false ||
+    updated.active === 0 ||
+    Boolean(rawPassword)
+  ) {
+    const { crmPool } = require('../../../database');
+    await crmPool
+      .query(
+        `UPDATE "CrmSession" SET "revokedAt" = NOW() WHERE "deviceName" LIKE $1 AND "revokedAt" IS NULL`,
+        [`POS Store:%:${existing.id}`]
+      )
+      .catch(() => {});
+  }
+
   return { existing: formatBranch(existing), updated: formatBranch(updated) };
 };
 
