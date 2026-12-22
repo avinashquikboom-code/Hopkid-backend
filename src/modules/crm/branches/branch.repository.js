@@ -44,8 +44,11 @@ const findByCode = async (code, excludeId = null) => {
 const createBranch = async (data) => {
   const res = await crmPool.query(
     `
-      INSERT INTO "CrmBranch" (code, name, type, phone, email, address, city, state, gstin, is_default, active, "createdAt", "updatedAt")
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
+      INSERT INTO "CrmBranch" (
+        code, name, type, phone, email, address, city, state, gstin, is_default, active,
+        pos_login_enabled, pos_password_hash, "createdAt", "updatedAt"
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
       RETURNING *
     `,
     [
@@ -60,6 +63,8 @@ const createBranch = async (data) => {
       data.gstin ?? null,
       data.is_default ?? 0,
       data.active ?? 1,
+      Boolean(data.pos_login_enabled),
+      data.pos_password_hash ?? null,
     ]
   );
   return res.rows[0];
@@ -68,7 +73,10 @@ const createBranch = async (data) => {
 const updateBranch = async (id, data) => {
   const fields = [];
   const params = [];
-  const allowed = ['code', 'name', 'type', 'phone', 'email', 'address', 'city', 'state', 'gstin', 'is_default', 'active'];
+  const allowed = [
+    'code', 'name', 'type', 'phone', 'email', 'address', 'city', 'state', 'gstin',
+    'is_default', 'active', 'pos_login_enabled', 'pos_password_hash', 'pos_failed_attempts', 'pos_locked_until',
+  ];
   for (const key of allowed) {
     if (data[key] !== undefined) {
       params.push(data[key]);
@@ -92,7 +100,12 @@ const getBranchDependencies = async (branch) => {
     crmPool.query(`SELECT COUNT(*)::int AS c FROM "CrmVariant" WHERE branch_name = $1`, [branch.name]),
     crmPool.query(`SELECT COUNT(*)::int AS c FROM "CrmPosRegister" WHERE branch_name = $1`, [branch.name]),
   ]);
-  return { users, invoices, variants, registers };
+  return {
+    users: usersRes.rows[0]?.c || 0,
+    invoices: invRes.rows[0]?.c || 0,
+    variants: varRes.rows[0]?.c || 0,
+    registers: regRes.rows[0]?.c || 0,
+  };
 };
 
 module.exports = { listBranches, getStats, findById, findByCode, createBranch, updateBranch, getBranchDependencies };

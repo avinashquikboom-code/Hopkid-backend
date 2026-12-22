@@ -2,51 +2,105 @@ const bcrypt = require('bcryptjs');
 const repo = require('./branch.repository');
 const { validateBranchPayload } = require('./branch.validation');
 
-const formatBranch = (row) => ({
-  ...row,
-  status: row.active === 1 ? 'ACTIVE' : 'INACTIVE',
+const formatBranch = (row) => {
+  if (!row) return row;
+  const { pos_password_hash: _hidden, ...safe } = row;
+  return {
+    ...safe,
+    hasPosPassword: Boolean(_hidden),
+    status: row.active === 1 ? 'ACTIVE' : 'INACTIVE',
+  };
+};
+
+const pageMeta = (filters, total) => ({
+  page: filters.page,
+  limit: filters.limit,
+  total,
+  totalPages: Math.max(1, Math.ceil(total / filters.limit)),
 });
+
+const findOrFail = async (id) => {
+  const branch = await repo.findById(id);
+  if (!branch) {
+    const err = new Error('Branch not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  return branch;
+};
+
+const assertCodeFree = async (code, excludeId = null) => {
+  if (!code) return;
+  const duplicate = await repo.findByCode(code, excludeId);
+  if (duplicate) {
+    const err = new Error(`Branch code "${code}" already exists`);
+    err.statusCode = 409;
+    throw err;
+  }
+};
 
 const list = async (filters) => {
   const { items, total, cities } = await repo.listBranches(filters);
   const pagination = pageMeta(filters, total);
-  return { items: items.map(format), pagination, filterOptions: { cities }, total, page: filters.page, pageSize: filters.limit, totalPages: pagination.totalPages };
+  return {
+    items: items.map(formatBranch),
+    pagination,
+    filterOptions: { cities },
+    total,
+    page: filters.page,
+    pageSize: filters.limit,
+    totalPages: pagination.totalPages,
+  };
 };
 
 const getById = async (id) => {
-  const branch = await find(id);
-  return { ...format(branch), dependencies: await repo.getBranchDependencies(branch) };
+  const branch = await findOrFail(id);
+  return { ...formatBranch(branch), dependencies: await repo.getBranchDependencies(branch) };
 };
 
 const create = async (body) => {
   const data = validateBranchPayload(body, { isUpdate: false });
-  const duplicate = await repo.findByCode(data.code);
-  if (duplicate) {
-    const err = new Error(`Branch code "${data.code}" already exists`);
-    err.statusCode = 409;
+  await assertCodeFree(data.code);
+  const enablePos = Boolean(body?.pos_login_enabled ?? body?.enablePosLogin);
+  const posPassword = body?.pos_password ?? body?.posPassword ?? '';
+  if (enablePos && String(posPassword).length < 6) {
+    const err = new Error('POS login password (min 6 characters) is required when POS Store Login is enabled');
+    err.statusCode = 400;
     throw err;
   }
-  const created = await repo.createBranch(data);
+  const extra = enablePos
+    ? { pos_login_enabled: true, pos_password_hash: await bcrypt.hash(String(posPassword), 10) }
+    : {};
+  const created = await repo.createBranch({ ...data, ...extra });
   return formatBranch(created);
 };
 
 const update = async (id, body) => {
-  const existing = await find(id);
+  const existing = await findOrFail(id);
   const data = validateBranchPayload(body, { isUpdate: true });
   await assertCodeFree(data.code, existing.id);
-  return change(existing, data);
+  const updated = await repo.updateBranch(existing.id, data);
+  return { existing: formatBranch(existing), updated: formatBranch(updated) };
 };
 
 const toggleStatus = async (id, body = {}) => {
-  const existing = await find(id);
-  const { active = existing.active ? 0 : 1 } = validateBranchPayload({ active: body.active, status: body.status }, { isUpdate: true });
-  return change(existing, { active });
+  const existing = await findOrFail(id);
+  let nextActive = existing.active ? 0 : 1;
+  if (body.active !== undefined) nextActive = Number(body.active) ? 1 : 0;
+  else if (body.status !== undefined) nextActive = String(body.status).toUpperCase() === 'INACTIVE' ? 0 : 1;
+  const updated = await repo.updateBranch(existing.id, { active: nextActive });
+  return { existing: formatBranch(existing), updated: formatBranch(updated) };
 };
 
 /** Branches are only turned off, because bills, stock and staff refer to them. */
 const deactivate = async (id) => {
-  const existing = await find(id);
-  return { ...(await change(existing, { active: 0 })), dependencies: await repo.getBranchDependencies(existing) };
+  const existing = await findOrFail(id);
+  const updated = await repo.updateBranch(existing.id, { active: 0 });
+  return {
+    existing: formatBranch(existing),
+    updated: formatBranch(updated),
+    dependencies: await repo.getBranchDependencies(existing),
+  };
 };
 
 module.exports = { list, stats: repo.getStats, getById, create, update, toggleStatus, deactivate };
