@@ -4,6 +4,11 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const env = require('../../config/env');
 const { crmPool } = require('../crm/config/crmDatabase');
+const {
+  signCrmAccessToken,
+  signCrmRefreshToken,
+  hashToken: hashCrmToken,
+} = require('../crm/middleware/crmAuth');
 
 const router = express.Router();
 
@@ -349,6 +354,80 @@ router.post('/reset-password', async (req, res, next) => {
     await crmPool.query(`UPDATE "CustomerPasswordReset" SET used_at = NOW() WHERE id = $1`, [resetRow.id]);
     await crmPool.query(`UPDATE "CustomerSession" SET revoked_at = NOW() WHERE customer_id = $1`, [resetRow.customer_id]);
     return res.json({ success: true, message: 'Password updated successfully. Please log in.' });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/admin/login', async (req, res, next) => {
+  try {
+    const identifier = String(req.body?.identifier || req.body?.username || req.body?.email || '')
+      .trim()
+      .toLowerCase();
+    const password = String(req.body?.password || '');
+    if (!identifier || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Username or email and password are required.',
+      });
+    }
+
+    const userRes = await crmPool.query(
+      `
+        SELECT u.*, r.name AS "roleName", r.permissions AS "rolePermissions"
+        FROM "CrmUser" u
+        JOIN "CrmRole" r ON r.id = u."roleId"
+        WHERE LOWER(u.username) = $1 OR LOWER(COALESCE(u.email, '')) = $1
+        LIMIT 1
+      `,
+      [identifier]
+    );
+    const user = userRes.rows[0];
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Invalid username/email or password.' });
+    }
+    if (!user.active) {
+      return res.status(403).json({ success: false, message: 'Your account is inactive. Please contact your administrator.' });
+    }
+    const valid = await bcrypt.compare(password, user.passwordHash);
+    if (!valid) {
+      return res.status(401).json({ success: false, message: 'Invalid username/email or password.' });
+    }
+
+    const sessionId = crypto.randomUUID();
+    const accessToken = signCrmAccessToken(user, sessionId);
+    const refreshToken = signCrmRefreshToken(user, sessionId);
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+    await crmPool.query(
+      `
+        INSERT INTO "CrmSession" (id, "userId", "refreshTokenHash", "deviceName", "lastActivityAt", "expiresAt", "createdAt")
+        VALUES ($1, $2, $3, $4, NOW(), $5, NOW())
+      `,
+      [sessionId, user.id, hashCrmToken(refreshToken), req.body?.deviceName || 'Hopkid Ecom Admin Web', expiresAt]
+    );
+    await crmPool.query(`UPDATE "CrmUser" SET "lastLoginAt" = NOW(), "updatedAt" = NOW() WHERE id = $1`, [user.id]);
+
+    const normalizedRole =
+      String(user.roleName || '').toLowerCase().includes('super admin')
+        ? 'SUPER_ADMIN'
+        : String(user.roleName || 'ADMIN').toUpperCase().replace(/\s+/g, '_');
+
+    return res.json({
+      success: true,
+      message: 'Login successful',
+      data: {
+        accessToken,
+        refreshToken,
+        user: {
+          id: String(user.id),
+          email: user.email || user.username,
+          fullName: user.name,
+          role: normalizedRole,
+          permissions: [],
+        },
+      },
+    });
   } catch (err) {
     return next(err);
   }
