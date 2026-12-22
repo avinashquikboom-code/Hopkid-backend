@@ -1,112 +1,52 @@
+/** Everything the CRM admin panel calls under /crm. */
 const express = require('express');
-const { crmPool } = require('./config/crmDatabase');
-const authRoutes = require('./auth/auth.routes');
+const { crmPool } = require('../../database');
+const { logger } = require('../../common/logging');
 const { usersRouter, rolesRouter } = require('./users/users.routes');
-const dashboardRoutes = require('./dashboard/dashboard.routes');
-const branchesRoutes = require('./branches/branch.routes');
-const mastersRoutes = require('./masters/masters.routes');
-const barcodeRoutes = require('./barcode/barcode.routes');
-const productsRoutes = require('./products/products.routes');
+const { addMasterRoutes } = require('./masters/masterRoutes');
+const { authenticateCrm } = require('./middleware/crmAuth');
 const contactsRoutes = require('./contacts/contacts.routes');
+const inventoryRoutes = require('./inventory/inventory.routes');
 const posRoutes = require('./pos/pos.routes');
-const employeesRoutes = require('./employees/employees.routes');
-const activityLogRoutes = require('./activity-logs/activityLog.routes');
-const operationsRoutes = require('./operations/operations.routes');
-const onlineOrdersRoutes = require('./online-orders/onlineOrders.routes');
+const { router: invoicesRouter } = require('./pos/invoices.routes');
 
-const createCrmRouter = () => {
-  const router = express.Router();
+const router = express.Router();
 
-  router.get('/health', async (_req, res) => {
-    try {
-      const check = await crmPool.query(`SELECT to_regclass('public."CrmUser"') AS tbl`);
-      const schemaReady = Boolean(check.rows[0]?.tbl);
-      return res.status(schemaReady ? 200 : 503).json({
-        success: schemaReady,
-        domain: 'CRM',
-        status: schemaReady ? 'UP' : 'DEGRADED',
-        database: 'connected',
-        schemaReady,
-      });
-    } catch (err) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          domain: 'CRM_HEALTH',
-          errorName: err?.name || 'Error',
-          code: err?.code || null,
-          message: err?.message,
-        })
-      );
-      return res.status(503).json({
-        success: false,
-        domain: 'CRM',
-        status: 'DOWN',
-        database: 'disconnected',
-        schemaReady: false,
-      });
-    }
-  });
+router.get('/health', async (_req, res) => {
+  const answer = (status, state, database, schemaReady) => res.status(status).json({ success: schemaReady, domain: 'CRM', status: state, database, schemaReady });
+  try {
+    const { rows } = await crmPool.query(`SELECT to_regclass('public."CrmInventoryLevel"') IS NOT NULL AS ready`);
+    return rows[0].ready ? answer(200, 'UP', 'connected', true) : answer(503, 'DEGRADED', 'connected', false);
+  } catch (err) {
+    logger.error('CRM health check failed', { category: 'HEALTH', errorMessage: err.message });
+    return answer(503, 'DOWN', 'disconnected', false);
+  }
+});
 
-  router.use('/auth', authRoutes);
-  router.use('/users', usersRouter);
-  router.use('/roles', rolesRouter);
-  router.use('/dashboard', dashboardRoutes);
-  router.use('/branches', branchesRoutes);
-  router.use('/masters', mastersRoutes);
-  router.use('/inventory', barcodeRoutes);
-  router.use('/inventory', productsRoutes);
-  router.use('/products', productsRoutes);
-  router.use('/contacts', contactsRoutes);
-  router.use('/', contactsRoutes);
-  router.use('/pos', posRoutes);
-  router.use('/online-orders', onlineOrdersRoutes);
-  router.use('/employees', employeesRoutes);
-  router.use('/activity-logs', activityLogRoutes);
-  router.use('/', operationsRoutes);
+router.use('/auth', require('./auth/auth.routes'));
+router.use('/users', usersRouter);
+router.use('/roles', rolesRouter);
+router.use('/dashboard', require('./dashboard/dashboard.routes'));
+router.use('/branches', require('./branches/branch.routes'));
+router.use('/masters', require('./masters/masters.routes'));
+router.use('/inventory', inventoryRoutes);
+router.use('/products', inventoryRoutes);
+router.use('/pos', posRoutes);
+router.use('/invoices', invoicesRouter);
+router.use('/online-orders', require('./online-orders/onlineOrders.routes'));
+router.use('/ecommerce', require('./online-orders/ecommerceOrders.routes'));
+router.use('/employees', require('./employees/employees.routes'));
+router.use('/activity-logs', require('./activity-logs/activityLog.routes'));
+router.use('/reports', require('./reports/reports.routes'));
+router.use('/settings', require('./settings/settings.routes'));
+router.use('/vouchers', require('./vouchers/vouchers.routes'));
 
-  router.use((_req, res) => {
-    return res.status(404).json({
-      success: false,
-      error: 'CRM API route not found',
-    });
-  });
+const voucherStyles = express.Router();
+addMasterRoutes(voucherStyles.use(authenticateCrm), '', { collectionOf: () => 'voucher-styles', permission: 'gift_cards' });
+router.use('/voucher-styles', voucherStyles);
 
-  router.use((err, req, res, _next) => {
-    const status = err.statusCode || 500;
-    const requestId = req?.requestId || req?.headers?.['x-request-id'] || null;
-    if (status >= 500) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          domain: 'CRM',
-          requestId,
-          method: req?.method,
-          endpoint: req?.originalUrl,
-          errorName: err?.name || 'Error',
-          code: err?.code || null,
-          message: err?.message,
-          table: err?.table || null,
-          schema: err?.schema || null,
-          detail: err?.detail || null,
-          hint: err?.hint || null,
-          stack: err?.stack || null,
-        })
-      );
-      return res.status(status).json({
-        success: false,
-        error: 'Something went wrong on the server. Please try again later.',
-        ...(requestId ? { requestId } : {}),
-      });
-    }
-    return res.status(status).json({
-      success: false,
-      error: err.message || 'Request failed',
-      ...(requestId ? { requestId } : {}),
-    });
-  });
+// These name their full paths themselves, because each list has more than one address.
+router.use('/contacts', contactsRoutes);
+router.use(contactsRoutes, require('./purchases/purchases.routes'), require('./stock-transfers/stockTransfers.routes'), require('./payments/payments.routes'), require('./webhooks/webhooks.routes'));
 
-  return router;
-};
-
-module.exports = { createCrmRouter };
+module.exports = router;

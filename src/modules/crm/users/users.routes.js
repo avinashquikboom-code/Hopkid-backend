@@ -1,111 +1,189 @@
+/** CRM staff accounts and roles. */
 const express = require('express');
 const bcrypt = require('bcryptjs');
-const { crmPool } = require('../config/crmDatabase');
-const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
+const { crm, crmTransaction } = require('../../../database');
+const { handle } = require('../../../common/http/respond');
+const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
+const { f, parseFields, idOf } = require('../../../common/validators/fields');
+const { SUPER_ADMIN, authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
+const { MODULES, toPermissionMap } = require('./permissions');
 
-const ALL_MODULES = [
-  'dashboard', 'masters', 'inventory', 'contacts', 'purchase', 'stock_transfer',
-  'pos', 'sales', 'payments', 'reports', 'crm', 'gift_cards', 'utilities',
-  'user_management', 'settings', 'manage',
-];
+const can = (action) => requireCrmPermission('user_management', action);
+const WITH_NAMES = { role: { select: { name: true } }, branch: { select: { name: true } } };
+
+const toUser = (u) => ({
+  id: u.id,
+  username: u.username,
+  name: u.name,
+  email: u.email,
+  role_id: u.roleId,
+  role_name: u.role?.name ?? null,
+  branch_id: u.branchId,
+  branch_name: u.branch?.name ?? null,
+  active: u.active,
+  lastLoginAt: u.lastLoginAt,
+  createdAt: u.createdAt,
+});
+
+const audit = (req, action, entity, description) =>
+  recordCrmAudit({ req, action, module: entity.username ? 'Users' : 'Roles', entityType: entity.username ? 'CrmUser' : 'CrmRole', entityId: entity.id, description });
+
+// Users ---------------------------------------------------------------------------------------
 
 const usersRouter = express.Router();
 usersRouter.use(authenticateCrm);
 
-usersRouter.get('/', requireCrmPermission('user_management', 'canView'), async (_req, res, next) => {
-  try {
-    const r = await crmPool.query(
-      `SELECT u.id, u.username, u.name, u.email, u."roleId" AS role_id, r.name AS role_name, u."branchId" AS branch_id, u.active, u."lastLoginAt", u."createdAt"
-       FROM "CrmUser" u LEFT JOIN "CrmRole" r ON r.id = u."roleId" ORDER BY u.id DESC`
-    );
-    return res.json({ items: r.rows });
-  } catch (err) {
-    return next(err);
-  }
-});
+const USER_FIELDS = {
+  username: f.string({ required: true, max: 60 }),
+  name: f.string({ required: true, max: 150 }),
+  email: f.email({ required: true }),
+  password: f.password({ required: true }),
+  roleId: f.int({ required: true, min: 1, message: 'Choose a role for this user.' }),
+  branchId: f.int({ min: 1, nullable: true }),
+  active: f.bool(),
+};
 
-usersRouter.post('/', requireCrmPermission('user_management', 'canCreate'), async (req, res, next) => {
-  try {
-    const { username, name, email, password, role_id, roleId, branch_id, branchId } = req.body || {};
-    const passwordHash = await bcrypt.hash(String(password || 'hopkid123'), 10);
-    const r = await crmPool.query(
-      `INSERT INTO "CrmUser" (username, name, email, "passwordHash", "roleId", "branchId", active, "createdAt", "updatedAt")
-       VALUES ($1, $2, $3, $4, $5, $6, 1, NOW(), NOW()) RETURNING id, username, name, email, "roleId" AS role_id, active`,
-      [String(username).trim().toLowerCase(), String(name).trim(), String(email).trim().toLowerCase(), passwordHash, Number(role_id || roleId || 1), branch_id || branchId ? Number(branch_id || branchId) : null]
-    );
-    await recordCrmAudit({ req, actor: req.crmUser, action: 'CREATE', module: 'Users', entityType: 'CrmUser', entityId: r.rows[0].id, description: `Created CRM user ${r.rows[0].username}` });
-    return res.status(201).json({ item: r.rows[0] });
-  } catch (err) {
-    return next(err);
-  }
-});
+async function readUser(body, options) {
+  const { password, active, ...input } = parseFields(
+    // A blank password on the edit form means that it stays the same.
+    { ...body, password: options?.partial ? body?.password || undefined : body?.password, roleId: body?.role_id ?? body?.roleId, branchId: body?.branch_id !== undefined ? body.branch_id : body?.branchId },
+    USER_FIELDS,
+    options
+  );
+  if (input.username) input.username = input.username.toLowerCase();
+  if (input.roleId && !(await crm.crmRole.findUnique({ where: { id: input.roleId } }))) throw badRequest('This role does not exist.');
+  if (input.branchId && !(await crm.crmBranch.findUnique({ where: { id: input.branchId } }))) throw badRequest('This branch does not exist.');
+  return {
+    ...input,
+    ...(active === undefined ? {} : { active: active ? 1 : 0 }),
+    ...(password ? { passwordHash: await bcrypt.hash(password, 10) } : {}),
+  };
+}
 
-usersRouter.put('/:id', requireCrmPermission('user_management', 'canEdit'), async (req, res, next) => {
-  try {
-    const id = Number(req.params.id);
-    const b = req.body || {};
-    const passwordHash = b.password ? await bcrypt.hash(String(b.password), 10) : null;
-    const r = await crmPool.query(
-      `UPDATE "CrmUser" SET name = COALESCE($1, name), email = COALESCE($2, email), "roleId" = COALESCE($3, "roleId"), "branchId" = COALESCE($4, "branchId"), "passwordHash" = COALESCE($5, "passwordHash"), active = COALESCE($6, active), "updatedAt" = NOW() WHERE id = $7 RETURNING id, username, name, email, "roleId" AS role_id, active`,
-      [b.name ?? null, b.email ? String(b.email).toLowerCase() : null, b.role_id || b.roleId ? Number(b.role_id || b.roleId) : null, b.branch_id ?? b.branchId ?? null, passwordHash, b.active !== undefined ? Number(b.active) : null, id]
-    );
-    await recordCrmAudit({ req, actor: req.crmUser, action: 'UPDATE', module: 'Users', entityType: 'CrmUser', entityId: id, description: `Updated CRM user ${r.rows[0]?.username || id}` });
-    return res.json({ item: r.rows[0] });
-  } catch (err) {
-    return next(err);
-  }
-});
+/** Only a Super Admin may give, change or remove Super Admin access. */
+async function assertMayManage(req, target, nextRoleId) {
+  if (req.crmUser.roleName === SUPER_ADMIN) return;
+  const nextRole = nextRoleId ? await crm.crmRole.findUnique({ where: { id: nextRoleId } }) : null;
+  if (target?.role.name === SUPER_ADMIN || nextRole?.name === SUPER_ADMIN) throw forbidden('Only a Super Admin can manage Super Admin accounts.');
+}
 
-usersRouter.patch('/:id/status', requireCrmPermission('user_management', 'canEdit'), async (req, res, next) => {
-  try {
-    const id = Number(req.params.id);
-    const cur = await crmPool.query(`SELECT active, username FROM "CrmUser" WHERE id = $1 LIMIT 1`, [id]);
-    if (!cur.rows[0]) return res.status(404).json({ error: 'User not found' });
-    const nextActive = req.body?.active !== undefined ? Number(req.body.active) : cur.rows[0].active ? 0 : 1;
-    const r = await crmPool.query(`UPDATE "CrmUser" SET active = $1, "updatedAt" = NOW() WHERE id = $2 RETURNING *`, [nextActive, id]);
-    await recordCrmAudit({ req, actor: req.crmUser, action: 'UPDATE', module: 'Users', entityType: 'CrmUser', entityId: id, description: `${nextActive ? 'Activated' : 'Deactivated'} CRM user ${cur.rows[0].username}` });
-    return res.json({ item: r.rows[0] });
-  } catch (err) {
-    return next(err);
-  }
-});
+async function assertNotLastAdmin(tx, target) {
+  if (target.role.name !== SUPER_ADMIN || !target.active) return;
+  const others = await tx.crmUser.count({ where: { id: { not: target.id }, active: 1, role: { name: SUPER_ADMIN } } });
+  if (!others) throw conflict('This is the only active Super Admin, so the account must stay active.');
+}
+
+async function findUser(id) {
+  const user = await crm.crmUser.findUnique({ where: { id }, include: WITH_NAMES });
+  if (!user) throw notFound('User not found');
+  return user;
+}
+
+const saveUser = (user, data) =>
+  crmTransaction(async (tx) => {
+    const losesAdmin = data.active === 0 || (data.roleId && data.roleId !== user.roleId);
+    if (losesAdmin) await assertNotLastAdmin(tx, user);
+    if (data.active === 0 || data.passwordHash) {
+      await tx.crmSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+    }
+    return tx.crmUser.update({ where: { id: user.id }, data, include: WITH_NAMES });
+  });
+
+usersRouter.get('/', can('canView'), handle(async (_req, res) => {
+  const rows = await crm.crmUser.findMany({ include: WITH_NAMES, orderBy: { id: 'desc' } });
+  return res.json({ items: rows.map(toUser) });
+}));
+
+usersRouter.post('/', can('canCreate'), handle(async (req, res) => {
+  const data = await readUser(req.body);
+  await assertMayManage(req, null, data.roleId);
+  const user = await crm.crmUser.create({ data, include: WITH_NAMES });
+  await audit(req, 'CREATE', user, `Created CRM user ${user.username}`);
+  return res.status(201).json({ item: toUser(user) });
+}));
+
+usersRouter.put('/:id', can('canEdit'), handle(async (req, res) => {
+  const user = await findUser(idOf(req.params.id));
+  const { username, ...data } = await readUser(req.body, { partial: true });
+  await assertMayManage(req, user, data.roleId);
+  const saved = await saveUser(user, data);
+  await audit(req, 'UPDATE', saved, `Updated CRM user ${saved.username}`);
+  return res.json({ item: toUser(saved) });
+}));
+
+usersRouter.patch('/:id/status', can('canEdit'), handle(async (req, res) => {
+  const user = await findUser(idOf(req.params.id));
+  const active = req.body?.active === undefined ? !user.active : [true, 1, '1', 'true'].includes(req.body.active);
+  if (user.id === req.crmUser.id && !active) throw badRequest('You cannot deactivate your own account.');
+  await assertMayManage(req, user);
+  const saved = await saveUser(user, { active: active ? 1 : 0 });
+  await audit(req, 'UPDATE', saved, `${active ? 'Activated' : 'Deactivated'} CRM user ${saved.username}`);
+  return res.json({ item: toUser(saved) });
+}));
+
+usersRouter.delete('/:id', can('canDelete'), handle(async (req, res) => {
+  const user = await findUser(idOf(req.params.id));
+  if (user.id === req.crmUser.id) throw badRequest('You cannot delete your own account.');
+  await assertMayManage(req, user);
+  await crmTransaction(async (tx) => {
+    await assertNotLastAdmin(tx, user);
+    await tx.crmUser.delete({ where: { id: user.id } });
+  });
+  await audit(req, 'DELETE', user, `Deleted CRM user ${user.username}`);
+  return res.json({ success: true });
+}));
+
+// Roles ---------------------------------------------------------------------------------------
 
 const rolesRouter = express.Router();
 rolesRouter.use(authenticateCrm);
 
-rolesRouter.get('/', requireCrmPermission('user_management', 'canView'), async (_req, res, next) => {
-  try {
-    const r = await crmPool.query(`SELECT * FROM "CrmRole" ORDER BY id ASC`);
-    return res.json({ items: r.rows, modules: ALL_MODULES });
-  } catch (err) {
-    return next(err);
-  }
-});
+/** Nobody can hand out access that they do not have themselves. */
+function assertWithinOwnAccess(req, permissions) {
+  if (req.crmUser.roleName === SUPER_ADMIN) return;
+  const own = toPermissionMap(req.crmUser.permissions);
+  const extra = Object.entries(permissions).some(([module, actions]) => Object.entries(actions).some(([action, on]) => on && !own[module]?.[action]));
+  if (extra) throw forbidden('You can only give permissions that you have yourself.');
+}
 
-rolesRouter.post('/', requireCrmPermission('user_management', 'canCreate'), async (req, res, next) => {
-  try {
-    const r = await crmPool.query(
-      `INSERT INTO "CrmRole" (name, permissions, "createdAt", "updatedAt") VALUES ($1, $2::jsonb, NOW(), NOW()) RETURNING *`,
-      [String(req.body?.name || '').trim(), JSON.stringify(req.body?.permissions || {})]
-    );
-    return res.status(201).json({ item: r.rows[0] });
-  } catch (err) {
-    return next(err);
-  }
-});
+async function findRole(id) {
+  const role = await crm.crmRole.findUnique({ where: { id } });
+  if (!role) throw notFound('Role not found');
+  return role;
+}
 
-rolesRouter.put('/:id', requireCrmPermission('user_management', 'canEdit'), async (req, res, next) => {
-  try {
-    const id = Number(req.params.id);
-    const r = await crmPool.query(
-      `UPDATE "CrmRole" SET name = COALESCE($1, name), permissions = COALESCE($2::jsonb, permissions), "updatedAt" = NOW() WHERE id = $3 RETURNING *`,
-      [req.body?.name ? String(req.body.name).trim() : null, req.body?.permissions !== undefined ? JSON.stringify(req.body.permissions) : null, id]
-    );
-    await recordCrmAudit({ req, actor: req.crmUser, action: 'UPDATE', module: 'Roles', entityType: 'CrmRole', entityId: id, description: `Updated CRM role ${r.rows[0]?.name || id}` });
-    return res.json({ item: r.rows[0] });
-  } catch (err) {
-    return next(err);
-  }
-});
+rolesRouter.get('/', can('canView'), handle(async (_req, res) => res.json({ items: await crm.crmRole.findMany({ orderBy: { id: 'asc' } }), modules: MODULES })));
+
+rolesRouter.post('/', can('canCreate'), handle(async (req, res) => {
+  const { name } = parseFields(req.body, { name: f.string({ required: true, max: 80 }) });
+  const permissions = toPermissionMap(req.body?.permissions);
+  assertWithinOwnAccess(req, permissions);
+  const role = await crm.crmRole.create({ data: { name, permissions } });
+  await audit(req, 'CREATE', role, `Created CRM role ${role.name}`);
+  return res.status(201).json({ item: role });
+}));
+
+async function updateRole(req, res) {
+  const role = await findRole(idOf(req.params.id));
+  const { name } = parseFields(req.body, { name: f.string({ required: true, max: 80 }) }, { partial: true });
+  // Access checks look for this role by its name.
+  if (role.name === SUPER_ADMIN) throw badRequest('The Super Admin role always has full access and cannot be changed.');
+  const permissions = req.body?.permissions === undefined ? undefined : toPermissionMap(req.body.permissions);
+  if (permissions) assertWithinOwnAccess(req, permissions);
+  const saved = await crm.crmRole.update({ where: { id: role.id }, data: { name, permissions } });
+  await audit(req, 'UPDATE', saved, `Updated CRM role ${saved.name}`);
+  return res.json({ item: saved });
+}
+rolesRouter.put('/:id', can('canEdit'), handle(updateRole));
+rolesRouter.put('/:id/permissions', can('canEdit'), handle(updateRole));
+
+rolesRouter.delete('/:id', can('canDelete'), handle(async (req, res) => {
+  const role = await findRole(idOf(req.params.id));
+  if (role.name === SUPER_ADMIN) throw badRequest('The Super Admin role cannot be deleted.');
+  if (await crm.crmUser.count({ where: { roleId: role.id } })) throw conflict('Move the users of this role to another role first.');
+  await crm.crmRole.delete({ where: { id: role.id } });
+  await audit(req, 'DELETE', role, `Deleted CRM role ${role.name}`);
+  return res.json({ success: true });
+}));
 
 module.exports = { usersRouter, rolesRouter };

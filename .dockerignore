@@ -4,11 +4,13 @@
 .env
 .env.*
 node_modules
+generated
 tests
 docs
 deploy
 uploads
 coverage
 *.log
+*.md
 Dockerfile*
 .dockerignore

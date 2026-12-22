@@ -1,109 +1,57 @@
 const repo = require('./branch.repository');
 const { validateBranchPayload } = require('./branch.validation');
+const { conflict, notFound } = require('../../../common/http/errors');
+const { pageMeta } = require('../../../common/http/pagination');
+const { idOf } = require('../../../common/validators/fields');
 
-const formatBranch = (row) => ({
-  ...row,
-  status: row.active === 1 ? 'ACTIVE' : 'INACTIVE',
-});
+const format = (branch) => ({ ...branch, status: branch.active === 1 ? 'ACTIVE' : 'INACTIVE' });
+
+const find = async (id) => {
+  const branch = await repo.findById(idOf(id, 'branch'));
+  if (!branch) throw notFound('Branch not found');
+  return branch;
+};
+
+const assertCodeFree = async (code, exceptId) => {
+  if (code && (await repo.findByCode(code, exceptId))) throw conflict(`Branch code "${code}" already exists`, { code: 'DUPLICATE' });
+};
+
+const change = async (existing, data) => ({ existing: format(existing), updated: format(await repo.updateBranch(existing.id, data)) });
 
 const list = async (filters) => {
   const { items, total, cities } = await repo.listBranches(filters);
-  return {
-    items: items.map(formatBranch),
-    pagination: {
-      page: filters.page,
-      limit: filters.limit,
-      total,
-      totalPages: Math.max(1, Math.ceil(total / filters.limit)),
-    },
-    filterOptions: { cities },
-    total,
-    page: filters.page,
-    pageSize: filters.limit,
-    totalPages: Math.max(1, Math.ceil(total / filters.limit)),
-  };
+  const pagination = pageMeta(filters, total);
+  return { items: items.map(format), pagination, filterOptions: { cities }, total, page: filters.page, pageSize: filters.limit, totalPages: pagination.totalPages };
 };
 
-const stats = async () => repo.getStats();
-
 const getById = async (id) => {
-  const branch = await repo.findById(id);
-  if (!branch) {
-    const err = new Error('Branch not found');
-    err.statusCode = 404;
-    throw err;
-  }
-  const dependencies = await repo.getBranchDependencies(branch);
-  return { ...formatBranch(branch), dependencies };
+  const branch = await find(id);
+  return { ...format(branch), dependencies: await repo.getBranchDependencies(branch) };
 };
 
 const create = async (body) => {
-  const data = validateBranchPayload(body, { isUpdate: false });
-  const duplicate = await repo.findByCode(data.code);
-  if (duplicate) {
-    const err = new Error(`Branch code "${data.code}" already exists`);
-    err.statusCode = 409;
-    throw err;
-  }
-  const created = await repo.createBranch(data);
-  return formatBranch(created);
+  const data = validateBranchPayload(body);
+  await assertCodeFree(data.code);
+  return format(await repo.createBranch(data));
 };
 
 const update = async (id, body) => {
-  const existing = await repo.findById(id);
-  if (!existing) {
-    const err = new Error('Branch not found');
-    err.statusCode = 404;
-    throw err;
-  }
+  const existing = await find(id);
   const data = validateBranchPayload(body, { isUpdate: true });
-  if (data.code) {
-    const duplicate = await repo.findByCode(data.code, id);
-    if (duplicate) {
-      const err = new Error(`Branch code "${data.code}" already exists`);
-      err.statusCode = 409;
-      throw err;
-    }
-  }
-  const updated = await repo.updateBranch(id, data);
-  return { existing: formatBranch(existing), updated: formatBranch(updated) };
+  await assertCodeFree(data.code, existing.id);
+  return change(existing, data);
 };
 
 const toggleStatus = async (id, body = {}) => {
-  const existing = await repo.findById(id);
-  if (!existing) {
-    const err = new Error('Branch not found');
-    err.statusCode = 404;
-    throw err;
-  }
-  let nextActive = existing.active ? 0 : 1;
-  if (body.active !== undefined) nextActive = Number(body.active) ? 1 : 0;
-  else if (body.status !== undefined) {
-    nextActive = String(body.status).toUpperCase() === 'INACTIVE' ? 0 : 1;
-  }
-  const updated = await repo.updateBranch(id, { active: nextActive });
-  return { existing: formatBranch(existing), updated: formatBranch(updated) };
+  const existing = await find(id);
+  const { active = existing.active ? 0 : 1 } = validateBranchPayload({ active: body.active, status: body.status }, { isUpdate: true });
+  return change(existing, { active });
 };
 
-const deactivateOrDelete = async (id) => {
-  const existing = await repo.findById(id);
-  if (!existing) {
-    const err = new Error('Branch not found');
-    err.statusCode = 404;
-    throw err;
-  }
-  // Always soft-deactivate to preserve historical invoices, inventory, and user references
-  const dependencies = await repo.getBranchDependencies(existing);
-  const updated = await repo.updateBranch(id, { active: 0 });
-  return { existing: formatBranch(existing), updated: formatBranch(updated), dependencies };
+/** Branches are only turned off, because bills, stock and staff refer to them. */
+const deactivate = async (id) => {
+  const existing = await find(id);
+  return { ...(await change(existing, { active: 0 })), dependencies: await repo.getBranchDependencies(existing) };
 };
 
-module.exports = {
-  list,
-  stats,
-  getById,
-  create,
-  update,
-  toggleStatus,
-  deactivateOrDelete,
-};
+module.exports = { list, stats: repo.getStats, getById, create, update, toggleStatus, deactivate };

@@ -1,4 +1,5 @@
-const { BRANCH_TYPES, ALLOWED_SORT_FIELDS } = require('./branch.constants');
+const { badRequest } = require('../../../common/http/errors');
+const { BRANCH_TYPES, SORT_FIELDS } = require('./branch.constants');
 
 const PHONE_RE = /^[0-9+\-\s()]{7,20}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -15,7 +16,7 @@ const parseListQuery = (query = {}) => {
   if (rawStatus === 'ACTIVE' || rawStatus === '1') active = 1;
   else if (rawStatus === 'INACTIVE' || rawStatus === '0') active = 0;
 
-  const sortBy = ALLOWED_SORT_FIELDS[String(query.sortBy)] ? String(query.sortBy) : 'createdAt';
+  const sortBy = SORT_FIELDS.includes(query.sortBy) ? query.sortBy : 'createdAt';
   const sortOrder = String(query.sortOrder).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
 
   return { page, limit, offset: (page - 1) * limit, search, type, city, active, sortBy, sortOrder };
@@ -58,16 +59,8 @@ const validateBranchPayload = (body = {}, { isUpdate = false } = {}) => {
     else data.email = email || null;
   }
 
-  if (body.address !== undefined) {
-    data.address = String(body.address || '').trim() || null;
-  }
-
-  if (body.city !== undefined) {
-    data.city = String(body.city || '').trim() || null;
-  }
-
-  if (body.state !== undefined) {
-    data.state = String(body.state || '').trim() || null;
+  for (const key of ['address', 'city', 'state', 'manager_name']) {
+    if (body[key] !== undefined) data[key] = String(body[key] || '').trim() || null;
   }
 
   if (body.gstin !== undefined) {
@@ -89,11 +82,7 @@ const validateBranchPayload = (body = {}, { isUpdate = false } = {}) => {
     else data.active = 1;
   }
 
-  if (errors.length > 0) {
-    const err = new Error(errors.join('. '));
-    err.statusCode = 400;
-    throw err;
-  }
+  if (errors.length > 0) throw badRequest(errors.join('. '));
 
   return data;
 };
