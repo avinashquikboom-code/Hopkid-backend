@@ -1,10 +1,49 @@
+const crypto = require('crypto');
 const express = require('express');
-const { crm } = require('../../../database');
+const bcrypt = require('bcryptjs');
+const { crm, crmPool } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
 const { rateLimit } = require('../../../common/middleware/rateLimit');
 const { bearerToken } = require('../../../common/security/tokens');
-const { authenticateCrm } = require('../middleware/crmAuth');
+const {
+  authenticateCrm,
+  hashToken,
+  signCrmAccessToken,
+  signCrmRefreshToken,
+  recordCrmAudit,
+} = require('../middleware/crmAuth');
+
+const extractRequestMeta = (req) => ({
+  ipAddress: req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim() || req?.ip || req?.socket?.remoteAddress || null,
+  userAgent: req?.headers?.['user-agent'] ? String(req.headers['user-agent']).slice(0, 255) : null,
+});
 const auth = require('./auth.service');
+
+const formatUser = (u) => ({
+  id: u.id,
+  username: u.username,
+  name: u.name,
+  email: u.email,
+  roleId: u.roleId,
+  roleName: u.roleName || 'Store POS',
+  branchId: u.branchId,
+  warehouseAccess: Array.isArray(u.warehouseAccess) ? u.warehouseAccess : [u.branchId || 1],
+  permissions: u.rolePermissions || {},
+});
+
+let posColumnsReady = false;
+const ensurePosLoginColumns = async () => {
+  if (posColumnsReady) return;
+  await crmPool.query(`
+    ALTER TABLE "CrmBranch"
+      ADD COLUMN IF NOT EXISTS pos_login_enabled boolean NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS pos_password_hash text,
+      ADD COLUMN IF NOT EXISTS pos_last_login_at timestamp(3) without time zone,
+      ADD COLUMN IF NOT EXISTS pos_failed_attempts integer NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS pos_locked_until timestamp(3) without time zone;
+  `);
+  posColumnsReady = true;
+};
 
 const router = express.Router();
 
@@ -32,6 +71,7 @@ router.post('/notifications/read-all', authenticateCrm, handle(async (req, res) 
 // Public list of active stores enabled for POS Store Login (never returns password hashes)
 router.get('/stores', async (req, res, next) => {
   try {
+    await ensurePosLoginColumns();
     const search = String(req.query.search || '').trim();
     const params = [];
     const where = [`active = 1`, `pos_login_enabled = true`, `pos_password_hash IS NOT NULL`];
@@ -50,8 +90,9 @@ router.get('/stores', async (req, res, next) => {
 });
 
 // POS Store Login using canonical Branch ID + store password
-router.post('/store-login', async (req, res, next) => {
+router.post('/store-login', rateLimit({ max: 20 }), async (req, res, next) => {
   try {
+    await ensurePosLoginColumns();
     const branchId = Number(req.body?.branchId ?? req.body?.storeId);
     const password = String(req.body?.password || '');
     if (!Number.isInteger(branchId) || branchId <= 0 || !password) {
