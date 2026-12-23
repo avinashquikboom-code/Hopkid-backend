@@ -133,6 +133,13 @@ router.post(REGISTERS.map((path) => `${path}/:id/temp-close`), can('canCreate'),
   });
   return res.json({ success: true, ...result });
 }));
+router.put(REGISTERS.map((path) => `${path}/:id/denominations`), can('canCreate'), handle(async (req, res) => {
+  const result = await registers.saveTempClose(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmPosRegister', result.register_id, `Updated cash denominations for register #${result.register_id}`, {
+    newValues: { counted_cash: result.draft.counted_cash, denominations: result.draft.denominations },
+  });
+  return res.json({ success: true, ...result });
+}));
 router.post(REGISTERS.map((path) => `${path}/:id/close`), can('canCreate'), handle(async (req, res) => {
   const item = await registers.close(id(req), req.body, req.crmUser);
   await audit(req, 'UPDATE', 'CrmPosRegister', item.id, `Closed the register of ${item.branch_name}: ₹${item.actual_cash} counted, ₹${item.expected_cash} expected (diff ₹${item.cash_difference})`, {
