@@ -175,10 +175,14 @@ model CrmEmployee {
   lastName             String     @default("")
   designation          String     @default("Sales Executive")
   mobileNumber         String?
+  alternativeMobile    String?
   email                String?
   department           String?
   branchId             Int?
+  dateOfBirth          DateTime?  @db.Date
   joiningDate          DateTime?  @db.Date
+  gender               String?
+  address              String?
   commissionPercentage Float      @default(0)
   salary               Float      @default(0)
   status               String     @default("active")
@@ -303,36 +307,50 @@ model CrmPosRegister {
 }
 
 model CrmProduct {
-  id                 Int             @id @default(autoincrement())
-  name               String
-  sku                String          @unique
-  barcode            String?         @unique
-  brand_id           Int?
-  brand_name         String?
-  category_id        Int?
-  category_name      String?
-  mrp                Float           @default(0)
-  purchase_price     Float           @default(0)
-  selling_price      Float           @default(0)
-  commission_percent Float           @default(0)
-  total_stock        Int             @default(0)
-  variant_count      Int             @default(0)
-  active             Int             @default(1)
-  createdAt          DateTime        @default(now())
-  updatedAt          DateTime        @updatedAt
-  variants           CrmVariant[]
-  slug               String?         @unique
-  sku_prefix         String?
-  short_description  String?
-  description        String?
-  product_type       String?
-  age_group          String?
-  tax_rate           Float           @default(5)
-  discount           Float           @default(0)
-  discount_type      String          @default("PERCENTAGE")
-  status             String          @default("ACTIVE")
-  track_inventory    Boolean         @default(true)
-  allow_backorders   Boolean         @default(false)
+  id                   Int             @id @default(autoincrement())
+  name                 String
+  website_display_name String?
+  sku                  String          @unique
+  item_code            String?         @unique
+  pattern_code         String?
+  barcode              String?         @unique
+  brand_id             Int?
+  brand_name           String?
+  category_id          Int?
+  category_name        String?
+  sub_category_id      Int?
+  sub_category_name    String?
+  mrp                  Float           @default(0)
+  purchase_price       Float           @default(0)
+  selling_price        Float           @default(0)
+  commission_percent   Float           @default(0)
+  total_stock          Int             @default(0)
+  alert_stock          Int             @default(5)
+  opening_stock        Int             @default(0)
+  unit                 String?         @default("PCS")
+  variant_count        Int             @default(0)
+  active               Int             @default(1)
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+  variants             CrmVariant[]
+  slug                 String?         @unique
+  sku_prefix           String?
+  short_description    String?
+  description          String?
+  product_type         String?
+  age_group            String?
+  tax_rate             Float           @default(5)
+  tax_type             String?         @default("Exclusive")
+  gst_tax_type         String?         @default("GST")
+  purchase_tax         Float           @default(0)
+  sales_tax            Float           @default(0)
+  discount             Float           @default(0)
+  discount_type        String          @default("PERCENTAGE")
+  status               String          @default("ACTIVE")
+  track_inventory      Boolean         @default(true)
+  is_woocommerce       Boolean         @default(false)
+  is_gift              Boolean         @default(false)
+  allow_backorders     Boolean         @default(false)
   website_visible    Boolean         @default(true)
   app_visible        Boolean         @default(true)
   is_featured        Boolean         @default(false)
@@ -501,6 +519,8 @@ model CrmVariant {
   barcode            String              @unique
   color_name         String?
   size_name          String?
+  online_size        String?
+  image_url          String?
   branch_name        String?             @default("Hopkid Flagship - Bandra")
   mrp                Float               @default(0)
   purchase_price     Float               @default(0)
