@@ -2,6 +2,8 @@ const express = require('express');
 const { badRequest } = require('../../../common/http/errors');
 const { authenticateCrm } = require('../middleware/crmAuth');
 const branchesRoutes = require('../branches/branch.routes');
+const categoriesRoutes = require('./categories.routes');
+const subCategoriesRoutes = require('./subCategories.routes');
 const { addMasterRoutes } = require('./masterRoutes');
 
 /** Business documents that share the table. They are written by their own screens only. */
@@ -10,6 +12,8 @@ const DOCUMENTS = ['purchase-returns', 'stock-verification', 'exchanges'];
 const router = express.Router();
 router.use(authenticateCrm);
 router.use('/branches', branchesRoutes);
+router.use('/categories', categoriesRoutes);
+router.use('/sub-categories', subCategoriesRoutes);
 addMasterRoutes(router, '/:collection', {
   permission: 'masters',
   defaultLimit: 20,

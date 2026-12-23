@@ -1,4 +1,4 @@
-/** The reports of the CRM reports page. Each one is a query whose column names become the table headings. */
+/** Unified SQL report engine for Hopkid CRM Reports (Sales, Purchase, Inventory, Other & Vasy). */
 const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
@@ -10,67 +10,284 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const INDIA_DAY = (column) => `to_char(${column} + INTERVAL '330 minutes', 'YYYY-MM-DD')`;
 const rupees = (sql) => `ROUND((${sql})::numeric, 2)::float`;
 
-/** One row per item of a bill, with its brand. */
 const LINES = `lines AS (
-  SELECT b.invoice_date, b.invoice_no, b.customer_name, b.branch_name, b.payment_mode, COALESCE(p.brand_name, 'No brand') AS brand,
-         COALESCE(v.item_code, e->>'item_code') AS item_code, COALESCE(v.product_name, e->>'product_name', 'Item') AS product,
-         q.qty, q.price, COALESCE((e->>'net_amount')::float, (e->>'total')::float, q.qty * q.price) AS net, COALESCE((e->>'tax_rate')::float, 0) AS tax_rate
+  SELECT b.invoice_date, b.invoice_no, b.customer_name, b.customer_mobile, b.branch_name, b.payment_mode, b.payment_status,
+         COALESCE(e->>'salesman_name', '') AS salesman,
+         COALESCE(p.brand_name, 'No brand') AS brand,
+         COALESCE(v.item_code, e->>'item_code') AS item_code,
+         COALESCE(v.product_name, e->>'product_name', 'Item') AS product,
+         q.qty, q.mrp, q.discount, q.tax, q.price,
+         COALESCE((e->>'net_amount')::float, (e->>'total')::float, q.qty * q.price) AS net,
+         COALESCE((e->>'tax_rate')::float, 0) AS tax_rate
   FROM bills b CROSS JOIN LATERAL ${items('b.items')} e
-  CROSS JOIN LATERAL (SELECT COALESCE((e->>'qty')::float, 1) AS qty, COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, (e->>'mrp')::float, 0) AS price) q
-  LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id' LEFT JOIN "CrmProduct" p ON p.id = v.product_id
+  CROSS JOIN LATERAL (
+    SELECT COALESCE((e->>'qty')::float, 1) AS qty,
+           COALESCE((e->>'mrp')::float, (e->>'selling_price')::float, (e->>'unit_cost')::float, 0) AS mrp,
+           COALESCE((e->>'discount_amount')::float, (e->>'discount')::float, 0) AS discount,
+           COALESCE((e->>'tax_amount')::float, 0) AS tax,
+           COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, (e->>'mrp')::float, 0) AS price
+  ) q
+  LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
+  LEFT JOIN "CrmProduct" p ON p.id = v.product_id
 )`;
 
-/** Items of returned online orders, as negative quantities. */
 const RETURNED = `returned AS (
-  SELECT ${INDIA_DAY('r."createdAt"')} AS day, o.order_no, o.customer_name, COALESCE(p.brand_name, 'No brand') AS brand, COALESCE(v.item_code, e->>'sku') AS item_code,
-         COALESCE(v.product_name, e->>'product_name', 'Item') AS product, COALESCE((e->>'qty')::float, (e->>'quantity')::float, 1) AS qty,
-         COALESCE((e->>'unit_price')::float, (e->>'unitPrice')::float, 0) AS price
-  FROM "OnlineOrderReturn" r JOIN "OnlineOrder" o ON o.id = r.order_id CROSS JOIN LATERAL ${items('r.items')} e
-  LEFT JOIN "CrmVariant" v ON v.id::text = COALESCE(e->>'variant_id', e->>'variantId') LEFT JOIN "CrmProduct" p ON p.id = v.product_id
-  WHERE r.status NOT IN ('REJECTED', 'CANCELLED') AND ($1::int IS NULL OR o.assigned_branch_id = $1) AND ${inPeriod(INDIA_DAY('r."createdAt"'))}
+  SELECT ${INDIA_DAY('r."createdAt"')} AS day, o.order_no, o.customer_name,
+         COALESCE(o.assigned_branch_name, '') AS branch_name,
+         COALESCE(p.brand_name, 'No brand') AS brand,
+         COALESCE(v.item_code, e->>'sku') AS item_code,
+         COALESCE(v.product_name, e->>'product_name', 'Item') AS product,
+         COALESCE((e->>'qty')::float, (e->>'quantity')::float, 1) AS qty,
+         COALESCE((e->>'unit_price')::float, (e->>'unitPrice')::float, 0) AS price,
+         r.status AS return_status
+  FROM "OnlineOrderReturn" r
+  JOIN "OnlineOrder" o ON o.id = r.order_id
+  CROSS JOIN LATERAL ${items('r.items')} e
+  LEFT JOIN "CrmVariant" v ON v.id::text = COALESCE(e->>'variant_id', e->>'variantId')
+  LEFT JOIN "CrmProduct" p ON p.id = v.product_id
+  WHERE r.status NOT IN ('REJECTED', 'CANCELLED')
+    AND ($1::int IS NULL OR o.assigned_branch_id = $1)
+    AND ${inPeriod(INDIA_DAY('r."createdAt"'))}
 )`;
 
-const itemRegister = `SELECT invoice_date AS date, invoice_no, customer_name AS customer, brand, item_code, product, qty, ${rupees('price')} AS rate, ${rupees('net')} AS amount FROM lines`;
-const itemRegisterWithReturns = `SELECT * FROM (
-  SELECT invoice_date AS date, 'SALE' AS type, invoice_no AS document, customer_name AS customer, brand, item_code, product, qty, ${rupees('net')} AS amount FROM lines
-  UNION ALL SELECT day, 'RETURN', order_no, customer_name, brand, item_code, product, -qty, ${rupees('-qty * price')} FROM returned) x`;
-
-const STOCK = `SELECT v.item_code, v.product_name AS product, COALESCE(p.brand_name, '') AS brand, COALESCE(p.category_name, '') AS category, v.size_name AS size, v.color_name AS color,
-  COALESCE(SUM(l.on_hand), 0)::int AS on_hand, COALESCE(SUM(l.reserved), 0)::int AS reserved, COALESCE(SUM(l.on_hand - l.reserved), 0)::int AS available, COALESCE(MAX(l.low_stock_threshold), 5)::int AS low_stock_level,
-  ${rupees('v.purchase_price')} AS cost, ${rupees('v.selling_price')} AS price, ${rupees('COALESCE(SUM(l.on_hand), 0) * v.purchase_price')} AS stock_value
-  FROM "CrmVariant" v JOIN "CrmProduct" p ON p.id = v.product_id LEFT JOIN "CrmInventoryLevel" l ON l.variant_id = v.id AND ($1::int IS NULL OR l.branch_id = $1)
-  WHERE v.active = 1 AND p.active = 1 GROUP BY v.id, p.id`;
+const STOCK = `SELECT v.item_code, v.product_name AS product, COALESCE(p.pattern_code, '') AS design_no,
+  COALESCE(p.brand_name, '') AS brand, COALESCE(p.category_name, '') AS category, COALESCE(p.sub_category_name, '') AS subcategory,
+  v.size_name AS size, v.color_name AS color,
+  COALESCE(SUM(l.on_hand), 0)::int AS current_stock,
+  COALESCE(SUM(l.reserved), 0)::int AS reserved_stock,
+  COALESCE(SUM(l.on_hand - l.reserved), 0)::int AS available_stock,
+  COALESCE(MAX(l.low_stock_threshold), 5)::int AS min_stock,
+  ${rupees('v.mrp')} AS mrp,
+  ${rupees('v.purchase_price')} AS cost,
+  ${rupees('v.selling_price')} AS selling_price,
+  ${rupees('COALESCE(SUM(l.on_hand), 0) * v.purchase_price')} AS stock_value
+  FROM "CrmVariant" v
+  JOIN "CrmProduct" p ON p.id = v.product_id
+  LEFT JOIN "CrmInventoryLevel" l ON l.variant_id = v.id AND ($1::int IS NULL OR l.branch_id = $1)
+  WHERE v.active = 1 AND p.active = 1
+  GROUP BY v.id, p.id`;
 
 const REPORTS = {
-  'daily-sales-summary': `WITH ${BILLS} SELECT invoice_date AS date, COUNT(*)::int AS bills, ${rupees('SUM(total_amount)')} AS sales, ${rupees('SUM(paid_amount)')} AS paid, ${rupees('SUM(due_amount)')} AS due
+  // ---- SALES (6) ----
+  'daily-sales-summary': `WITH ${BILLS}
+    SELECT invoice_date AS date,
+           COUNT(*)::int AS total_bills,
+           ${rupees('SUM(total_amount)')} AS total_sales,
+           ${rupees("SUM(CASE WHEN UPPER(payment_mode) = 'CASH' THEN paid_amount ELSE 0 END)")} AS cash_sales,
+           ${rupees("SUM(CASE WHEN UPPER(payment_mode) = 'CARD' THEN paid_amount ELSE 0 END)")} AS card_sales,
+           ${rupees("SUM(CASE WHEN UPPER(payment_mode) = 'UPI' THEN paid_amount ELSE 0 END)")} AS upi_sales,
+           ${rupees("SUM(CASE WHEN UPPER(payment_mode) IN ('ONLINE','ECOM','RAZORPAY','WALLET') THEN paid_amount ELSE 0 END)")} AS online_sales,
+           ${rupees('SUM(due_amount)')} AS credit_sales,
+           ${rupees('SUM(discount_amount)')} AS discounts,
+           ${rupees('SUM(tax_amount)')} AS tax_collected,
+           ${rupees('SUM(total_amount - discount_amount)')} AS net_sales
     FROM bills GROUP BY 1 ORDER BY 1 DESC`,
-  'sales-item-register': `WITH ${BILLS}, ${LINES} ${itemRegister} ORDER BY date DESC, invoice_no DESC`,
-  'sales-item-register-brand': `WITH ${BILLS}, ${LINES} ${itemRegister} ORDER BY brand, date DESC, invoice_no DESC`,
-  'sales-return-item-register': `WITH ${BILLS}, ${LINES}, ${RETURNED} ${itemRegisterWithReturns} ORDER BY date DESC, document DESC`,
-  'sales-return-item-register-brand': `WITH ${BILLS}, ${LINES}, ${RETURNED} ${itemRegisterWithReturns} ORDER BY brand, date DESC, document DESC`,
-  'sales-summary-brand': `WITH ${BILLS}, ${LINES} SELECT brand, COUNT(DISTINCT invoice_no)::int AS bills, SUM(qty) AS qty, ${rupees('SUM(net)')} AS sales FROM lines GROUP BY 1 ORDER BY sales DESC`,
-  'purchase-summary': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS supplier, ${rupees('p.total_amount')} AS total, ${rupees('p.paid_amount')} AS paid, ${rupees('p.due_amount')} AS due, p.payment_status AS status
+
+  'sales-item-register': `WITH ${BILLS}, ${LINES}
+    SELECT invoice_no, invoice_date AS date, customer_name AS customer, customer_mobile AS mobile,
+           item_code, product, brand, qty, ${rupees('mrp')} AS mrp, ${rupees('discount')} AS discount,
+           ${rupees('tax')} AS tax, ${rupees('net')} AS net_amount, salesman, branch_name AS branch, payment_status
+    FROM lines ORDER BY date DESC, invoice_no DESC`,
+
+  'sales-item-register-brand': `WITH ${BILLS}, ${LINES}
+    SELECT brand, COUNT(DISTINCT invoice_no)::int AS bills, COUNT(*)::int AS items_sold,
+           SUM(qty) AS total_qty, ${rupees('SUM(qty * mrp)')} AS gross_sales,
+           ${rupees('SUM(discount)')} AS discount, ${rupees('SUM(tax)')} AS tax, ${rupees('SUM(net)')} AS net_sales
+    FROM lines GROUP BY 1 ORDER BY net_sales DESC`,
+
+  'sales-return-item-register': `WITH ${BILLS}, ${LINES}, ${RETURNED}
+    SELECT * FROM (
+      SELECT invoice_date AS date, 'SALE' AS type, invoice_no AS document, customer_name AS customer,
+             branch_name AS branch, brand, item_code, product, qty, ${rupees('net')} AS amount, payment_mode AS mode
+      FROM lines
+      UNION ALL
+      SELECT day, 'RETURN', order_no, customer_name, branch_name, brand, item_code, product,
+             -qty, ${rupees('-qty * price')}, return_status
+      FROM returned
+    ) x ORDER BY date DESC, document DESC`,
+
+  'sales-return-item-register-brand': `WITH ${BILLS}, ${LINES}, ${RETURNED}
+    SELECT brand,
+           SUM(CASE WHEN type = 'SALE' THEN qty ELSE 0 END) AS qty_sold,
+           SUM(CASE WHEN type = 'RETURN' THEN qty ELSE 0 END) AS qty_returned,
+           ${rupees("SUM(CASE WHEN type = 'SALE' THEN amount ELSE 0 END)")} AS gross_sales,
+           ${rupees("SUM(CASE WHEN type = 'RETURN' THEN amount ELSE 0 END)")} AS return_amount,
+           ${rupees("SUM(CASE WHEN type = 'SALE' THEN amount ELSE -amount END)")} AS net_sales
+    FROM (
+      SELECT brand, 'SALE' AS type, qty, net AS amount FROM lines
+      UNION ALL
+      SELECT brand, 'RETURN', qty, qty * price FROM returned
+    ) x GROUP BY 1 ORDER BY net_sales DESC`,
+
+  'sales-summary-brand': `WITH ${BILLS}, ${LINES}, ${RETURNED}
+    SELECT l.brand,
+           COUNT(DISTINCT l.invoice_no)::int AS bills,
+           SUM(l.qty) AS total_qty,
+           ${rupees('SUM(l.qty * l.mrp)')} AS gross_amount,
+           ${rupees('SUM(l.discount)')} AS discount,
+           ${rupees('COALESCE(ret.return_amount, 0)')} AS return_amount,
+           ${rupees('SUM(l.net) - COALESCE(ret.return_amount, 0)')} AS net_revenue
+    FROM lines l
+    LEFT JOIN (SELECT brand, SUM(qty * price) AS return_amount FROM returned GROUP BY brand) ret ON ret.brand = l.brand
+    GROUP BY l.brand, ret.return_amount ORDER BY net_revenue DESC`,
+
+  // ---- PURCHASE (5) ----
+  'purchase-summary': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS supplier,
+           p.branch_name AS branch, ${rupees('p.total_amount')} AS total_purchase,
+           ${rupees('p.paid_amount')} AS paid_amount, ${rupees('p.due_amount')} AS credit_amount,
+           p.payment_status AS status
     FROM "CrmPurchase" p WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
-  'purchase-item-register': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS supplier, e->>'item_code' AS item_code, e->>'product_name' AS product, (e->>'qty')::float AS qty,
-      ${rupees("COALESCE((e->>'unit_cost')::float, 0)")} AS unit_cost, ${rupees("COALESCE((e->>'net_amount')::float, (e->>'qty')::float * (e->>'unit_cost')::float, 0)")} AS amount
-    FROM "CrmPurchase" p CROSS JOIN LATERAL ${items('p.items')} e WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
+
+  'purchase-register': `SELECT p.bill_no AS invoice_no, p.supplier_name AS supplier, p.purchase_date AS date,
+           e->>'product_name' AS product, e->>'item_code' AS item_code,
+           COALESCE((e->>'qty')::float, 0) AS qty,
+           ${rupees("COALESCE((e->>'unit_cost')::float, 0)")} AS purchase_price,
+           ${rupees("COALESCE((e->>'discount_amount')::float, 0)")} AS discount,
+           ${rupees("COALESCE((e->>'tax_amount')::float, 0)")} AS tax,
+           ${rupees("COALESCE((e->>'net_amount')::float, (e->>'qty')::float * (e->>'unit_cost')::float, 0)")} AS total_amount,
+           p.branch_name AS branch, p.payment_status AS payment_status
+    FROM "CrmPurchase" p CROSS JOIN LATERAL ${items('p.items')} e
+    WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
+
+  'purchase-detailed-summary': `SELECT p.bill_no AS invoice_no, p.purchase_date AS date, p.supplier_name AS supplier,
+           p.branch_name AS branch, e->>'item_code' AS item_code, e->>'product_name' AS product,
+           COALESCE((e->>'qty')::float, 0) AS qty,
+           ${rupees("COALESCE((e->>'unit_cost')::float, 0)")} AS unit_cost,
+           ${rupees("COALESCE((e->>'net_amount')::float, (e->>'qty')::float * (e->>'unit_cost')::float, 0)")} AS line_total,
+           ${rupees('p.total_amount')} AS invoice_total, p.payment_status AS status
+    FROM "CrmPurchase" p CROSS JOIN LATERAL ${items('p.items')} e
+    WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
+
+  'purchase-return-summary': `SELECT r.code AS return_no, COALESCE(r.data->>'return_date', ${INDIA_DAY('r."createdAt"')}) AS return_date,
+           COALESCE(r.data->>'supplier_name', r.name) AS supplier,
+           COALESCE((r.data->>'total_qty')::float, 0) AS return_qty,
+           ${rupees("COALESCE((r.data->>'total_amount')::float, 0)")} AS return_amount,
+           COALESCE(r.data->>'reason', '') AS reason, COALESCE(r.data->>'status', 'COMPLETED') AS status
+    FROM "CrmMasterRecord" r
+    WHERE r.collection = 'purchase-returns'
+      AND ${inPeriod(`COALESCE(r.data->>'return_date', ${INDIA_DAY('r."createdAt"')})`)}
+    ORDER BY r.id DESC`,
+
+  'purchase-return-detailed-summary': `SELECT r.code AS return_no, COALESCE(r.data->>'return_date', ${INDIA_DAY('r."createdAt"')}) AS return_date,
+           COALESCE(r.data->>'supplier_name', r.name) AS supplier,
+           COALESCE(e->>'item_code', '') AS item_code, COALESCE(e->>'product_name', 'Item') AS product,
+           COALESCE((e->>'qty')::float, 0) AS return_qty,
+           ${rupees("COALESCE((e->>'unit_cost')::float, 0)")} AS unit_cost,
+           ${rupees("COALESCE((e->>'amount')::float, (e->>'qty')::float * (e->>'unit_cost')::float, 0)")} AS return_amount,
+           COALESCE(r.data->>'reason', '') AS reason
+    FROM "CrmMasterRecord" r
+    CROSS JOIN LATERAL ${items("r.data->'items'")} e
+    WHERE r.collection = 'purchase-returns'
+      AND ${inPeriod(`COALESCE(r.data->>'return_date', ${INDIA_DAY('r."createdAt"')})`)}
+    ORDER BY r.id DESC`,
+
+  // ---- INVENTORY (8) ----
+  'stock-report': `${STOCK} ORDER BY product, item_code`,
   'stock-summary': `${STOCK} ORDER BY product, item_code`,
-  'low-stock-alert': `SELECT item_code, product, brand, size, color, available, low_stock_level FROM (${STOCK}) s WHERE available <= low_stock_level ORDER BY available, product`,
-  'stock-movements': `SELECT to_char(m."createdAt" + INTERVAL '330 minutes', 'YYYY-MM-DD HH24:MI') AS date, m.type, m.item_code, m.product_name AS product, m.branch_name AS branch, m.qty_change AS qty, m.balance_after AS balance, m.reference, m.reason
-    FROM "CrmStockMovement" m WHERE ${orNoBranch('m')} AND ${inPeriod(INDIA_DAY('m."createdAt"'))} ORDER BY m.id DESC`,
-  'expense-summary': `SELECT x.expense_type AS expense, COUNT(*)::int AS entries, ${rupees('SUM(x.amount)')} AS amount FROM "CrmExpense" x WHERE ${orNoBranch('x')} AND ${inPeriod('x.expense_date')} GROUP BY 1 ORDER BY amount DESC`,
-  'customer-loyalty-summary': `SELECT c.name AS customer, CASE WHEN c.mobile LIKE 'em\\_%' THEN '' ELSE c.mobile END AS mobile, c.membership_tier AS tier, c.loyalty_points AS points, ${rupees('c.credit_balance')} AS store_credit,
-      ${rupees('c.total_purchase')} AS total_purchase, COALESCE(c.last_visited, '') AS last_visited
+
+  'stock-report-branch-wise': `SELECT COALESCE(b.name, 'Main Branch') AS branch, v.item_code, v.product_name AS product,
+           COALESCE(p.brand_name, '') AS brand, COALESCE(p.category_name, '') AS category,
+           v.size_name AS size, v.color_name AS color,
+           l.on_hand::int AS current_stock, l.reserved::int AS reserved_stock, (l.on_hand - l.reserved)::int AS available_stock,
+           ${rupees('v.mrp')} AS mrp, ${rupees('v.selling_price')} AS selling_price
+    FROM "CrmInventoryLevel" l
+    JOIN "CrmVariant" v ON v.id = l.variant_id
+    JOIN "CrmProduct" p ON p.id = v.product_id
+    LEFT JOIN "CrmBranch" b ON b.id = l.branch_id
+    WHERE ($1::int IS NULL OR l.branch_id = $1)
+    ORDER BY branch, product, item_code`,
+
+  'stock-summary-detailed': `SELECT to_char(m."createdAt" + INTERVAL '330 minutes', 'YYYY-MM-DD HH24:MI') AS date,
+           m.type, m.item_code, m.product_name AS product, m.branch_name AS branch,
+           m.qty_change AS qty, m.balance_after AS balance, m.reference, m.reason
+    FROM "CrmStockMovement" m
+    WHERE ${orNoBranch('m')} AND ${inPeriod(INDIA_DAY('m."createdAt"'))}
+    ORDER BY m.id DESC`,
+
+  'stock-movements': `SELECT to_char(m."createdAt" + INTERVAL '330 minutes', 'YYYY-MM-DD HH24:MI') AS date,
+           m.type, m.item_code, m.product_name AS product, m.branch_name AS branch,
+           m.qty_change AS qty, m.balance_after AS balance, m.reference, m.reason
+    FROM "CrmStockMovement" m
+    WHERE ${orNoBranch('m')} AND ${inPeriod(INDIA_DAY('m."createdAt"'))}
+    ORDER BY m.id DESC`,
+
+  'stock-transfer-summary': `SELECT t.transfer_no AS transfer_id, t.from_branch_name AS source_branch,
+           t.to_branch_name AS destination_branch, t.transfer_date AS date,
+           COALESCE(jsonb_array_length(CASE WHEN jsonb_typeof(t.items) = 'array' THEN t.items ELSE '[]'::jsonb END), 0)::int AS total_items,
+           COALESCE(t.total_qty, 0)::int AS total_qty, t.status
+    FROM "CrmStockTransfer" t
+    WHERE ($1::int IS NULL OR t.from_branch_id = $1 OR t.to_branch_id = $1)
+      AND ${inPeriod('t.transfer_date')}
+    ORDER BY t.id DESC`,
+
+  'stock-transfer-detailed': `SELECT t.transfer_no AS transfer_id, t.transfer_date AS date,
+           t.from_branch_name AS source_branch, t.to_branch_name AS destination_branch,
+           e->>'item_code' AS item_code, e->>'product_name' AS product,
+           COALESCE(e->>'size_name', '') AS size, COALESCE(e->>'color_name', '') AS color,
+           COALESCE((e->>'qty')::float, 0) AS qty, t.status
+    FROM "CrmStockTransfer" t
+    CROSS JOIN LATERAL ${items('t.items')} e
+    WHERE ($1::int IS NULL OR t.from_branch_id = $1 OR t.to_branch_id = $1)
+      AND ${inPeriod('t.transfer_date')}
+    ORDER BY t.id DESC`,
+
+  'auto-replenishment': `SELECT item_code, product, brand, size, color, available_stock, min_stock,
+           GREATEST(0, (min_stock * 2) - available_stock)::int AS suggested_reorder_qty,
+           CASE WHEN available_stock <= 0 THEN 'OUT_OF_STOCK' ELSE 'LOW_STOCK' END AS replenishment_status
+    FROM (${STOCK}) s WHERE available_stock <= min_stock ORDER BY available_stock, product`,
+
+  'low-stock-alert': `SELECT item_code, product, brand, size, color, available_stock, min_stock
+    FROM (${STOCK}) s WHERE available_stock <= min_stock ORDER BY available_stock, product`,
+
+  'design-summary': `SELECT COALESCE(NULLIF(p.pattern_code, ''), p.item_code, p.sku) AS design_no,
+           p.name AS product_name, COALESCE(p.brand_name, '') AS brand, COALESCE(p.category_name, '') AS category,
+           p.variant_count::int AS total_variants,
+           COALESCE(p.total_stock, 0)::int AS total_stock,
+           COALESCE(p.total_stock, 0)::int AS available_stock,
+           ${rupees('p.mrp')} AS mrp
+    FROM "CrmProduct" p WHERE p.active = 1 ORDER BY p.total_stock DESC, p.name`,
+
+  // ---- OTHER ----
+  'gift-vouchers': `SELECT v.voucher_code AS code, COALESCE(v.customer_name, '—') AS customer,
+           ${INDIA_DAY('v."createdAt"')} AS issue_date, COALESCE(v.expiry_date, '—') AS expiry_date,
+           ${rupees('v.initial_value')} AS original_amount,
+           ${rupees('v.initial_value - v.balance')} AS redeemed_amount,
+           ${rupees('v.balance')} AS remaining_balance,
+           v.status
+    FROM "CrmVoucher" v ORDER BY v.id DESC`,
+
+  'expense-summary': `SELECT x.expense_type AS expense, COUNT(*)::int AS entries, ${rupees('SUM(x.amount)')} AS amount
+    FROM "CrmExpense" x WHERE ${orNoBranch('x')} AND ${inPeriod('x.expense_date')} GROUP BY 1 ORDER BY amount DESC`,
+
+  'customer-loyalty-summary': `SELECT c.name AS customer, CASE WHEN c.mobile LIKE 'em\\_%' THEN '' ELSE c.mobile END AS mobile,
+           c.membership_tier AS tier, c.loyalty_points AS points, ${rupees('c.credit_balance')} AS store_credit,
+           ${rupees('c.total_purchase')} AS total_purchase, COALESCE(c.last_visited, '') AS last_visited
     FROM "CrmCustomer" c WHERE c.active = 1 ORDER BY c.total_purchase DESC`,
+
   'payment-mode-summary': `WITH ${BILLS} SELECT mode AS payment_mode, COUNT(*)::int AS payments, ${rupees('SUM(amount)')} AS amount FROM (
       SELECT UPPER(p->>'payment_mode') AS mode, (p->>'amount')::float AS amount FROM bills CROSS JOIN LATERAL ${items("bills.adjustments->'payments'")} p
       UNION ALL SELECT UPPER(payment_mode), total_amount FROM bills WHERE jsonb_typeof(adjustments->'payments') IS DISTINCT FROM 'array'
       UNION ALL SELECT 'DUE', due_amount FROM bills WHERE due_amount > 0 AND jsonb_typeof(adjustments->'payments') = 'array'
     ) x GROUP BY 1 ORDER BY amount DESC`,
-  // Prices include GST. Sales within the state are split evenly into CGST and SGST.
+
+  // ---- VASY (uses live Hopkid sales/purchase tables; no external Vasy ERP API configured) ----
+  'vasy-sales': `WITH ${BILLS}
+    SELECT invoice_date AS date, invoice_no, customer_name AS party, branch_name AS branch,
+           payment_mode, ${rupees('total_amount')} AS gross_amount, ${rupees('discount_amount')} AS discount,
+           ${rupees('tax_amount')} AS tax_amount, ${rupees('paid_amount')} AS paid_amount, ${rupees('due_amount')} AS due_amount,
+           payment_status AS status, 'SYNCED_LOCAL' AS sync_status
+    FROM bills ORDER BY invoice_date DESC, invoice_no DESC`,
+
+  'vasy-purchases': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS party, p.branch_name AS branch,
+           ${rupees('p.total_amount')} AS total_amount, ${rupees('p.paid_amount')} AS paid_amount,
+           ${rupees('p.due_amount')} AS due_amount, p.payment_status AS status, 'SYNCED_LOCAL' AS sync_status
+    FROM "CrmPurchase" p WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
+
   'vasy-gst-summary': `WITH ${BILLS}, ${LINES}, taxed AS (SELECT tax_rate, net, net / (1 + tax_rate / 100) AS taxable FROM lines)
-    SELECT tax_rate AS gst_percent, ${rupees('SUM(taxable)')} AS taxable_value, ${rupees('SUM(net - taxable) / 2')} AS cgst, ${rupees('SUM(net - taxable) / 2')} AS sgst, ${rupees('SUM(net - taxable)')} AS total_gst, ${rupees('SUM(net)')} AS total
+    SELECT tax_rate AS gst_percent, ${rupees('SUM(taxable)')} AS taxable_value, ${rupees('SUM(net - taxable) / 2')} AS cgst,
+           ${rupees('SUM(net - taxable) / 2')} AS sgst, ${rupees('SUM(net - taxable)')} AS total_gst, ${rupees('SUM(net)')} AS total
     FROM taxed GROUP BY 1 ORDER BY 1`,
+
   'vasy-daybook': `WITH ${BILLS} SELECT date, type, document, party, ${rupees('money_in')} AS money_in, ${rupees('money_out')} AS money_out FROM (
       SELECT invoice_date AS date, 'SALE' AS type, invoice_no AS document, customer_name AS party,
              CASE WHEN jsonb_typeof(adjustments->'payments') = 'array' THEN (SELECT COALESCE(SUM((p->>'amount')::float), 0) FROM jsonb_array_elements(adjustments->'payments') p) ELSE paid_amount END AS money_in, 0 AS money_out FROM bills
@@ -87,13 +304,20 @@ const dayOf = (value, fallback) => {
   return value;
 };
 
-async function runReport({ report, fromDate, toDate, branchId }) {
+async function runReport({ report, fromDate, startDate, toDate, endDate, branchId, search }) {
   const sql = Object.hasOwn(REPORTS, report || '') ? REPORTS[report] : null;
-  if (!sql) throw badRequest(`Unknown report. Choose one of: ${Object.keys(REPORTS).join(', ')}.`);
-  const params = [Number(branchId) > 0 ? Number(branchId) : null, dayOf(fromDate, '2000-01-01'), dayOf(toDate, todayIso())];
-  // Reports that ignore the branch or the dates still name them, or Postgres can't tell their types.
-  const { rows } = await crmPool.query(`SELECT report.* FROM (${sql}) report WHERE ($1::int, $2::text, $3::text) IS NOT NULL OR TRUE LIMIT ${MAX_ROWS}`, params);
-  return rows;
+  if (!sql) throw badRequest(`Unknown report "${report}".`);
+  const from = dayOf(fromDate || startDate, '2000-01-01');
+  const to = dayOf(toDate || endDate, todayIso());
+  const params = [Number(branchId) > 0 ? Number(branchId) : null, from, to];
+  const { rows } = await crmPool.query(
+    `SELECT report.* FROM (${sql}) report WHERE ($1::int, $2::text, $3::text) IS NOT NULL OR TRUE LIMIT ${MAX_ROWS}`,
+    params
+  );
+
+  const q = String(search || '').trim().toLowerCase();
+  if (!q) return rows;
+  return rows.filter((row) => Object.values(row).some((val) => String(val ?? '').toLowerCase().includes(q)));
 }
 
 module.exports = { REPORTS, runReport };
