@@ -15,6 +15,7 @@ const invoices = require('./invoice.service');
 const { router: invoicesRouter } = require('./invoices.routes');
 const { listCombinedPosOrders } = require('./posOrders.service');
 const registers = require('./register.service');
+const exchanges = require('./exchange.service');
 
 const router = express.Router();
 router.use(authenticateCrm);
@@ -92,7 +93,24 @@ router.get('/orders', can('canView'), handle(async (req, res) =>
     success: true,
     ...(await listCombinedPosOrders({ query: req.query, user: req.crmUser, requestId: req.requestId || req.headers?.['x-request-id'] || null })),
   })));
-router.get('/exchanges', can('canView'), handle(async (req, res) => res.json(await listItems(crm.crmMasterRecord, req.query, { where: { collection: 'exchanges' }, map: flatten }))));
+router.get('/exchanges/lookup', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, items: await exchanges.lookupInvoices(req.query) })));
+router.get('/exchanges', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, ...(await exchanges.listExchanges(req.query)) })));
+router.get('/exchanges/:id', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, item: await exchanges.getExchange(id(req)) })));
+router.post('/exchanges', can('canCreate'), handle(async (req, res) => {
+  const result = await exchanges.createExchange(req.body, req.crmUser);
+  if (!result.duplicate) {
+    await audit(req, 'CREATE', 'CrmMasterRecord', result.item.id, `Processed ${result.item.status} ${result.item.return_id} / ${result.item.exchange_no} against ${result.item.invoice_no}`);
+  }
+  return res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
+}));
+router.patch('/exchanges/:id/refund', can('canEdit'), handle(async (req, res) => {
+  const item = await exchanges.updateRefundStatus(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Updated refund status of ${item.return_id} to ${item.refund_status}`);
+  return res.json({ success: true, item });
+}));
 
 // Registers -----------------------------------------------------------------------------------
 
