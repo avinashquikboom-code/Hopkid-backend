@@ -28,9 +28,9 @@ router.get('/stats', can('canView'), handle(async (_req, res) => {
   const stats = await employees.stats();
   return res.json({ success: true, data: stats, ...stats });
 }));
-router.get('/next-code', can('canCreate'), handle(async (_req, res) => {
+router.get('/next-code', can('canView'), handle(async (_req, res) => {
   const nextCode = await employees.previewNextEmployeeCode();
-  return res.json({ success: true, nextCode, data: { nextCode } });
+  return res.json({ success: true, nextCode, employeeCode: nextCode, data: { nextCode, employeeCode: nextCode } });
 }));
 router.get('/', can('canView'), handle(async (req, res) => {
   const data = await employees.listEmployees(req.query, canViewSalary(req.crmUser));

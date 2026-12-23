@@ -3,6 +3,7 @@ const express = require('express');
 const { crm, crmPool, crmTransaction } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
 const { badRequest, conflict, notFound } = require('../../../common/http/errors');
+const { singleImage, saveImage } = require('../../../common/http/upload');
 const { documentNumber, todayIso, money } = require('../../../common/utils/documentNumber');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { createProduct, updateProduct, getProduct, assertCodesFree, setVariantStock } = require('../../catalog/product.service');
@@ -18,41 +19,141 @@ const id = (req) => idOf(req.params.id);
 const audit = (req, action, product, description) =>
   recordCrmAudit({ req, action, module: 'Products', entityType: 'CrmProduct', entityId: product.id, description });
 
+// Schema guard & auto item code ---------------------------------------------------------------
+
+const ITEM_CODE_PREFIX = 'ITM-';
+const formatItemCode = (num) => `${ITEM_CODE_PREFIX}${String(num).padStart(4, '0')}`;
+
+let productSchemaPromise = null;
+const ensureProductMasterSchema = () => {
+  if (productSchemaPromise) return productSchemaPromise;
+  productSchemaPromise = (async () => {
+    await crmPool.query(`
+      ALTER TABLE "CrmProduct"
+        ADD COLUMN IF NOT EXISTS "website_display_name" TEXT,
+        ADD COLUMN IF NOT EXISTS "item_code" TEXT,
+        ADD COLUMN IF NOT EXISTS "pattern_code" TEXT,
+        ADD COLUMN IF NOT EXISTS "sub_category_id" INTEGER,
+        ADD COLUMN IF NOT EXISTS "sub_category_name" TEXT,
+        ADD COLUMN IF NOT EXISTS "alert_stock" INTEGER NOT NULL DEFAULT 5,
+        ADD COLUMN IF NOT EXISTS "opening_stock" INTEGER NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "unit" TEXT DEFAULT 'PCS',
+        ADD COLUMN IF NOT EXISTS "tax_type" TEXT DEFAULT 'Exclusive',
+        ADD COLUMN IF NOT EXISTS "gst_tax_type" TEXT DEFAULT 'GST',
+        ADD COLUMN IF NOT EXISTS "purchase_tax" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "sales_tax" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "is_woocommerce" BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS "is_gift" BOOLEAN NOT NULL DEFAULT false;
+    `);
+    await crmPool.query(`
+      ALTER TABLE "CrmVariant"
+        ADD COLUMN IF NOT EXISTS "online_size" TEXT,
+        ADD COLUMN IF NOT EXISTS "image_url" TEXT;
+    `);
+    await crmPool.query(`CREATE SEQUENCE IF NOT EXISTS crm_product_item_code_seq START 1 MINVALUE 1 INCREMENT 1;`);
+    const maxRes = await crmPool.query(`
+      SELECT COALESCE(MAX(CAST(SUBSTRING(UPPER("item_code") FROM '^ITM-([0-9]+)$') AS INTEGER)), 0) AS max_num
+      FROM "CrmProduct"
+      WHERE "item_code" IS NOT NULL AND UPPER("item_code") ~ '^ITM-[0-9]+$';
+    `);
+    const maxNum = Number(maxRes.rows[0]?.max_num || 0);
+    if (maxNum > 0) {
+      await crmPool.query(
+        `SELECT setval('crm_product_item_code_seq', GREATEST($1, (SELECT last_value FROM crm_product_item_code_seq)), true);`,
+        [maxNum]
+      );
+    }
+  })().catch((err) => {
+    productSchemaPromise = null;
+    throw err;
+  });
+  return productSchemaPromise;
+};
+
+const previewNextItemCode = async () => {
+  await ensureProductMasterSchema();
+  const { rows } = await crmPool.query(`SELECT last_value::int AS last_val, is_called FROM crm_product_item_code_seq`);
+  let nextNum = rows[0]?.is_called ? Number(rows[0].last_val) + 1 : Number(rows[0]?.last_val || 1);
+  for (let i = 0; i < 100; i += 1) {
+    const candidate = formatItemCode(nextNum);
+    const exists = await crmPool.query(`SELECT 1 FROM "CrmProduct" WHERE UPPER(item_code) = UPPER($1) LIMIT 1`, [candidate]);
+    if (exists.rowCount === 0) return candidate;
+    nextNum += 1;
+  }
+  return formatItemCode(nextNum);
+};
+
+const allocateNextItemCode = async () => {
+  await ensureProductMasterSchema();
+  for (;;) {
+    const { rows } = await crmPool.query(`SELECT nextval('crm_product_item_code_seq')::int AS num`);
+    const candidate = formatItemCode(rows[0].num);
+    const exists = await crmPool.query(`SELECT 1 FROM "CrmProduct" WHERE UPPER(item_code) = UPPER($1) LIMIT 1`, [candidate]);
+    if (exists.rowCount === 0) return candidate;
+  }
+};
+
 // Products ------------------------------------------------------------------------------------
 
 const optionalId = f.int({ min: 1, nullable: true });
 const price = f.number({ min: 0 });
 const PRODUCT_FIELDS = {
   name: f.string({ required: true, max: 200 }),
+  website_display_name: f.string({ max: 200, nullable: true }),
   sku: f.string({ max: 80 }),
+  pattern_code: f.string({ max: 80, nullable: true }),
   barcode: f.string({ max: 80 }),
   brand_id: optionalId,
   brand_name: f.string({ max: 150 }),
   category_id: optionalId,
   category_name: f.string({ max: 150 }),
+  sub_category_id: optionalId,
+  sub_category_name: f.string({ max: 150, nullable: true }),
   department_id: optionalId,
   tax_group_id: optionalId,
   hsn_code: f.string({ max: 20, nullable: true }),
-  description: f.string({ max: 10000, nullable: true }),
+  short_description: f.string({ max: 1000, nullable: true }),
+  description: f.string({ max: 25000, nullable: true }),
   mrp: price,
   purchase_price: price,
   selling_price: price,
+  discount: f.number({ min: 0, max: 100 }),
+  alert_stock: f.int({ min: 0 }),
+  opening_stock: f.int({ min: 0 }),
+  unit: f.string({ max: 30, nullable: true }),
+  tax_type: f.string({ max: 30, nullable: true }),
+  gst_tax_type: f.string({ max: 40, nullable: true }),
+  purchase_tax: f.number({ min: 0, max: 100 }),
+  sales_tax: f.number({ min: 0, max: 100 }),
   commission_percent: f.number({ min: 0, max: 100 }),
+  track_inventory: f.bool(),
+  is_woocommerce: f.bool(),
+  is_gift: f.bool(),
   active: f.bool(),
 };
 
 async function readProduct(body, options) {
   const { active, ...data } = parseFields(body, PRODUCT_FIELDS, options);
-  if (active !== undefined) data.active = Number(active);
+  if (active !== undefined) {
+    data.active = Number(active);
+    data.status = active ? 'ACTIVE' : 'INACTIVE';
+  }
   if (data.tax_group_id) {
     const group = await findOr404(crm.crmMasterRecord, { id: data.tax_group_id, collection: 'tax-groups' }, 'Tax group');
     if (Number.isFinite(Number(group.data?.rate))) data.tax_rate = Number(group.data.rate);
+  } else if (data.sales_tax !== undefined) {
+    data.tax_rate = data.sales_tax;
   }
+  if (data.sub_category_id && !data.sub_category_name) {
+    const sub = await crm.crmMasterRecord.findFirst({ where: { id: data.sub_category_id, collection: 'sub-categories' } });
+    if (sub) data.sub_category_name = sub.name;
+  }
+  // item_code is ALWAYS auto-generated by the backend and never taken from client
+  delete data.item_code;
   return data;
 }
 
-const stockFrom = (body) => f.int({ min: 0 }).convert(body.stock_qty ?? body.total_stock ?? 0, 'stock');
-/** The list row without the images, reviews and stock levels that the online store needs. */
+const stockFrom = (body) => f.int({ min: 0 }).convert(body.opening_stock ?? body.stock_qty ?? body.total_stock ?? 0, 'stock');
 const toRow = ({ variants, images, ...product }) => product;
 const toVariant = ({ inventory, ...variant }) => variant;
 
@@ -62,50 +163,268 @@ async function assertSkuFree({ sku, barcode }, exceptId = 0) {
   if (clash) throw conflict(`This SKU or barcode is already used by ${clash.name}.`, { code: 'DUPLICATE' });
 }
 
-router.get('/products', can('canView'), handle(async (req, res) =>
-  res.json(await listItems(crm.crmProduct, req.query, { where: searchIn(req.query.search, 'name', 'sku', 'barcode') }))));
+const sanitizeImages = (raw) => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((img, idx) => {
+      if (typeof img === 'string') return { url: img.trim(), isPrimary: idx === 0, position: idx };
+      if (img && typeof img === 'object' && typeof img.url === 'string' && img.url.trim()) {
+        return { url: img.url.trim(), isPrimary: Boolean(img.isPrimary), position: Number.isFinite(Number(img.position)) ? Number(img.position) : idx };
+      }
+      return null;
+    })
+    .filter(Boolean);
+};
+
+const syncImages = async (productId, rawImages) => {
+  const images = sanitizeImages(rawImages);
+  if (!Array.isArray(rawImages)) return;
+  try {
+    await crm.productImage.deleteMany({ where: { productId } });
+    if (images.length > 0) {
+      const hasPrimary = images.some((img) => img.isPrimary);
+      await crm.productImage.createMany({
+        data: images.map((img, idx) => ({
+          productId,
+          url: img.url,
+          position: idx,
+          isPrimary: hasPrimary ? img.isPrimary : idx === 0,
+        })),
+      });
+    }
+  } catch {
+    // Image sync failure should not corrupt the saved product record
+  }
+};
+
+const buildVariantPayloads = (rawVariants, { sku, itemCode, basePrice, baseMrp, basePurchase, baseStock, defaultSize, defaultColor }) => {
+  if (!Array.isArray(rawVariants) || rawVariants.length === 0) {
+    return [{
+      item_code: `${itemCode || sku}-STD`,
+      barcode: `${itemCode || sku}-STD`,
+      color_name: defaultColor || 'Default',
+      size_name: defaultSize || 'Free',
+      online_size: defaultSize || 'Free',
+      mrp: baseMrp,
+      selling_price: basePrice,
+      purchase_price: basePurchase,
+      stock: baseStock,
+    }];
+  }
+  const seenCombos = new Set();
+  return rawVariants.map((v, idx) => {
+    const sizeName = String(v.size_name ?? v.size ?? 'Free').trim() || 'Free';
+    const colorName = String(v.color_name ?? v.color ?? 'Default').trim() || 'Default';
+    const comboKey = `${sizeName.toLowerCase()}::${colorName.toLowerCase()}`;
+    if (seenCombos.has(comboKey)) {
+      throw badRequest(`Duplicate variant combination: ${sizeName} / ${colorName}`);
+    }
+    seenCombos.add(comboKey);
+    const vCode = String(v.item_code ?? v.sku ?? `${itemCode || sku}-${String(idx + 1).padStart(2, '0')}`).trim();
+    return {
+      id: v.id ? Number(v.id) : undefined,
+      item_code: vCode,
+      barcode: String(v.barcode || vCode).trim(),
+      size_name: sizeName,
+      online_size: String(v.online_size ?? v.onlineSize ?? sizeName).trim() || sizeName,
+      color_name: colorName,
+      image_url: v.image_url ?? v.imageUrl ?? null,
+      mrp: v.mrp !== undefined && v.mrp !== '' ? Number(v.mrp) : baseMrp,
+      selling_price: v.selling_price !== undefined && v.selling_price !== '' ? Number(v.selling_price) : (v.price !== undefined && v.price !== '' ? Number(v.price) : basePrice),
+      purchase_price: v.purchase_price !== undefined && v.purchase_price !== '' ? Number(v.purchase_price) : basePurchase,
+      stock: Math.max(0, Math.floor(Number(v.stock_qty ?? v.stock ?? 0) || 0)),
+    };
+  });
+};
+
+// Metadata & upload routes BEFORE /:id
+router.get('/products/next-item-code', can('canView'), handle(async (_req, res) => {
+  const nextCode = await previewNextItemCode();
+  return res.json({ success: true, itemCode: nextCode, nextCode, data: { itemCode: nextCode, nextCode } });
+}));
+
+router.post('/products/upload-image', can('canEdit'), singleImage, handle(async (req, res) => {
+  const uploaded = await saveImage(req);
+  return res.status(201).json({ success: true, data: uploaded, ...uploaded });
+}));
+
+router.get('/products', can('canView'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  return res.json(await listItems(crm.crmProduct, req.query, {
+    where: searchIn(req.query.search, 'name', 'sku', 'barcode', 'item_code', 'pattern_code'),
+  }));
+}));
 
 router.get('/products/:id', can('canView'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
   const product = await getProduct(id(req));
-  return res.json({ item: toRow(product), variants: product.variants.map(toVariant) });
+  return res.json({
+    item: toRow(product),
+    variants: product.variants.map(toVariant),
+    images: product.images || [],
+  });
 }));
 
 router.post('/products', can('canCreate'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
   const { active = 1, ...data } = await readProduct(req.body);
   await assertSkuFree(data);
+  const autoItemCode = await allocateNextItemCode();
   const sku = data.sku || documentNumber('SKU');
-  const prices = { mrp: data.mrp ?? 0, selling_price: data.selling_price ?? data.mrp ?? 0 };
-  const variant = {
-    item_code: `${sku}-STD`, barcode: data.barcode || sku, color_name: req.body.color_name || 'Default', size_name: req.body.size_name || 'Free', stock: stockFrom(req.body),
-  };
-  let product = await createProduct({ product: { ...data, ...prices, sku }, variants: [variant], branchId: req.crmUser.branchId, actor: req.crmUser.name });
-  if (!active) product = await updateProduct(product.id, { product: { active } });
-  await audit(req, 'CREATE', product, `Created CRM product ${product.name} (${product.sku})`);
-  return res.status(201).json({ item: toRow(product) });
+  const baseMrp = data.mrp ?? 0;
+  const basePrice = data.selling_price ?? baseMrp;
+  const basePurchase = data.purchase_price ?? 0;
+  const variants = buildVariantPayloads(req.body?.variants, {
+    sku,
+    itemCode: autoItemCode,
+    basePrice,
+    baseMrp,
+    basePurchase,
+    baseStock: stockFrom(req.body),
+    defaultSize: req.body?.size_name,
+    defaultColor: req.body?.color_name,
+  });
+
+  let product = await createProduct({
+    product: { ...data, mrp: baseMrp, selling_price: basePrice, purchase_price: basePurchase, sku, item_code: autoItemCode },
+    variants,
+    branchId: req.crmUser.branchId,
+    actor: req.crmUser.name,
+  });
+
+  // Persist variant extra columns (online_size, image_url)
+  for (const vInput of variants) {
+    const match = product.variants.find((pv) => pv.item_code === vInput.item_code);
+    if (match && (vInput.online_size || vInput.image_url)) {
+      await crm.crmVariant.update({
+        where: { id: match.id },
+        data: { online_size: vInput.online_size || null, image_url: vInput.image_url || null },
+      });
+    }
+  }
+
+  if (Array.isArray(req.body?.images)) await syncImages(product.id, req.body.images);
+  if (!active) product = await updateProduct(product.id, { product: { active: 0, status: 'INACTIVE' } });
+  else product = await getProduct(product.id);
+
+  await audit(req, 'CREATE', product, `Created CRM product ${product.name} (${product.sku} / ${autoItemCode})`);
+  return res.status(201).json({
+    success: true,
+    item: toRow(product),
+    variants: product.variants.map(toVariant),
+    images: product.images || [],
+  });
 }));
 
 router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
   const current = await getProduct(id(req));
   const data = await readProduct(req.body, { partial: true });
   await assertSkuFree(data, current.id);
   let product = await updateProduct(current.id, { product: data, actor: req.crmUser.name });
-  const [only, ...others] = product.variants;
-  if (only && !others.length) {
-    const changesStock = req.body.stock_qty !== undefined || req.body.total_stock !== undefined;
-    const barcode = data.barcode && data.barcode !== only.barcode ? data.barcode : null;
-    if (changesStock || barcode) {
-      await crmTransaction(async (tx) => {
-        if (barcode) {
-          await assertCodesFree(tx, [{ id: only.id, barcode }]);
-          await tx.crmVariant.update({ where: { id: only.id }, data: { barcode } });
+
+  if (Array.isArray(req.body?.variants)) {
+    const incoming = buildVariantPayloads(req.body.variants, {
+      sku: product.sku,
+      itemCode: product.item_code || product.sku,
+      basePrice: product.selling_price,
+      baseMrp: product.mrp,
+      basePurchase: product.purchase_price,
+      baseStock: 0,
+    });
+    const branch = await stock.resolveBranch(crm, req.crmUser.branchId);
+    await crmTransaction(async (tx) => {
+      const keepIds = [];
+      for (const v of incoming) {
+        if (v.id && current.variants.some((cv) => cv.id === v.id)) {
+          await assertCodesFree(tx, [{ id: v.id, item_code: v.item_code, barcode: v.barcode }]);
+          await tx.crmVariant.update({
+            where: { id: v.id },
+            data: {
+              product_name: product.name,
+              item_code: v.item_code,
+              barcode: v.barcode,
+              size_name: v.size_name,
+              online_size: v.online_size,
+              color_name: v.color_name,
+              image_url: v.image_url,
+              mrp: v.mrp,
+              selling_price: v.selling_price,
+              purchase_price: v.purchase_price,
+            },
+          });
+          const existingVar = current.variants.find((cv) => cv.id === v.id);
+          if (existingVar && existingVar.stock_qty !== v.stock) {
+            await setVariantStock(tx, existingVar, v.stock, req.crmUser.name);
+          }
+          keepIds.push(v.id);
+        } else {
+          await assertCodesFree(tx, [{ item_code: v.item_code, barcode: v.barcode }]);
+          const created = await tx.crmVariant.create({
+            data: {
+              product_id: product.id,
+              product_name: product.name,
+              item_code: v.item_code,
+              barcode: v.barcode,
+              size_name: v.size_name,
+              online_size: v.online_size,
+              color_name: v.color_name,
+              image_url: v.image_url,
+              mrp: v.mrp,
+              selling_price: v.selling_price,
+              purchase_price: v.purchase_price,
+              tax_rate: product.tax_rate,
+              commission_percent: product.commission_percent,
+              branch_name: branch?.name,
+            },
+          });
+          if (branch) await stock.levelOf(tx, created.id, branch.id);
+          if (v.stock > 0 && branch) {
+            await stock.addStock(tx, {
+              lines: [{ variantId: created.id, qty: v.stock }],
+              branch,
+              info: { type: stock.MOVEMENT.STOCK_IN, reference: product.sku, referenceType: 'OPENING_STOCK', reason: 'Opening stock', actor: req.crmUser.name },
+            });
+          }
+          keepIds.push(created.id);
         }
-        if (changesStock) await setVariantStock(tx, only, stockFrom(req.body), req.crmUser.name);
+      }
+      // Recalculate total stock & variant count
+      const allVars = await tx.crmVariant.findMany({ where: { product_id: product.id } });
+      await tx.crmProduct.update({
+        where: { id: product.id },
+        data: {
+          variant_count: allVars.length,
+          total_stock: allVars.reduce((sum, x) => sum + Number(x.stock_qty || 0), 0),
+        },
       });
-      product = await getProduct(product.id);
+    });
+  } else {
+    const [only, ...others] = product.variants;
+    if (only && !others.length) {
+      const changesStock = req.body.stock_qty !== undefined || req.body.total_stock !== undefined;
+      const barcode = data.barcode && data.barcode !== only.barcode ? data.barcode : null;
+      if (changesStock || barcode) {
+        await crmTransaction(async (tx) => {
+          if (barcode) {
+            await assertCodesFree(tx, [{ id: only.id, barcode }]);
+            await tx.crmVariant.update({ where: { id: only.id }, data: { barcode } });
+          }
+          if (changesStock) await setVariantStock(tx, only, stockFrom(req.body), req.crmUser.name);
+        });
+      }
     }
   }
+
+  if (Array.isArray(req.body?.images)) await syncImages(product.id, req.body.images);
+  product = await getProduct(product.id);
   await audit(req, 'UPDATE', product, `Updated CRM product ${product.name} (${product.sku})`);
-  return res.json({ item: toRow(product) });
+  return res.json({
+    success: true,
+    item: toRow(product),
+    variants: product.variants.map(toVariant),
+    images: product.images || [],
+  });
 }));
 
 router.patch('/products/:id/commission', can('canEdit'), handle(async (req, res) => {
@@ -176,7 +495,6 @@ router.patch('/variants/:id/mrp', can('canEdit'), handle(async (req, res) => {
   const data = parseFields(req.body, { mrp: price, selling_price: price });
   const item = await crmTransaction(async (tx) => {
     const variant = await tx.crmVariant.update({ where: { id: current.id }, data });
-    // The product shows the price of its only variant.
     if ((await tx.crmVariant.count({ where: { product_id: variant.product_id } })) === 1) {
       await tx.crmProduct.update({ where: { id: variant.product_id }, data });
     }
@@ -204,7 +522,6 @@ const COUNT_FIELDS = { variant_id: f.int({ required: true, min: 1 }), system_qty
 
 const listChecks = handle(async (req, res) => res.json(await listItems(crm.crmMasterRecord, req.query, { where: { collection: STOCK_CHECK }, map: flatten })));
 
-/** The difference is applied to the stock of this moment, so sales made during the count still count. */
 const saveCheck = handle(async (req, res) => {
   const input = parseFields(req.body, {
     branch_id: f.int({ min: 1 }), notes: f.string({ max: 2000 }), items: f.list({ required: true, max: 1000, of: { convert: (item) => parseFields(item, COUNT_FIELDS) } }),
