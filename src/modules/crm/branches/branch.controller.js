@@ -1,5 +1,8 @@
 const service = require('./branch.service');
 const { parseListQuery } = require('./branch.validation');
+const { PRIMARY_BRANCH_TYPES } = require('./branch.constants');
+const geo = require('./branch.geo');
+const { saveImage } = require('../../../common/http/upload');
 const { recordCrmAudit } = require('../middleware/crmAuth');
 
 const listBranches = async (req, res, next) => {
@@ -15,6 +18,52 @@ const getBranchStats = async (_req, res, next) => {
   try {
     const stats = await service.stats();
     return res.json({ success: true, data: stats, ...stats });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+const getNextBranchCode = async (_req, res, next) => {
+  try {
+    const nextCode = await service.nextCode();
+    return res.json({ success: true, nextCode, branchCode: nextCode, data: { nextCode, branchCode: nextCode } });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+const listCompanies = async (_req, res, next) => {
+  try {
+    const items = await service.listCompanies();
+    return res.json({ success: true, data: items, items });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+const listBranchTypes = async (_req, res) => {
+  return res.json({ success: true, data: PRIMARY_BRANCH_TYPES, items: PRIMARY_BRANCH_TYPES });
+};
+
+const listCountries = async (_req, res) => {
+  const items = geo.listCountries();
+  return res.json({ success: true, data: items, items });
+};
+
+const listStates = async (req, res) => {
+  const items = geo.listStates(req.query.country);
+  return res.json({ success: true, data: items, items });
+};
+
+const listCities = async (req, res) => {
+  const items = geo.listCities(req.query.country, req.query.state);
+  return res.json({ success: true, data: items, items });
+};
+
+const uploadLogo = async (req, res, next) => {
+  try {
+    const uploaded = await saveImage(req);
+    return res.status(201).json({ success: true, data: uploaded, ...uploaded });
   } catch (err) {
     return next(err);
   }
@@ -40,7 +89,7 @@ const createBranch = async (req, res, next) => {
       entityType: 'CrmBranch',
       entityId: item.id,
       description: `Created branch ${item.name} (${item.code})`,
-      newValues: { code: item.code, name: item.name, type: item.type, city: item.city, status: item.status },
+      newValues: { code: item.code, name: item.name, company_name: item.company_name, type: item.type, city: item.city, status: item.status },
     });
     return res.status(201).json({ success: true, message: 'Branch created successfully', data: item, item });
   } catch (err) {
@@ -68,8 +117,8 @@ const updateBranch = async (req, res, next) => {
       entityType: 'CrmBranch',
       entityId: updated.id,
       description: `Updated branch ${updated.name} (${updated.code})`,
-      oldValues: { code: existing.code, name: existing.name, type: existing.type, city: existing.city, phone: existing.phone, gstin: existing.gstin, status: existing.status },
-      newValues: { code: updated.code, name: updated.name, type: updated.type, city: updated.city, phone: updated.phone, gstin: updated.gstin, status: updated.status },
+      oldValues: { code: existing.code, name: existing.name, company_name: existing.company_name, type: existing.type, city: existing.city, phone: existing.phone, gstin: existing.gstin, status: existing.status },
+      newValues: { code: updated.code, name: updated.name, company_name: updated.company_name, type: updated.type, city: updated.city, phone: updated.phone, gstin: updated.gstin, status: updated.status },
     });
     return res.json({ success: true, message: 'Branch updated successfully', data: updated, item: updated });
   } catch (err) {
@@ -127,6 +176,13 @@ const deleteBranch = async (req, res, next) => {
 module.exports = {
   listBranches,
   getBranchStats,
+  getNextBranchCode,
+  listCompanies,
+  listBranchTypes,
+  listCountries,
+  listStates,
+  listCities,
+  uploadLogo,
   getBranchById,
   createBranch,
   updateBranch,

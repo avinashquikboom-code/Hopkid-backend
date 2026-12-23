@@ -7,6 +7,12 @@ const formatBranch = (row) => {
   const { pos_password_hash: _hidden, ...safe } = row;
   return {
     ...safe,
+    // Expose canonical camelCase aliases for Branch Master API consumers
+    branchCode: row.code,
+    branchName: row.name,
+    branchType: row.type,
+    companyName: row.company_name || null,
+    isActive: row.active === 1,
     hasPosPassword: Boolean(_hidden),
     status: row.active === 1 ? 'ACTIVE' : 'INACTIVE',
   };
@@ -20,7 +26,13 @@ const pageMeta = (filters, total) => ({
 });
 
 const findOrFail = async (id) => {
-  const branch = await repo.findById(id);
+  const numId = Number(id);
+  if (!Number.isInteger(numId) || numId <= 0) {
+    const err = new Error('Invalid branch ID');
+    err.statusCode = 400;
+    throw err;
+  }
+  const branch = await repo.findById(numId);
   if (!branch) {
     const err = new Error('Branch not found');
     err.statusCode = 404;
@@ -29,23 +41,13 @@ const findOrFail = async (id) => {
   return branch;
 };
 
-const assertCodeFree = async (code, excludeId = null) => {
-  if (!code) return;
-  const duplicate = await repo.findByCode(code, excludeId);
-  if (duplicate) {
-    const err = new Error(`Branch code "${code}" already exists`);
-    err.statusCode = 409;
-    throw err;
-  }
-};
-
 const list = async (filters) => {
-  const { items, total, cities } = await repo.listBranches(filters);
+  const { items, total, cities, states } = await repo.listBranches(filters);
   const pagination = pageMeta(filters, total);
   return {
     items: items.map(formatBranch),
     pagination,
-    filterOptions: { cities },
+    filterOptions: { cities, states },
     total,
     page: filters.page,
     pageSize: filters.limit,
@@ -60,7 +62,6 @@ const getById = async (id) => {
 
 const create = async (body) => {
   const data = validateBranchPayload(body, { isUpdate: false });
-  await assertCodeFree(data.code);
   const enablePos = Boolean(body?.pos_login_enabled ?? body?.enablePosLogin);
   const posPassword = body?.pos_password ?? body?.posPassword ?? '';
   if (enablePos && String(posPassword).length < 6) {
@@ -78,7 +79,6 @@ const create = async (body) => {
 const update = async (id, body) => {
   const existing = await findOrFail(id);
   const data = validateBranchPayload(body, { isUpdate: true });
-  await assertCodeFree(data.code, existing.id);
 
   // Handle POS Store Login updates atomically inside the same update
   const hasPosToggle =
@@ -141,6 +141,7 @@ const toggleStatus = async (id, body = {}) => {
   const existing = await findOrFail(id);
   let nextActive = existing.active ? 0 : 1;
   if (body.active !== undefined) nextActive = Number(body.active) ? 1 : 0;
+  else if (body.isActive !== undefined) nextActive = body.isActive ? 1 : 0;
   else if (body.status !== undefined) nextActive = String(body.status).toUpperCase() === 'INACTIVE' ? 0 : 1;
   const updated = await repo.updateBranch(existing.id, { active: nextActive });
   return { existing: formatBranch(existing), updated: formatBranch(updated) };
@@ -157,4 +158,14 @@ const deactivate = async (id) => {
   };
 };
 
-module.exports = { list, stats: repo.getStats, getById, create, update, toggleStatus, deactivate };
+module.exports = {
+  list,
+  stats: repo.getStats,
+  nextCode: repo.previewNextBranchCode,
+  listCompanies: repo.listCompanies,
+  getById,
+  create,
+  update,
+  toggleStatus,
+  deactivate,
+};
