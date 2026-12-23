@@ -19,6 +19,8 @@ const toCategory = (row) => {
     name: row.name,
     slug: d.slug || slugify(row.name) || String(row.id),
     description: d.description || null,
+    commission: Number.isFinite(Number(d.commission)) ? Number(d.commission) : 0,
+    createdBy: d.createdBy || d.created_by || 'System',
     parentId: d.parentId ? String(d.parentId) : null,
     displayOrder: Number(d.displayOrder || 0),
     isActive: row.active === 1,

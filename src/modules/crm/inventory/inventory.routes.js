@@ -48,7 +48,12 @@ const ensureProductMasterSchema = () => {
     await crmPool.query(`
       ALTER TABLE "CrmVariant"
         ADD COLUMN IF NOT EXISTS "online_size" TEXT,
-        ADD COLUMN IF NOT EXISTS "image_url" TEXT;
+        ADD COLUMN IF NOT EXISTS "image_url" TEXT,
+        ADD COLUMN IF NOT EXISTS "landing_cost" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "discount_percent" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "selling_margin" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "online_price" DOUBLE PRECISION NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "min_qty" INTEGER NOT NULL DEFAULT 1;
     `);
     await crmPool.query(`CREATE SEQUENCE IF NOT EXISTS crm_product_item_code_seq START 1 MINVALUE 1 INCREMENT 1;`);
     const maxRes = await crmPool.query(`
@@ -221,6 +226,14 @@ const buildVariantPayloads = (rawVariants, { sku, itemCode, basePrice, baseMrp, 
     }
     seenCombos.add(comboKey);
     const vCode = String(v.item_code ?? v.sku ?? `${itemCode || sku}-${String(idx + 1).padStart(2, '0')}`).trim();
+    const numOr = (val, fallback) => {
+      if (val === undefined || val === null || val === '') return fallback;
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+    const mrpVal = numOr(v.mrp, baseMrp);
+    const sellingVal = numOr(v.selling_price ?? v.price, basePrice);
+    const purchaseVal = numOr(v.purchase_price, basePurchase);
     return {
       id: v.id ? Number(v.id) : undefined,
       item_code: vCode,
@@ -229,9 +242,14 @@ const buildVariantPayloads = (rawVariants, { sku, itemCode, basePrice, baseMrp, 
       online_size: String(v.online_size ?? v.onlineSize ?? sizeName).trim() || sizeName,
       color_name: colorName,
       image_url: v.image_url ?? v.imageUrl ?? null,
-      mrp: v.mrp !== undefined && v.mrp !== '' ? Number(v.mrp) : baseMrp,
-      selling_price: v.selling_price !== undefined && v.selling_price !== '' ? Number(v.selling_price) : (v.price !== undefined && v.price !== '' ? Number(v.price) : basePrice),
-      purchase_price: v.purchase_price !== undefined && v.purchase_price !== '' ? Number(v.purchase_price) : basePurchase,
+      mrp: mrpVal,
+      selling_price: sellingVal,
+      purchase_price: purchaseVal,
+      landing_cost: numOr(v.landing_cost ?? v.landingCost, purchaseVal),
+      discount_percent: Math.min(100, numOr(v.discount_percent ?? v.discountPercent, 0)),
+      selling_margin: numOr(v.selling_margin ?? v.sellingMargin, 0),
+      online_price: numOr(v.online_price ?? v.onlinePrice, sellingVal),
+      min_qty: Math.max(1, Math.floor(numOr(v.min_qty ?? v.minQty, 1))),
       stock: Math.max(0, Math.floor(Number(v.stock_qty ?? v.stock ?? 0) || 0)),
     };
   });
@@ -248,11 +266,357 @@ router.post('/products/upload-image', can('canEdit'), singleImage, handle(async 
   return res.status(201).json({ success: true, data: uploaded, ...uploaded });
 }));
 
+const buildProductWhere = (q = {}) => {
+  const where = {};
+  const search = String(q.search ?? '').trim();
+  if (search) {
+    where.OR = [
+      { name: { contains: search, mode: 'insensitive' } },
+      { sku: { contains: search, mode: 'insensitive' } },
+      { barcode: { contains: search, mode: 'insensitive' } },
+      { item_code: { contains: search, mode: 'insensitive' } },
+      { pattern_code: { contains: search, mode: 'insensitive' } },
+      { brand_name: { contains: search, mode: 'insensitive' } },
+      { category_name: { contains: search, mode: 'insensitive' } },
+    ];
+  }
+  const toInt = (val) => {
+    const n = Number(val);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  };
+  if (toInt(q.brandId)) where.brand_id = toInt(q.brandId);
+  if (toInt(q.departmentId)) where.department_id = toInt(q.departmentId);
+  if (toInt(q.categoryId)) where.category_id = toInt(q.categoryId);
+  if (toInt(q.subCategoryId)) where.sub_category_id = toInt(q.subCategoryId);
+  if (q.designNo && String(q.designNo).trim()) {
+    where.pattern_code = { contains: String(q.designNo).trim(), mode: 'insensitive' };
+  }
+  if (q.itemCode && String(q.itemCode).trim()) {
+    where.item_code = { contains: String(q.itemCode).trim(), mode: 'insensitive' };
+  }
+  if (q.isActive === '1' || q.isActive === 'true') where.active = 1;
+  else if (q.isActive === '0' || q.isActive === 'false') where.active = 0;
+  if (q.isOnline === '1' || q.isOnline === 'true') where.is_woocommerce = true;
+  else if (q.isOnline === '0' || q.isOnline === 'false') where.is_woocommerce = false;
+  if (String(q.stockType || '').toLowerCase() === 'current') where.total_stock = { gt: 0 };
+  return where;
+};
+
+const SORTABLE_PRODUCT_FIELDS = {
+  id: 'id',
+  name: 'name',
+  item_code: 'item_code',
+  pattern_code: 'pattern_code',
+  mrp: 'mrp',
+  selling_price: 'selling_price',
+  total_stock: 'total_stock',
+  createdAt: 'createdAt',
+};
+
+const enrichProducts = async (rows, branchId) => {
+  if (!rows.length) return [];
+  const productIds = rows.map((r) => r.id);
+  const deptIds = [...new Set(rows.map((r) => r.department_id).filter(Boolean))];
+  const [images, deptRows, stockRows] = await Promise.all([
+    crm.productImage.findMany({
+      where: { product_id: { in: productIds } },
+      orderBy: [{ is_primary: 'desc' }, { position: 'asc' }, { id: 'asc' }],
+    }).catch(() => []),
+    deptIds.length
+      ? crm.crmMasterRecord.findMany({ where: { id: { in: deptIds } }, select: { id: true, name: true } }).catch(() => [])
+      : Promise.resolve([]),
+    branchId
+      ? crmPool.query(
+        `SELECT v.product_id,
+                COALESCE(SUM(CASE WHEN l.branch_id = $2 THEN l.on_hand ELSE 0 END), 0)::int AS current_branch_stock,
+                COALESCE(SUM(CASE WHEN l.branch_id <> $2 THEN l.on_hand ELSE 0 END), 0)::int AS other_branch_stock
+         FROM "CrmVariant" v
+         LEFT JOIN "CrmInventoryLevel" l ON l.variant_id = v.id
+         WHERE v.product_id = ANY($1::int[])
+         GROUP BY v.product_id`,
+        [productIds, Number(branchId)]
+      ).then((r) => r.rows).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  const imageByProduct = new Map();
+  for (const img of images) {
+    if (!imageByProduct.has(img.product_id)) imageByProduct.set(img.product_id, img.url);
+  }
+  const deptById = new Map(deptRows.map((d) => [d.id, d.name]));
+  const stockByProduct = new Map(stockRows.map((s) => [Number(s.product_id), s]));
+
+  return rows.map((row) => {
+    const branchStock = stockByProduct.get(row.id);
+    const total = Number(row.total_stock || 0);
+    return {
+      ...row,
+      primary_image: imageByProduct.get(row.id) || null,
+      department_name: row.department_id ? deptById.get(row.department_id) || null : null,
+      current_branch_stock: branchStock ? branchStock.current_branch_stock : total,
+      other_branch_stock: branchStock ? branchStock.other_branch_stock : 0,
+      is_online: Boolean(row.is_woocommerce),
+    };
+  });
+};
+
+const csvCell = (val) => {
+  const s = val === null || val === undefined ? '' : String(val);
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+router.get('/products/export', can('canView'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  const where = buildProductWhere(req.query);
+  const rows = await crm.crmProduct.findMany({
+    where,
+    orderBy: { id: 'desc' },
+    include: { variants: { orderBy: { id: 'asc' } } },
+  });
+  const enriched = await enrichProducts(rows, req.crmUser.branchId);
+  const header = [
+    'Item Code', 'Design No', 'Product Code (SKU)', 'Product Name', 'Department', 'Category',
+    'Sub Category', 'Brand', 'MRP', 'Selling Price', 'Discount (%)', 'HSN Code', 'Unit',
+    'Current Branch Stock', 'Other Branch Stock', 'Total Stock', 'Variants', 'Is Active', 'Is Online',
+  ];
+  const lines = [header.map(csvCell).join(',')];
+  for (const p of enriched) {
+    lines.push([
+      p.item_code || '',
+      p.pattern_code || '',
+      p.sku || '',
+      p.name || '',
+      p.department_name || '',
+      p.category_name || '',
+      p.sub_category_name || '',
+      p.brand_name || '',
+      p.mrp ?? 0,
+      p.selling_price ?? 0,
+      p.discount ?? 0,
+      p.hsn_code || '',
+      p.unit || 'PCS',
+      p.current_branch_stock ?? 0,
+      p.other_branch_stock ?? 0,
+      p.total_stock ?? 0,
+      p.variant_count ?? 0,
+      Number(p.active) ? 'Yes' : 'No',
+      p.is_online ? 'Yes' : 'No',
+    ].map(csvCell).join(','));
+  }
+  await recordCrmAudit({
+    req,
+    action: 'EXPORT',
+    module: 'Products',
+    entityType: 'CrmProduct',
+    description: `Exported ${enriched.length} product(s) to Excel/CSV`,
+  });
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="hopkid-products-${todayIso()}.csv"`);
+  return res.send(`\uFEFF${lines.join('\r\n')}`);
+}));
+
+router.post('/products/import', can('canCreate'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  const dryRun = Boolean(req.body?.dryRun);
+  if (!rows.length) throw badRequest('No product rows provided for import.');
+  if (rows.length > 500) throw badRequest('Maximum 500 rows can be imported at once.');
+
+  const results = [];
+  let created = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const raw = rows[i] || {};
+    const rowNo = i + 2;
+    const name = String(raw.name ?? raw['Product Name'] ?? '').trim();
+    const sku = String(raw.sku ?? raw['Product Code (SKU)'] ?? raw['Product Code'] ?? '').trim();
+    const patternCode = String(raw.pattern_code ?? raw['Design No'] ?? raw['Pattern Code'] ?? '').trim() || null;
+    const mrp = Number(raw.mrp ?? raw['MRP'] ?? 0);
+    const sellingPrice = Number(raw.selling_price ?? raw['Selling Price'] ?? mrp);
+    const openingStock = Math.max(0, Math.floor(Number(raw.opening_stock ?? raw['Total Stock'] ?? raw['Opening Stock'] ?? 0) || 0));
+    const hsnCode = String(raw.hsn_code ?? raw['HSN Code'] ?? '').trim() || null;
+    const brandName = String(raw.brand_name ?? raw['Brand'] ?? '').trim() || null;
+    const categoryName = String(raw.category_name ?? raw['Category'] ?? '').trim() || null;
+    const subCategoryName = String(raw.sub_category_name ?? raw['Sub Category'] ?? '').trim() || null;
+    const isOnline = ['yes', 'true', '1'].includes(String(raw.is_online ?? raw['Is Online'] ?? '').trim().toLowerCase());
+
+    if (!name) {
+      failed += 1;
+      results.push({ row: rowNo, sku, name, status: 'error', message: 'Product Name is required.' });
+      continue;
+    }
+    if (!Number.isFinite(mrp) || mrp < 0) {
+      failed += 1;
+      results.push({ row: rowNo, sku, name, status: 'error', message: 'Invalid MRP value.' });
+      continue;
+    }
+    if (sku) {
+      const existing = await crm.crmProduct.findFirst({ where: { sku }, select: { id: true, name: true } });
+      if (existing) {
+        skipped += 1;
+        results.push({ row: rowNo, sku, name, status: 'duplicate', message: `SKU already exists (${existing.name}).` });
+        continue;
+      }
+    }
+    if (dryRun) {
+      created += 1;
+      results.push({ row: rowNo, sku, name, status: 'valid', message: 'Ready to import.' });
+      continue;
+    }
+    try {
+      const autoItemCode = await allocateNextItemCode();
+      const finalSku = sku || documentNumber('SKU');
+      await createProduct({
+        product: {
+          name,
+          sku: finalSku,
+          item_code: autoItemCode,
+          pattern_code: patternCode,
+          brand_name: brandName,
+          category_name: categoryName,
+          sub_category_name: subCategoryName,
+          hsn_code: hsnCode,
+          mrp,
+          selling_price: Number.isFinite(sellingPrice) && sellingPrice >= 0 ? sellingPrice : mrp,
+          is_woocommerce: isOnline,
+          opening_stock: openingStock,
+        },
+        variants: [{
+          item_code: `${autoItemCode}-STD`,
+          barcode: `${autoItemCode}-STD`,
+          size_name: 'Free',
+          color_name: 'Default',
+          mrp,
+          selling_price: Number.isFinite(sellingPrice) && sellingPrice >= 0 ? sellingPrice : mrp,
+          stock: openingStock,
+        }],
+        branchId: req.crmUser.branchId,
+        actor: req.crmUser.name,
+      });
+      created += 1;
+      results.push({ row: rowNo, sku: finalSku, name, item_code: autoItemCode, status: 'created', message: 'Imported successfully.' });
+    } catch (err) {
+      failed += 1;
+      results.push({ row: rowNo, sku, name, status: 'error', message: err?.message || 'Failed to import row.' });
+    }
+  }
+
+  if (!dryRun && created > 0) {
+    await recordCrmAudit({
+      req,
+      action: 'IMPORT',
+      module: 'Products',
+      entityType: 'CrmProduct',
+      description: `Imported ${created} product(s) from Excel/CSV (${skipped} skipped, ${failed} failed)`,
+    });
+  }
+  return res.json({
+    success: true,
+    dryRun,
+    summary: { total: rows.length, created, skipped, failed },
+    results,
+  });
+}));
+
+router.post('/products/import-design-no', can('canEdit'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  const rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+  const dryRun = Boolean(req.body?.dryRun);
+  if (!rows.length) throw badRequest('No rows provided for DesignNo import.');
+  if (rows.length > 1000) throw badRequest('Maximum 1000 rows can be updated at once.');
+
+  const results = [];
+  let updated = 0;
+  let failed = 0;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const raw = rows[i] || {};
+    const rowNo = i + 2;
+    const itemCode = String(raw.item_code ?? raw['Item Code'] ?? '').trim();
+    const sku = String(raw.sku ?? raw['Product Code (SKU)'] ?? raw['SKU'] ?? '').trim();
+    const designNo = String(raw.design_no ?? raw.pattern_code ?? raw['Design No'] ?? raw['Pattern Code'] ?? '').trim();
+    if (!designNo || (!itemCode && !sku)) {
+      failed += 1;
+      results.push({ row: rowNo, item_code: itemCode, sku, design_no: designNo, status: 'error', message: 'Item Code (or SKU) and Design No are required.' });
+      continue;
+    }
+    const product = await crm.crmProduct.findFirst({
+      where: {
+        OR: [
+          ...(itemCode ? [{ item_code: { equals: itemCode, mode: 'insensitive' } }] : []),
+          ...(sku ? [{ sku: { equals: sku, mode: 'insensitive' } }] : []),
+        ],
+      },
+      select: { id: true, name: true, item_code: true, pattern_code: true },
+    });
+    if (!product) {
+      failed += 1;
+      results.push({ row: rowNo, item_code: itemCode, sku, design_no: designNo, status: 'error', message: 'Product not found.' });
+      continue;
+    }
+    if (!dryRun) {
+      await crm.crmProduct.update({ where: { id: product.id }, data: { pattern_code: designNo } });
+    }
+    updated += 1;
+    results.push({ row: rowNo, item_code: product.item_code || itemCode, sku, design_no: designNo, status: dryRun ? 'valid' : 'updated', message: dryRun ? `Will update ${product.name}` : `Updated ${product.name}` });
+  }
+
+  if (!dryRun && updated > 0) {
+    await recordCrmAudit({
+      req,
+      action: 'IMPORT',
+      module: 'Products',
+      entityType: 'CrmProduct',
+      description: `Updated Design No for ${updated} product(s) (${failed} failed)`,
+    });
+  }
+  return res.json({
+    success: true,
+    dryRun,
+    summary: { total: rows.length, updated, failed },
+    results,
+  });
+}));
+
 router.get('/products', can('canView'), handle(async (req, res) => {
   await ensureProductMasterSchema();
-  return res.json(await listItems(crm.crmProduct, req.query, {
-    where: searchIn(req.query.search, 'name', 'sku', 'barcode', 'item_code', 'pattern_code'),
-  }));
+  const where = buildProductWhere(req.query);
+  const sortKey = SORTABLE_PRODUCT_FIELDS[req.query.sortBy] || 'id';
+  const sortOrder = String(req.query.sortOrder || 'desc').toLowerCase() === 'asc' ? 'asc' : 'desc';
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(1000, Math.max(1, Number(req.query.limit) || 25));
+  const skip = (page - 1) * limit;
+
+  const [rows, total, countsRes] = await Promise.all([
+    crm.crmProduct.findMany({ where, orderBy: { [sortKey]: sortOrder }, skip, take: limit }),
+    crm.crmProduct.count({ where }),
+    crmPool.query(`
+      SELECT
+        COUNT(*)::int AS total_products,
+        COUNT(*) FILTER (WHERE COALESCE("total_stock", 0) > 0)::int AS in_stock_products,
+        COALESCE(SUM(COALESCE("total_stock", 0)), 0)::int AS all_stock,
+        COALESCE(SUM(CASE WHEN COALESCE("total_stock", 0) > 0 THEN "total_stock" ELSE 0 END), 0)::int AS current_stock
+      FROM "CrmProduct"
+    `),
+  ]);
+
+  const enriched = await enrichProducts(rows, req.crmUser.branchId);
+  const countsRow = countsRes.rows[0] || {};
+  return res.json({
+    items: enriched,
+    total,
+    page,
+    limit,
+    pageSize: limit,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+    counts: {
+      totalProducts: countsRow.total_products || 0,
+      inStockProducts: countsRow.in_stock_products || 0,
+      allStock: countsRow.all_stock || 0,
+      currentStock: countsRow.current_stock || 0,
+    },
+  });
 }));
 
 router.get('/products/:id', can('canView'), handle(async (req, res) => {
@@ -292,13 +656,21 @@ router.post('/products', can('canCreate'), handle(async (req, res) => {
     actor: req.crmUser.name,
   });
 
-  // Persist variant extra columns (online_size, image_url)
+  // Persist variant extra columns (online_size, image_url, pricing breakdown)
   for (const vInput of variants) {
     const match = product.variants.find((pv) => pv.item_code === vInput.item_code);
-    if (match && (vInput.online_size || vInput.image_url)) {
+    if (match) {
       await crm.crmVariant.update({
         where: { id: match.id },
-        data: { online_size: vInput.online_size || null, image_url: vInput.image_url || null },
+        data: {
+          online_size: vInput.online_size || null,
+          image_url: vInput.image_url || null,
+          landing_cost: vInput.landing_cost ?? 0,
+          discount_percent: vInput.discount_percent ?? 0,
+          selling_margin: vInput.selling_margin ?? 0,
+          online_price: vInput.online_price ?? vInput.selling_price ?? 0,
+          min_qty: vInput.min_qty ?? 1,
+        },
       });
     }
   }
@@ -351,6 +723,11 @@ router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
               mrp: v.mrp,
               selling_price: v.selling_price,
               purchase_price: v.purchase_price,
+              landing_cost: v.landing_cost ?? 0,
+              discount_percent: v.discount_percent ?? 0,
+              selling_margin: v.selling_margin ?? 0,
+              online_price: v.online_price ?? v.selling_price ?? 0,
+              min_qty: v.min_qty ?? 1,
             },
           });
           const existingVar = current.variants.find((cv) => cv.id === v.id);
@@ -373,6 +750,11 @@ router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
               mrp: v.mrp,
               selling_price: v.selling_price,
               purchase_price: v.purchase_price,
+              landing_cost: v.landing_cost ?? 0,
+              discount_percent: v.discount_percent ?? 0,
+              selling_margin: v.selling_margin ?? 0,
+              online_price: v.online_price ?? v.selling_price ?? 0,
+              min_qty: v.min_qty ?? 1,
               tax_rate: product.tax_rate,
               commission_percent: product.commission_percent,
               branch_name: branch?.name,
@@ -456,6 +838,134 @@ router.delete('/products/:id', can('canDelete'), handle(async (req, res) => {
   ]);
   await audit(req, 'DELETE', product, `Deleted CRM product ${product.name} (${product.sku})`);
   return res.json({ ok: true });
+}));
+
+// Individual variant CRUD on a product
+router.post('/products/:id/variants', can('canEdit'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  const product = await getProduct(id(req));
+  const [payload] = buildVariantPayloads([req.body || {}], {
+    sku: product.sku,
+    itemCode: product.item_code || product.sku,
+    basePrice: product.selling_price,
+    baseMrp: product.mrp,
+    basePurchase: product.purchase_price,
+    baseStock: 0,
+  });
+  const branch = await stock.resolveBranch(crm, req.crmUser.branchId);
+  const created = await crmTransaction(async (tx) => {
+    await assertCodesFree(tx, [{ item_code: payload.item_code, barcode: payload.barcode }]);
+    const row = await tx.crmVariant.create({
+      data: {
+        product_id: product.id,
+        product_name: product.name,
+        item_code: payload.item_code,
+        barcode: payload.barcode,
+        size_name: payload.size_name,
+        online_size: payload.online_size,
+        color_name: payload.color_name,
+        image_url: payload.image_url,
+        mrp: payload.mrp,
+        selling_price: payload.selling_price,
+        purchase_price: payload.purchase_price,
+        landing_cost: payload.landing_cost ?? 0,
+        discount_percent: payload.discount_percent ?? 0,
+        selling_margin: payload.selling_margin ?? 0,
+        online_price: payload.online_price ?? payload.selling_price ?? 0,
+        min_qty: payload.min_qty ?? 1,
+        tax_rate: product.tax_rate,
+        commission_percent: product.commission_percent,
+        branch_name: branch?.name,
+      },
+    });
+    if (branch) await stock.levelOf(tx, row.id, branch.id);
+    if (payload.stock > 0 && branch) {
+      await stock.addStock(tx, {
+        lines: [{ variantId: row.id, qty: payload.stock }],
+        branch,
+        info: { type: stock.MOVEMENT.STOCK_IN, reference: product.sku, referenceType: 'OPENING_STOCK', reason: 'Opening stock', actor: req.crmUser.name },
+      });
+    }
+    const allVars = await tx.crmVariant.findMany({ where: { product_id: product.id } });
+    await tx.crmProduct.update({
+      where: { id: product.id },
+      data: { variant_count: allVars.length, total_stock: allVars.reduce((sum, x) => sum + Number(x.stock_qty || 0), 0) },
+    });
+    return row;
+  });
+  await audit(req, 'CREATE', product, `Added variant ${created.item_code} (${created.size_name}/${created.color_name}) to ${product.name}`);
+  return res.status(201).json({ success: true, variant: created });
+}));
+
+router.put('/products/:id/variants/:variantId', can('canEdit'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  const product = await getProduct(id(req));
+  const variantId = idOf(req.params.variantId);
+  const existing = product.variants.find((v) => v.id === variantId);
+  if (!existing) throw notFound('Variant not found for this product.');
+  const [payload] = buildVariantPayloads([{ ...existing, ...req.body, id: variantId }], {
+    sku: product.sku,
+    itemCode: product.item_code || product.sku,
+    basePrice: product.selling_price,
+    baseMrp: product.mrp,
+    basePurchase: product.purchase_price,
+    baseStock: existing.stock_qty,
+  });
+  const updated = await crmTransaction(async (tx) => {
+    await assertCodesFree(tx, [{ id: variantId, item_code: payload.item_code, barcode: payload.barcode }]);
+    const row = await tx.crmVariant.update({
+      where: { id: variantId },
+      data: {
+        item_code: payload.item_code,
+        barcode: payload.barcode,
+        size_name: payload.size_name,
+        online_size: payload.online_size,
+        color_name: payload.color_name,
+        image_url: payload.image_url,
+        mrp: payload.mrp,
+        selling_price: payload.selling_price,
+        purchase_price: payload.purchase_price,
+        landing_cost: payload.landing_cost ?? 0,
+        discount_percent: payload.discount_percent ?? 0,
+        selling_margin: payload.selling_margin ?? 0,
+        online_price: payload.online_price ?? payload.selling_price ?? 0,
+        min_qty: payload.min_qty ?? 1,
+      },
+    });
+    if (req.body.stock !== undefined || req.body.stock_qty !== undefined) {
+      await setVariantStock(tx, existing, payload.stock, req.crmUser.name);
+    }
+    return row;
+  });
+  await audit(req, 'UPDATE', product, `Updated variant ${updated.item_code} on ${product.name}`);
+  return res.json({ success: true, variant: updated });
+}));
+
+router.delete('/products/:id/variants/:variantId', can('canDelete'), handle(async (req, res) => {
+  await ensureProductMasterSchema();
+  const product = await getProduct(id(req));
+  const variantId = idOf(req.params.variantId);
+  const existing = product.variants.find((v) => v.id === variantId);
+  if (!existing) throw notFound('Variant not found for this product.');
+  const { rows: [{ used }] } = await crmPool.query(
+    `SELECT EXISTS (SELECT 1 FROM "CrmStockMovement" WHERE variant_id = $1 AND reference_type IS DISTINCT FROM 'OPENING_STOCK')
+         OR EXISTS (SELECT 1 FROM "CrmInvoice", jsonb_array_elements(CASE WHEN jsonb_typeof(items) = 'array' THEN items ELSE '[]' END) e WHERE e->>'variant_id' = $2)
+         OR EXISTS (SELECT 1 FROM "OnlineOrder", jsonb_array_elements(CASE WHEN jsonb_typeof(items) = 'array' THEN items ELSE '[]' END) e WHERE e->>'variant_id' = $2) AS used`,
+    [variantId, String(variantId)]
+  );
+  if (used) throw conflict(`Variant ${existing.item_code} has sales or stock history and cannot be deleted.`);
+  await crmTransaction(async (tx) => {
+    await tx.crmStockMovement.deleteMany({ where: { variant_id: variantId } });
+    await tx.crmInventoryLevel.deleteMany({ where: { variant_id: variantId } });
+    await tx.crmVariant.delete({ where: { id: variantId } });
+    const allVars = await tx.crmVariant.findMany({ where: { product_id: product.id } });
+    await tx.crmProduct.update({
+      where: { id: product.id },
+      data: { variant_count: allVars.length, total_stock: allVars.reduce((sum, x) => sum + Number(x.stock_qty || 0), 0) },
+    });
+  });
+  await audit(req, 'DELETE', product, `Deleted variant ${existing.item_code} from ${product.name}`);
+  return res.json({ success: true });
 }));
 
 // Variants and barcodes -----------------------------------------------------------------------
