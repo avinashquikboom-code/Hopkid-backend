@@ -143,17 +143,25 @@ const RETURN_SORT_MAP = {
   net_profit: 'net_profit',
 };
 
+const parseBrandIds = (raw) => {
+  if (!raw) return [];
+  return String(raw)
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
+};
+
 const buildReturnFilters = (query = {}) => {
   const from = dayOf(query.startDate || query.fromDate, '2000-01-01');
   const to = dayOf(query.endDate || query.toDate, todayIso());
   const branchId = Number(query.branchId) > 0 ? Number(query.branchId) : null;
-  const brandId = Number(query.brandId) > 0 ? Number(query.brandId) : null;
+  const brandIds = parseBrandIds(query.brandId ?? query.brandIds);
   const search = String(query.search || '').trim();
   const params = [branchId, from, to];
   const clauses = [];
-  if (brandId) {
-    params.push(brandId);
-    clauses.push(`brand_id = $${params.length}`);
+  if (brandIds.length > 0) {
+    params.push(brandIds);
+    clauses.push(`brand_id = ANY($${params.length}::int[])`);
   }
   if (search) {
     params.push(`%${search}%`);
@@ -252,13 +260,13 @@ const buildBrandSummaryFilters = (query = {}) => {
   const from = dayOf(query.startDate || query.fromDate, '2000-01-01');
   const to = dayOf(query.endDate || query.toDate, todayIso());
   const branchId = Number(query.branchId) > 0 ? Number(query.branchId) : null;
-  const brandId = Number(query.brandId) > 0 ? Number(query.brandId) : null;
+  const brandIds = parseBrandIds(query.brandId ?? query.brandIds);
   const search = String(query.search || '').trim();
   const params = [branchId, from, to];
   const clauses = [];
-  if (brandId) {
-    params.push(brandId);
-    clauses.push(`brand_id = $${params.length}`);
+  if (brandIds.length > 0) {
+    params.push(brandIds);
+    clauses.push(`brand_id = ANY($${params.length}::int[])`);
   }
   if (search) {
     params.push(`%${search}%`);
