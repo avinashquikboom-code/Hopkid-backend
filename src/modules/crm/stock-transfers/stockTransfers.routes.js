@@ -45,6 +45,54 @@ const routes = {
   async listMovements(req, res) {
     return res.json(await listItems(crm.crmStockMovement, req.query, { where: searchIn(req.query.search, 'product_name', 'item_code', 'reference'), map: toMovement, defaultLimit: 200 }));
   },
+  async getTransfer(req, res) {
+    const id = idOf(req.params.id);
+    const transfer = await crm.crmStockTransfer.findUnique({ where: { id } });
+    if (!transfer) throw notFound('Stock transfer not found.');
+    const rawItems = Array.isArray(transfer.items) ? transfer.items : [];
+    const variantIds = rawItems.map((i) => Number(i.variant_id)).filter((n) => n > 0);
+    const variants = variantIds.length
+      ? await crm.crmVariant.findMany({ where: { id: { in: variantIds } }, include: { product: { select: { pattern_code: true } } } })
+      : [];
+    const vMap = new Map(variants.map((v) => [v.id, v]));
+    const items = rawItems.map((it) => {
+      const v = vMap.get(Number(it.variant_id));
+      return {
+        ...it,
+        barcode: it.barcode || v?.barcode || v?.item_code || it.item_code || '—',
+        product_name: it.product_name || v?.product_name || 'Item',
+        pattern_code: v?.product?.pattern_code || '—',
+        price: Number(it.price ?? v?.selling_price ?? v?.mrp ?? 0),
+        status: transfer.status === 'COMPLETED' ? 'RECEIVED' : transfer.status === 'REJECTED' ? 'REJECTED' : 'PENDING',
+        received_on: transfer.status === 'COMPLETED' ? (transfer.updatedAt || transfer.createdAt) : null,
+      };
+    });
+    return res.json({ item: toTransfer(transfer), items });
+  },
+  async getRequest(req, res) {
+    const id = idOf(req.params.id);
+    const request = await crm.crmStockRequest.findUnique({ where: { id } });
+    if (!request) throw notFound('Stock request not found.');
+    return res.json({ item: toRequest(request) });
+  },
+  async cancelRequest(req, res) {
+    const id = idOf(req.params.id);
+    const request = await crmTransaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "CrmStockRequest" WHERE id = ${id} FOR UPDATE`;
+      const current = await tx.crmStockRequest.findUnique({ where: { id } });
+      if (!current) throw notFound('Stock request not found.');
+      if (current.status !== 'PENDING') throw conflict(`Only pending requests can be cancelled (current: ${current.status}).`);
+      return tx.crmStockRequest.update({
+        where: { id },
+        data: { status: 'REJECTED', decided_by: req.crmUser.name, decided_at: new Date() },
+      });
+    });
+    await recordCrmAudit({
+      req, action: 'UPDATE', module: 'Stock Transfer', entityType: 'CrmStockRequest', entityId: id,
+      description: `Cancelled stock request ${request.request_no}`,
+    });
+    return res.json({ item: toRequest(request) });
+  },
   async listRequests(req, res) {
     return res.json(await listItems(crm.crmStockRequest, req.query, { map: toRequest }));
   },
@@ -102,10 +150,13 @@ const add = (paths, method, permission, handler) => paths.forEach((path) => rout
 const TRANSFERS = ['/stock-transfers', '/stock-transfer/transfers'];
 const REQUESTS = ['/stock-requests', '/stock-transfer/requests'];
 add(TRANSFERS, 'get', 'canView', routes.listTransfers);
+add(TRANSFERS.map((p) => `${p}/:id`), 'get', 'canView', routes.getTransfer);
 add(TRANSFERS, 'post', 'canCreate', routes.createTransfer);
 add(['/stock-movements', '/stock-transfer/movements'], 'get', 'canView', routes.listMovements);
 add(REQUESTS, 'get', 'canView', routes.listRequests);
+add(REQUESTS.map((p) => `${p}/:id`), 'get', 'canView', routes.getRequest);
 add(REQUESTS, 'post', 'canCreate', routes.createRequest);
 add(REQUESTS.map((path) => `${path}/:id/decision`), 'post', 'canEdit', routes.decideRequest);
+add(REQUESTS.map((path) => `${path}/:id/cancel`), 'post', 'canEdit', routes.cancelRequest);
 
 module.exports = router;
