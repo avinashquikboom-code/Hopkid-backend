@@ -6,7 +6,7 @@ const { f, parseFields } = require('../../../common/validators/fields');
 const { resolveBranch } = require('../../inventory/stock.service');
 const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 
-const DENOMINATIONS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+const DENOMINATIONS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 2000];
 const toPaise = (value) => Math.round((Number(value) || 0) * 100);
 const fromPaise = (paise) => Math.round(paise) / 100;
 const PAY_LATER_MODES = ['CREDIT', 'PAY_LATER', 'PAY LATER'];
@@ -77,21 +77,52 @@ async function salesOf(ids) {
 
 async function present(registers) {
   const sales = await salesOf(registers.map((r) => r.id));
-  return registers.map((r) => ({
-    ...r,
-    register_no: `REG-${String(r.id).padStart(4, '0')}`,
-    cash_sales: sales.get(r.id)?.CASH || 0,
-    upi_sales: sales.get(r.id)?.UPI || 0,
-    card_sales: sales.get(r.id)?.CARD || 0,
-    cash_difference: r.actual_cash === null ? null : money(r.actual_cash - r.expected_cash),
-  }));
+  return registers.map((r) => {
+    const s = sales.get(r.id) || {};
+    const totalSales = money(Object.values(s).reduce((sum, v) => sum + (Number(v) || 0), 0));
+    return {
+      ...r,
+      register_no: `REG-${String(r.id).padStart(4, '0')}`,
+      cash_sales: s.CASH || 0,
+      upi_sales: s.UPI || 0,
+      card_sales: s.CARD || 0,
+      total_sales: totalSales,
+      cash_difference: r.actual_cash === null ? null : money(r.actual_cash - r.expected_cash),
+    };
+  });
 }
 
 async function list(query = {}, take = 50, user = null) {
   const unrestricted = !user || isUnrestrictedAdmin(user);
   const branchId = !unrestricted && user?.branchId ? Number(user.branchId) : Number(query.branchId) || null;
-  const where = branchId > 0 ? { OR: [{ branch_id: branchId }, { branch_id: null }] } : {};
-  return present(await crm.crmPosRegister.findMany({ where, orderBy: { id: 'desc' }, take }));
+  const and = [];
+  if (branchId > 0) and.push({ OR: [{ branch_id: branchId }, { branch_id: null }] });
+  const status = String(query.status || '').trim().toUpperCase();
+  if (status && status !== 'ALL') and.push({ status });
+  const search = String(query.search || '').trim();
+  if (search) {
+    and.push({
+      OR: [
+        { register_name: { contains: search, mode: 'insensitive' } },
+        { branch_name: { contains: search, mode: 'insensitive' } },
+        { opened_by: { contains: search, mode: 'insensitive' } },
+        { closed_by: { contains: search, mode: 'insensitive' } },
+      ],
+    });
+  }
+  const cashier = String(query.cashier || '').trim();
+  if (cashier && cashier !== 'ALL') and.push({ opened_by: { contains: cashier, mode: 'insensitive' } });
+  if (query.startDate) {
+    const d = new Date(String(query.startDate));
+    if (!Number.isNaN(d.getTime())) and.push({ opened_at: { gte: d } });
+  }
+  if (query.endDate) {
+    const d = new Date(`${String(query.endDate)}T23:59:59.999Z`);
+    if (!Number.isNaN(d.getTime())) and.push({ opened_at: { lte: d } });
+  }
+  const where = and.length > 0 ? { AND: and } : {};
+  const limit = Math.min(200, Math.max(1, Number(query.limit) || take));
+  return present(await crm.crmPosRegister.findMany({ where, orderBy: { id: 'desc' }, take: limit }));
 }
 
 async function findOpen(branchId) {
