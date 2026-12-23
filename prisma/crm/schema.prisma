@@ -50,30 +50,55 @@ model CrmBarcodeScan {
 }
 
 model CrmBranch {
-  id           Int                 @id @default(autoincrement())
-  code         String              @unique
-  name         String
-  type         String              @default("Retail Store")
-  phone        String?
-  email        String?
-  address      String?
-  city         String?
-  state        String?
-  gstin        String?
-  is_default   Int                 @default(0)
-  active              Int                 @default(1)
-  pos_login_enabled   Boolean             @default(false)
-  pos_password_hash   String?
-  pos_last_login_at   DateTime?
-  pos_failed_attempts Int                 @default(0)
-  pos_locked_until    DateTime?
-  createdAt           DateTime            @default(now())
-  updatedAt    DateTime            @updatedAt
-  employees    CrmEmployee[]
-  users        CrmUser[]
-  onlineOrders OnlineOrder[]
-  manager_name String?
-  inventory    CrmInventoryLevel[]
+  id                    Int                 @id @default(autoincrement())
+  code                  String              @unique
+  name                  String
+  type                  String              @default("Local Branch")
+  company_name          String?
+  phone                 String?
+  email                 String?
+  contact_person_name   String?
+  contact_person_mobile String?
+  contact_person_email  String?
+  address               String?
+  country               String?             @default("India")
+  city                  String?
+  state                 String?
+  state_code            String?
+  pincode               String?
+  gstin                 String?
+  pan_number            String?
+  logo_url              String?
+  latitude              String?
+  longitude             String?
+  bill_prefix           String?
+  credit_note_prefix    String?
+  exchange_prefix       String?
+  google_review_link    String?
+  stock_tally_barcode   Boolean             @default(false)
+  scan_barcode          Boolean             @default(false)
+  is_default            Int                 @default(0)
+  active                Int                 @default(1)
+  pos_login_enabled     Boolean             @default(false)
+  pos_password_hash     String?
+  pos_last_login_at     DateTime?
+  pos_failed_attempts   Int                 @default(0)
+  pos_locked_until      DateTime?
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+  employees             CrmEmployee[]
+  users                 CrmUser[]
+  onlineOrders          OnlineOrder[]
+  manager_name          String?
+  inventory             CrmInventoryLevel[]
+}
+
+model CrmCompany {
+  id        Int      @id @default(autoincrement())
+  name      String   @unique
+  code      String?  @unique
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
 }
 
 model CrmCashControlLog {

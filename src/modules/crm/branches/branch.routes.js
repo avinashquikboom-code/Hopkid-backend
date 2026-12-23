@@ -1,35 +1,33 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { crmPool } = require('../../../database');
+const { singleImage } = require('../../../common/http/upload');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const controller = require('./branch.controller');
-
-let posColsReady = false;
-const ensurePosCols = async () => {
-  if (posColsReady) return;
-  await crmPool.query(`
-    ALTER TABLE "CrmBranch"
-      ADD COLUMN IF NOT EXISTS pos_login_enabled boolean NOT NULL DEFAULT false,
-      ADD COLUMN IF NOT EXISTS pos_password_hash text,
-      ADD COLUMN IF NOT EXISTS pos_last_login_at timestamp(3) without time zone,
-      ADD COLUMN IF NOT EXISTS pos_failed_attempts integer NOT NULL DEFAULT 0,
-      ADD COLUMN IF NOT EXISTS pos_locked_until timestamp(3) without time zone;
-  `);
-  posColsReady = true;
-};
+const { ensureBranchMasterSchema } = require('./branch.repository');
 
 const router = express.Router();
 router.use(authenticateCrm);
 
-router.get('/', requireCrmPermission('masters', 'canView'), controller.listBranches);
+// Static / metadata routes MUST come before /:id
 router.get('/stats', requireCrmPermission('masters', 'canView'), controller.getBranchStats);
+router.get('/next-code', requireCrmPermission('masters', 'canView'), controller.getNextBranchCode);
+router.get('/companies', requireCrmPermission('masters', 'canView'), controller.listCompanies);
+router.get('/types', requireCrmPermission('masters', 'canView'), controller.listBranchTypes);
+router.get('/geo/countries', requireCrmPermission('masters', 'canView'), controller.listCountries);
+router.get('/geo/states', requireCrmPermission('masters', 'canView'), controller.listStates);
+router.get('/geo/cities', requireCrmPermission('masters', 'canView'), controller.listCities);
+router.post('/upload-logo', requireCrmPermission('masters', 'canEdit'), singleImage, controller.uploadLogo);
+
+router.get('/', requireCrmPermission('masters', 'canView'), controller.listBranches);
 router.get('/:id', requireCrmPermission('masters', 'canView'), controller.getBranchById);
 router.post('/', requireCrmPermission('masters', 'canCreate'), controller.createBranch);
 router.put('/:id', requireCrmPermission('masters', 'canEdit'), controller.updateBranch);
 router.patch('/:id/status', requireCrmPermission('masters', 'canEdit'), controller.updateBranchStatus);
+
 router.patch('/:id/pos-login', requireCrmPermission('masters', 'canEdit'), async (req, res, next) => {
   try {
-    await ensurePosCols();
+    await ensureBranchMasterSchema();
     const branchId = Number(req.params.id);
     const enabled = Boolean(req.body?.enabled);
     const password = req.body?.password ? String(req.body.password) : '';
@@ -57,8 +55,7 @@ router.patch('/:id/pos-login', requireCrmPermission('masters', 'canEdit'), async
             pos_locked_until = NULL,
             "updatedAt" = NOW()
         WHERE id = $3
-        RETURNING id, code, name, type, phone, email, address, city, state, gstin, is_default, active,
-                  pos_login_enabled, pos_last_login_at, "createdAt", "updatedAt"
+        RETURNING *
       `,
       [enabled, nextHash, branchId]
     );
@@ -75,7 +72,8 @@ router.patch('/:id/pos-login', requireCrmPermission('masters', 'canEdit'), async
       description: `${enabled ? 'Enabled' : 'Disabled'} POS Store Login for ${branch.name} (${branch.code})`,
     });
 
-    return res.json({ success: true, branch: { ...upd.rows[0], status: upd.rows[0].active === 1 ? 'ACTIVE' : 'INACTIVE' } });
+    const { pos_password_hash: _hidden, ...safe } = upd.rows[0];
+    return res.json({ success: true, branch: { ...safe, status: safe.active === 1 ? 'ACTIVE' : 'INACTIVE' } });
   } catch (err) {
     return next(err);
   }
@@ -83,7 +81,7 @@ router.patch('/:id/pos-login', requireCrmPermission('masters', 'canEdit'), async
 
 router.post('/:id/reset-pos-password', requireCrmPermission('masters', 'canEdit'), async (req, res, next) => {
   try {
-    await ensurePosCols();
+    await ensureBranchMasterSchema();
     const branchId = Number(req.params.id);
     const password = String(req.body?.password || '');
     if (password.length < 6) {
