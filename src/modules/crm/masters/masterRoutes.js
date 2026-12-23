@@ -68,6 +68,29 @@ function addMasterRoutes(router, path, { collectionOf, permission, defaultLimit,
     return res.status(status).json({ item: flatten(row) });
   });
 
+  router.get(`${path}/export`, can('canView'), handle(async (req, res) => {
+    const col = collectionOf(req);
+    const where = { collection: col, ...searchIn(req.query.search, 'name', 'code') };
+    if (['0', '1'].includes(req.query.active)) where.active = Number(req.query.active);
+    const rows = await crm.crmMasterRecord.findMany({ where, orderBy: { name: 'asc' } });
+    const csvCell = (val) => {
+      const s = val === null || val === undefined ? '' : String(val);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = ['ID', 'Code', 'Name', 'Is Active', 'Created At'];
+    const lines = [header.map(csvCell).join(',')];
+    for (const r of rows) {
+      lines.push([r.id, r.code || '', r.name, r.active === 1 ? 'Yes' : 'No', r.createdAt ? new Date(r.createdAt).toLocaleDateString('en-IN') : ''].map(csvCell).join(','));
+    }
+    await recordCrmAudit({
+      req, action: 'EXPORT', module: `Masters:${col}`, entityType: 'CrmMasterRecord',
+      description: `Exported ${rows.length} ${col} record(s) to Excel/CSV`,
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="hopkid-${col}-${new Date().toISOString().slice(0, 10)}.csv"`);
+    return res.send(`\uFEFF${lines.join('\r\n')}`);
+  }));
+
   router.get(path || '/', can('canView'), handle(async (req, res) => {
     const where = { collection: collectionOf(req), ...searchIn(req.query.search, 'name', 'code') };
     if (['0', '1'].includes(req.query.active)) where.active = Number(req.query.active);

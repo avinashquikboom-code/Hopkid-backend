@@ -4,6 +4,7 @@ const { authenticateCrm } = require('../middleware/crmAuth');
 const branchesRoutes = require('../branches/branch.routes');
 const categoriesRoutes = require('./categories.routes');
 const subCategoriesRoutes = require('./subCategories.routes');
+const banksRoutes = require('./banks.routes');
 const { addMasterRoutes } = require('./masterRoutes');
 
 /** Business documents that share the table. They are written by their own screens only. */
@@ -14,6 +15,7 @@ router.use(authenticateCrm);
 router.use('/branches', branchesRoutes);
 router.use('/categories', categoriesRoutes);
 router.use('/sub-categories', subCategoriesRoutes);
+router.use('/banks', banksRoutes);
 addMasterRoutes(router, '/:collection', {
   permission: 'masters',
   defaultLimit: 20,
