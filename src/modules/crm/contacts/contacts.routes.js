@@ -37,7 +37,13 @@ async function ensureSupplierExtraColumns() {
       ADD COLUMN IF NOT EXISTS contact_person_email text,
       ADD COLUMN IF NOT EXISTS country text,
       ADD COLUMN IF NOT EXISTS state text,
-      ADD COLUMN IF NOT EXISTS state_code text;
+      ADD COLUMN IF NOT EXISTS state_code text,
+      ADD COLUMN IF NOT EXISTS district text,
+      ADD COLUMN IF NOT EXISTS pincode text,
+      ADD COLUMN IF NOT EXISTS trade_name text,
+      ADD COLUMN IF NOT EXISTS gst_business_type text,
+      ADD COLUMN IF NOT EXISTS gst_registration_status text,
+      ADD COLUMN IF NOT EXISTS gst_registration_date text;
   `);
   supplierColsReady = true;
 }
@@ -51,6 +57,12 @@ const SUPPLIER_EXTRA_KEYS = [
   'country',
   'state',
   'state_code',
+  'district',
+  'pincode',
+  'trade_name',
+  'gst_business_type',
+  'gst_registration_status',
+  'gst_registration_date',
 ];
 
 async function fetchSupplierExtrasMap(ids) {
