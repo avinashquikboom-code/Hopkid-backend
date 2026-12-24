@@ -133,29 +133,30 @@ const REPORTS = {
 
   // ---- PURCHASE (5) ----
   'purchase-summary': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS supplier,
-           p.branch_name AS branch, ${rupees('p.total_amount')} AS total_purchase,
+           COALESCE(pb.name, 'Main Branch') AS branch, ${rupees('p.total_amount')} AS total_purchase,
            ${rupees('p.paid_amount')} AS paid_amount, ${rupees('p.due_amount')} AS credit_amount,
            p.payment_status AS status
-    FROM "CrmPurchase" p WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
+    FROM "CrmPurchase" p LEFT JOIN "CrmBranch" pb ON pb.id = p.branch_id
+    WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
 
   'purchase-register': `SELECT p.bill_no AS invoice_no, p.supplier_name AS supplier, p.purchase_date AS date,
            e->>'product_name' AS product, e->>'item_code' AS item_code,
-           COALESCE((e->>'qty')::float, 0) AS qty,
-           ${rupees("COALESCE((e->>'unit_cost')::float, 0)")} AS purchase_price,
-           ${rupees("COALESCE((e->>'discount_amount')::float, 0)")} AS discount,
-           ${rupees("COALESCE((e->>'tax_amount')::float, 0)")} AS tax,
-           ${rupees("COALESCE((e->>'net_amount')::float, (e->>'qty')::float * (e->>'unit_cost')::float, 0)")} AS total_amount,
-           p.branch_name AS branch, p.payment_status AS payment_status
-    FROM "CrmPurchase" p CROSS JOIN LATERAL ${items('p.items')} e
+           COALESCE(NULLIF(e->>'qty', '')::float, 0) AS qty,
+           ${rupees("COALESCE(NULLIF(e->>'unit_cost', '')::float, 0)")} AS purchase_price,
+           ${rupees("COALESCE(NULLIF(e->>'discount_amount', '')::float, 0)")} AS discount,
+           ${rupees("COALESCE(NULLIF(e->>'tax_amount', '')::float, 0)")} AS tax,
+           ${rupees("COALESCE(NULLIF(e->>'net_amount', '')::float, COALESCE(NULLIF(e->>'qty', '')::float, 0) * COALESCE(NULLIF(e->>'unit_cost', '')::float, 0), 0)")} AS total_amount,
+           COALESCE(pb.name, 'Main Branch') AS branch, p.payment_status AS payment_status
+    FROM "CrmPurchase" p LEFT JOIN "CrmBranch" pb ON pb.id = p.branch_id CROSS JOIN LATERAL ${items('p.items')} e
     WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
 
   'purchase-detailed-summary': `SELECT p.bill_no AS invoice_no, p.purchase_date AS date, p.supplier_name AS supplier,
-           p.branch_name AS branch, e->>'item_code' AS item_code, e->>'product_name' AS product,
-           COALESCE((e->>'qty')::float, 0) AS qty,
-           ${rupees("COALESCE((e->>'unit_cost')::float, 0)")} AS unit_cost,
-           ${rupees("COALESCE((e->>'net_amount')::float, (e->>'qty')::float * (e->>'unit_cost')::float, 0)")} AS line_total,
+           COALESCE(pb.name, 'Main Branch') AS branch, e->>'item_code' AS item_code, e->>'product_name' AS product,
+           COALESCE(NULLIF(e->>'qty', '')::float, 0) AS qty,
+           ${rupees("COALESCE(NULLIF(e->>'unit_cost', '')::float, 0)")} AS unit_cost,
+           ${rupees("COALESCE(NULLIF(e->>'net_amount', '')::float, COALESCE(NULLIF(e->>'qty', '')::float, 0) * COALESCE(NULLIF(e->>'unit_cost', '')::float, 0), 0)")} AS line_total,
            ${rupees('p.total_amount')} AS invoice_total, p.payment_status AS status
-    FROM "CrmPurchase" p CROSS JOIN LATERAL ${items('p.items')} e
+    FROM "CrmPurchase" p LEFT JOIN "CrmBranch" pb ON pb.id = p.branch_id CROSS JOIN LATERAL ${items('p.items')} e
     WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
 
   'purchase-return-summary': `SELECT r.code AS return_no, COALESCE(r.data->>'return_date', ${INDIA_DAY('r."createdAt"')}) AS return_date,
@@ -280,10 +281,11 @@ const REPORTS = {
            payment_status AS status, 'SYNCED_LOCAL' AS sync_status
     FROM bills ORDER BY invoice_date DESC, invoice_no DESC`,
 
-  'vasy-purchases': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS party, p.branch_name AS branch,
+  'vasy-purchases': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS party, COALESCE(pb.name, 'Main Branch') AS branch,
            ${rupees('p.total_amount')} AS total_amount, ${rupees('p.paid_amount')} AS paid_amount,
            ${rupees('p.due_amount')} AS due_amount, p.payment_status AS status, 'SYNCED_LOCAL' AS sync_status
-    FROM "CrmPurchase" p WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
+    FROM "CrmPurchase" p LEFT JOIN "CrmBranch" pb ON pb.id = p.branch_id
+    WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')} ORDER BY p.id DESC`,
 
   'vasy-gst-summary': `WITH ${BILLS}, ${LINES}, taxed AS (SELECT tax_rate, net, net / (1 + tax_rate / 100) AS taxable FROM lines)
     SELECT tax_rate AS gst_percent, ${rupees('SUM(taxable)')} AS taxable_value, ${rupees('SUM(net - taxable) / 2')} AS cgst,
