@@ -151,21 +151,37 @@ const syncImages = async (productId, rawImages) => {
   const images = sanitizeImages(rawImages);
   if (!Array.isArray(rawImages)) return;
   try {
-    await crm.productImage.deleteMany({ where: { productId } });
+    await crm.productImage.deleteMany({ where: { product_id: productId } });
     if (images.length > 0) {
       const hasPrimary = images.some((img) => img.isPrimary);
       await crm.productImage.createMany({
         data: images.map((img, idx) => ({
-          productId,
+          product_id: productId,
           url: img.url,
           position: idx,
-          isPrimary: hasPrimary ? img.isPrimary : idx === 0,
+          is_primary: hasPrimary ? img.isPrimary : idx === 0,
         })),
       });
     }
-  } catch {
-    // Image sync failure should not corrupt the saved product record
+  } catch (err) {
+    console.warn(`[syncImages] Failed to sync images for product ${productId}:`, err?.message || err);
   }
+};
+
+/**
+ * Persists extended variant columns added via ALTER TABLE in productCodes.service.js
+ * without triggering PrismaClientValidationError when they are absent from the generated client.
+ */
+const persistVariantExtras = async (db, variantId, v) => {
+  await db.$executeRaw`
+    UPDATE "CrmVariant"
+    SET "landing_cost" = ${Number(v.landing_cost ?? 0)},
+        "discount_percent" = ${Number(v.discount_percent ?? 0)},
+        "selling_margin" = ${Number(v.selling_margin ?? 0)},
+        "online_price" = ${Number(v.online_price ?? v.selling_price ?? 0)},
+        "min_qty" = ${Math.max(1, Math.floor(Number(v.min_qty ?? 1)))}
+    WHERE "id" = ${Number(variantId)}
+  `;
 };
 
 const buildVariantPayloads = (rawVariants, { sku, itemCode, basePrice, baseMrp, basePurchase, baseStock, defaultSize, defaultColor }) => {
@@ -647,7 +663,7 @@ router.post('/products', can('canCreate'), handle(async (req, res) => {
     actor: req.crmUser.name,
   });
 
-  // Persist variant extra columns (online_size, image_url, pricing breakdown)
+  // Persist variant extra columns (online_size, image_url via Prisma; extended pricing via SQL)
   for (const vInput of variants) {
     const match = product.variants.find((pv) => pv.item_code === vInput.item_code);
     if (match) {
@@ -656,13 +672,9 @@ router.post('/products', can('canCreate'), handle(async (req, res) => {
         data: {
           online_size: vInput.online_size || null,
           image_url: vInput.image_url || null,
-          landing_cost: vInput.landing_cost ?? 0,
-          discount_percent: vInput.discount_percent ?? 0,
-          selling_margin: vInput.selling_margin ?? 0,
-          online_price: vInput.online_price ?? vInput.selling_price ?? 0,
-          min_qty: vInput.min_qty ?? 1,
         },
       });
+      await persistVariantExtras(crm, match.id, vInput);
     }
   }
 
@@ -717,13 +729,9 @@ router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
               mrp: v.mrp,
               selling_price: v.selling_price,
               purchase_price: v.purchase_price,
-              landing_cost: v.landing_cost ?? 0,
-              discount_percent: v.discount_percent ?? 0,
-              selling_margin: v.selling_margin ?? 0,
-              online_price: v.online_price ?? v.selling_price ?? 0,
-              min_qty: v.min_qty ?? 1,
             },
           });
+          await persistVariantExtras(tx, v.id, v);
           const existingVar = current.variants.find((cv) => cv.id === v.id);
           if (existingVar && existingVar.stock_qty !== v.stock) {
             await setVariantStock(tx, existingVar, v.stock, req.crmUser.name);
@@ -750,16 +758,12 @@ router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
               mrp: v.mrp,
               selling_price: v.selling_price,
               purchase_price: v.purchase_price,
-              landing_cost: v.landing_cost ?? 0,
-              discount_percent: v.discount_percent ?? 0,
-              selling_margin: v.selling_margin ?? 0,
-              online_price: v.online_price ?? v.selling_price ?? 0,
-              min_qty: v.min_qty ?? 1,
               tax_rate: product.tax_rate,
               commission_percent: product.commission_percent,
               branch_name: branch?.name,
             },
           });
+          await persistVariantExtras(tx, created.id, v);
           if (branch) await stock.levelOf(tx, created.id, branch.id);
           if (v.stock > 0 && branch) {
             await stock.addStock(tx, {
@@ -868,16 +872,12 @@ router.post('/products/:id/variants', can('canEdit'), handle(async (req, res) =>
         mrp: payload.mrp,
         selling_price: payload.selling_price,
         purchase_price: payload.purchase_price,
-        landing_cost: payload.landing_cost ?? 0,
-        discount_percent: payload.discount_percent ?? 0,
-        selling_margin: payload.selling_margin ?? 0,
-        online_price: payload.online_price ?? payload.selling_price ?? 0,
-        min_qty: payload.min_qty ?? 1,
         tax_rate: product.tax_rate,
         commission_percent: product.commission_percent,
         branch_name: branch?.name,
       },
     });
+    await persistVariantExtras(tx, row.id, payload);
     if (branch) await stock.levelOf(tx, row.id, branch.id);
     if (payload.stock > 0 && branch) {
       await stock.addStock(tx, {
@@ -925,13 +925,9 @@ router.put('/products/:id/variants/:variantId', can('canEdit'), handle(async (re
         mrp: payload.mrp,
         selling_price: payload.selling_price,
         purchase_price: payload.purchase_price,
-        landing_cost: payload.landing_cost ?? 0,
-        discount_percent: payload.discount_percent ?? 0,
-        selling_margin: payload.selling_margin ?? 0,
-        online_price: payload.online_price ?? payload.selling_price ?? 0,
-        min_qty: payload.min_qty ?? 1,
       },
     });
+    await persistVariantExtras(tx, variantId, payload);
     if (req.body.stock !== undefined || req.body.stock_qty !== undefined) {
       await setVariantStock(tx, existing, payload.stock, req.crmUser.name);
     }
