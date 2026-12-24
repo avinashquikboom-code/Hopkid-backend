@@ -52,16 +52,30 @@ const toBrand = (row) => {
   };
 };
 
-const toSize = (row) => ({
-  id: String(row.id),
-  label: row.name,
-  value: row.name,
-  code: row.code,
-  displayOrder: Number(dataOf(row).sort_order || 0),
-  isActive: row.active === 1,
-});
+const toSize = (row) => {
+  const d = dataOf(row);
+  return {
+    id: String(row.id),
+    label: row.name,
+    value: row.name,
+    name: row.name,
+    code: row.code,
+    sizeGroupId: d.sizeGroupId || d.size_group_id ? String(d.sizeGroupId || d.size_group_id) : null,
+    sizeGroupName: d.sizeGroupName || d.size_group_name || null,
+    displayOrder: Number(d.sort_order || 0),
+    isActive: row.active === 1,
+    active: row.active,
+  };
+};
 
-const toColor = (row) => ({ ...toSize(row), colorHex: dataOf(row).hex_code || null });
+const toColor = (row) => {
+  const d = dataOf(row);
+  return {
+    ...toSize(row),
+    colorHex: d.hex_code || null,
+    swatchUrl: d.swatchUrl || d.swatch_url || d.imageUrl || null,
+  };
+};
 
 const MAPPERS = { categories: toCategory, brands: toBrand, sizes: toSize, colors: toColor };
 const PRODUCT_LINK = { categories: 'category_id', brands: 'brand_id' };
@@ -142,11 +156,14 @@ async function stats(collection) {
   };
 }
 
-async function assertUnique(collection, { name, slug }, exceptId) {
+async function assertUnique(collection, { name, slug, code }, exceptId) {
   const all = await listAll(collection);
   const others = all.filter((c) => c.id !== String(exceptId || ''));
   if (name && others.some((c) => (c.name || c.label || '').toLowerCase() === name.toLowerCase())) {
     throw conflict(`"${name}" already exists.`, { code: 'DUPLICATE' });
+  }
+  if (code && others.some((c) => c.code && c.code.toLowerCase() === String(code).trim().toLowerCase())) {
+    throw conflict(`Code "${code}" is already used.`, { code: 'DUPLICATE_CODE' });
   }
   if (slug && others.some((c) => c.slug === slug)) throw conflict(`The URL name "${slug}" is already used.`, { code: 'DUPLICATE' });
 }
@@ -163,7 +180,7 @@ async function assertParent(id, parentId) {
 
 async function create(collection, { name, code, active = 1, ...data }) {
   const slug = MAPPERS[collection] === toSize || MAPPERS[collection] === toColor ? undefined : slugify(data.slug || name);
-  await assertUnique(collection, { name, slug });
+  await assertUnique(collection, { name, slug, code });
   if (collection === 'categories') await assertParent(null, data.parentId);
   const row = await crm.crmMasterRecord.create({
     data: { collection, name, code: code || null, active, data: { ...data, ...(slug ? { slug } : {}) } },
@@ -174,7 +191,7 @@ async function create(collection, { name, code, active = 1, ...data }) {
 async function update(collection, id, { name, code, active, ...data }) {
   const row = await getRow(collection, id);
   const slug = data.slug ? slugify(data.slug) : undefined;
-  await assertUnique(collection, { name, slug }, id);
+  await assertUnique(collection, { name, slug, code }, id);
   if (collection === 'categories' && data.parentId) await assertParent(id, data.parentId);
   const updated = await crm.$transaction(async (tx) => {
     const saved = await tx.crmMasterRecord.update({
