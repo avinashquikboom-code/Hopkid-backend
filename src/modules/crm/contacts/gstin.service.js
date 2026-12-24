@@ -129,22 +129,32 @@ async function resolveRuntimeConfig() {
   const timeoutMs = clampTimeout(stored.timeoutMs ?? process.env.GST_API_TIMEOUT ?? DEFAULT_TIMEOUT);
   const apiKey = savedKey || envKey || '';
   const source = savedKey ? 'settings' : envKey ? 'env' : 'none';
-  const enabled = stored.enabled === undefined ? Boolean(apiKey) : Boolean(stored.enabled);
+  // Distinguish "explicitly disabled" from "configuration missing" (not set up yet).
+  const explicitlyDisabled = stored.enabled === false;
+  const enabled = !explicitlyDisabled;
 
-  return { stored, baseUrl, timeoutMs, apiKey, source, enabled };
+  return { stored, baseUrl, timeoutMs, apiKey, source, enabled, explicitlyDisabled };
 }
 
-function toPublicConfig(stored, { baseUrl, timeoutMs, source, enabled }) {
+function toPublicConfig(stored, { baseUrl, timeoutMs, source, enabled, explicitlyDisabled }) {
   const maskedFromDb = stored.apiKeyEncrypted ? mask(stored.apiKeyEncrypted) : null;
   const envKey = String(process.env.GST_API_KEY || '').trim();
   const maskedFromEnv = envKey ? `••••${envKey.length > 8 ? envKey.slice(-4) : ''}` : null;
   const apiKeyMasked = maskedFromDb || maskedFromEnv || null;
   const hasApiKey = Boolean(apiKeyMasked);
 
-  let connectionStatus = 'NOT_CONNECTED';
-  if (!hasApiKey) connectionStatus = 'NOT_CONNECTED';
-  else if (stored.connectionStatus === 'ERROR') connectionStatus = 'ERROR';
-  else if (stored.connectionStatus === 'CONNECTED' || stored.lastSuccessAt) connectionStatus = 'CONNECTED';
+  let connectionStatus = 'CONFIGURATION_MISSING';
+  if (explicitlyDisabled) {
+    connectionStatus = 'DISABLED';
+  } else if (!hasApiKey) {
+    connectionStatus = 'CONFIGURATION_MISSING';
+  } else if (stored.connectionStatus === 'AUTH_FAILED') {
+    connectionStatus = 'AUTH_FAILED';
+  } else if (stored.connectionStatus === 'PROVIDER_UNAVAILABLE' || stored.connectionStatus === 'ERROR') {
+    connectionStatus = 'PROVIDER_UNAVAILABLE';
+  } else if (stored.connectionStatus === 'CONNECTED' || stored.lastSuccessAt) {
+    connectionStatus = 'CONNECTED';
+  }
 
   return {
     provider: 'GSTINAPI.in',
@@ -191,16 +201,17 @@ async function saveGstIntegrationConfig(body = {}) {
     next.timeoutMs = DEFAULT_TIMEOUT;
   }
 
+  const settingNewKey = typeof body.apiKey === 'string' && body.apiKey.trim().length > 0;
+  if (settingNewKey) {
+    next.apiKeyEncrypted = encrypt(body.apiKey.trim());
+    next.connectionStatus = 'NOT_TESTED';
+    next.lastError = null;
+  }
+
   if (body.enabled !== undefined) {
     next.enabled = Boolean(body.enabled);
   } else if (next.enabled === undefined) {
-    next.enabled = false;
-  }
-
-  if (typeof body.apiKey === 'string' && body.apiKey.trim().length > 0) {
-    next.apiKeyEncrypted = encrypt(body.apiKey.trim());
-    next.connectionStatus = 'NOT_CONNECTED';
-    next.lastError = null;
+    next.enabled = Boolean(settingNewKey || next.apiKeyEncrypted || String(process.env.GST_API_KEY || '').trim());
   }
 
   next.updatedAt = new Date().toISOString();
@@ -215,7 +226,7 @@ async function saveGstIntegrationConfig(body = {}) {
   return toPublicConfig(next, runtime);
 }
 
-async function recordTelemetry({ ok, errorMessage = null, isTest = false }) {
+async function recordTelemetry({ ok, status = null, errorMessage = null, isTest = false }) {
   try {
     const existing = await readStoredRow();
     const now = new Date().toISOString();
@@ -231,7 +242,7 @@ async function recordTelemetry({ ok, errorMessage = null, isTest = false }) {
           }
         : {
             lastErrorAt: now,
-            connectionStatus: 'ERROR',
+            connectionStatus: status || 'PROVIDER_UNAVAILABLE',
             lastError: errorMessage ? String(errorMessage).slice(0, 240) : 'Connection failed.',
             failureCount: Number(existing.failureCount || 0) + 1,
           }),
@@ -282,24 +293,24 @@ async function executeProviderCall(gstin, runtime, { requestId = null, isTest = 
     });
 
     if (res.status === 401 || res.status === 403) {
-      await recordTelemetry({ ok: false, errorMessage: 'Authentication failed (invalid API key).', isTest });
-      throw new ApiError(502, 'GST verification authentication failed. Please verify the configured API key.');
+      await recordTelemetry({ ok: false, status: 'AUTH_FAILED', errorMessage: 'Authentication failed (invalid API key).', isTest });
+      throw new ApiError(502, 'Authentication failed: Invalid GSTINAPI.in API key. Please update it in Settings → Integrations.');
     }
     if (res.status === 404) {
-      await recordTelemetry({ ok: false, errorMessage: 'GSTIN not found.', isTest });
+      await recordTelemetry({ ok: false, status: 'CONNECTED', errorMessage: 'GSTIN not found.', isTest });
       throw notFound(`GSTIN "${gstin}" was not found.`);
     }
     if (res.status === 429) {
-      await recordTelemetry({ ok: false, errorMessage: 'Rate limit reached.', isTest });
+      await recordTelemetry({ ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: 'Rate limit reached.', isTest });
       throw new ApiError(429, 'GST verification rate limit reached. Please try again shortly.');
     }
     if (!res.ok) {
-      await recordTelemetry({ ok: false, errorMessage: `Provider returned HTTP ${res.status}.`, isTest });
-      throw new ApiError(502, 'GST verification service returned an error. Please try again or enter details manually.');
+      await recordTelemetry({ ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: `Provider returned HTTP ${res.status}.`, isTest });
+      throw new ApiError(502, `GST provider unavailable (HTTP ${res.status}). Please try again or enter details manually.`);
     }
     if (body?.success === false) {
       const msg = String(body?.message || body?.error || '').trim();
-      await recordTelemetry({ ok: false, errorMessage: msg || 'Provider returned unsuccessful status.', isTest });
+      await recordTelemetry({ ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg || 'Provider returned unsuccessful status.', isTest });
       if (/not found/i.test(msg)) throw notFound(`GSTIN "${gstin}" was not found.`);
       throw new ApiError(502, msg || 'Unable to verify GSTIN at this time.');
     }
@@ -310,11 +321,11 @@ async function executeProviderCall(gstin, runtime, { requestId = null, isTest = 
     const durationMs = Date.now() - startedAt;
     if (err instanceof ApiError) throw err;
     if (err?.name === 'AbortError') {
-      await recordTelemetry({ ok: false, errorMessage: 'Request timed out.', isTest });
+      await recordTelemetry({ ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: 'Request timed out.', isTest });
       logger.warn('GSTIN lookup timed out', { category: 'GST_LOOKUP', requestId, gstin, durationMs, isTest });
       throw new ApiError(504, 'GST verification service timed out. Please try again or enter details manually.');
     }
-    await recordTelemetry({ ok: false, errorMessage: 'Unable to reach provider.', isTest });
+    await recordTelemetry({ ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: 'Unable to reach provider.', isTest });
     logger.error('GSTIN lookup network failure', {
       category: 'GST_LOOKUP',
       requestId,
@@ -323,7 +334,7 @@ async function executeProviderCall(gstin, runtime, { requestId = null, isTest = 
       isTest,
       errorMessage: err?.message,
     });
-    throw new ApiError(502, 'Unable to reach GST verification service. Please try again or enter details manually.');
+    throw new ApiError(502, 'Provider unavailable: Unable to reach GSTINAPI.in. Please try again or enter details manually.');
   } finally {
     clearTimeout(timer);
   }
@@ -333,11 +344,11 @@ async function lookupGstin(rawGstin, { requestId = null } = {}) {
   const gstin = cleanGstin(rawGstin);
   const runtime = await resolveRuntimeConfig();
 
-  if (!runtime.enabled) {
+  if (runtime.explicitlyDisabled) {
     throw new ApiError(403, 'GST Verification integration is disabled.');
   }
   if (!runtime.apiKey) {
-    throw new ApiError(503, 'GST verification service is not configured. Please configure GSTINAPI.in under Settings → Integrations.');
+    throw new ApiError(503, 'GSTINAPI.in API key is not configured yet. Please configure it under Settings → Integrations.');
   }
 
   return executeProviderCall(gstin, runtime, { requestId, isTest: false });
@@ -346,7 +357,7 @@ async function lookupGstin(rawGstin, { requestId = null } = {}) {
 async function testGstConnection({ requestId = null } = {}) {
   const runtime = await resolveRuntimeConfig();
   if (!runtime.apiKey) {
-    throw badRequest('Please enter and save a GSTINAPI.in API key before testing the connection.');
+    throw badRequest('Configuration missing: Please enter and save a GSTINAPI.in API key before testing the connection.');
   }
   try {
     const sample = await executeProviderCall(SAMPLE_GSTIN, runtime, { requestId, isTest: true });
@@ -361,7 +372,7 @@ async function testGstConnection({ requestId = null } = {}) {
     const config = await getGstIntegrationConfigPublic();
     throw new ApiError(
       err.status || 502,
-      'Unable to connect to GSTINAPI. Please verify API configuration.',
+      err.message || 'Unable to connect to GSTINAPI. Please verify API configuration.',
       { config }
     );
   }
