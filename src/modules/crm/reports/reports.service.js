@@ -78,9 +78,9 @@ const REPORTS = {
            ${rupees("SUM(CASE WHEN UPPER(payment_mode) = 'UPI' THEN paid_amount ELSE 0 END)")} AS upi_sales,
            ${rupees("SUM(CASE WHEN UPPER(payment_mode) IN ('ONLINE','ECOM','RAZORPAY','WALLET') THEN paid_amount ELSE 0 END)")} AS online_sales,
            ${rupees('SUM(due_amount)')} AS credit_sales,
-           ${rupees('SUM(discount_amount)')} AS discounts,
-           ${rupees('SUM(tax_amount)')} AS tax_collected,
-           ${rupees('SUM(total_amount - discount_amount)')} AS net_sales
+           ${rupees("SUM(COALESCE(NULLIF(adjustments->>'discount_amount', '')::float, 0))")} AS discounts,
+           ${rupees("SUM(COALESCE(NULLIF(adjustments->>'tax_amount', '')::float, 0))")} AS tax_collected,
+           ${rupees('SUM(total_amount)')} AS net_sales
     FROM bills GROUP BY 1 ORDER BY 1 DESC`,
 
   'sales-item-register': `WITH ${BILLS}, ${LINES}
@@ -273,8 +273,10 @@ const REPORTS = {
   // ---- VASY (uses live Hopkid sales/purchase tables; no external Vasy ERP API configured) ----
   'vasy-sales': `WITH ${BILLS}
     SELECT invoice_date AS date, invoice_no, customer_name AS party, branch_name AS branch,
-           payment_mode, ${rupees('total_amount')} AS gross_amount, ${rupees('discount_amount')} AS discount,
-           ${rupees('tax_amount')} AS tax_amount, ${rupees('paid_amount')} AS paid_amount, ${rupees('due_amount')} AS due_amount,
+           payment_mode, ${rupees('total_amount')} AS gross_amount,
+           ${rupees("COALESCE(NULLIF(adjustments->>'discount_amount', '')::float, 0)")} AS discount,
+           ${rupees("COALESCE(NULLIF(adjustments->>'tax_amount', '')::float, 0)")} AS tax_amount,
+           ${rupees('paid_amount')} AS paid_amount, ${rupees('due_amount')} AS due_amount,
            payment_status AS status, 'SYNCED_LOCAL' AS sync_status
     FROM bills ORDER BY invoice_date DESC, invoice_no DESC`,
 
