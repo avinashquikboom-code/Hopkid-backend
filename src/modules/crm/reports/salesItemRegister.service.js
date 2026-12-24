@@ -5,10 +5,14 @@ const { todayIso } = require('../../../common/utils/documentNumber');
 const { BILLS, items } = require('../dashboard/dashboard.service');
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const DMY = /^(\d{2})\/(\d{2})\/(\d{4})$/;
 const dayOf = (val, fallback) => {
   if (!val) return fallback;
-  if (!DAY.test(String(val))) throw badRequest('Dates must look like YYYY-MM-DD.');
-  return String(val);
+  const s = String(val).trim();
+  if (DAY.test(s)) return s;
+  const m = s.match(DMY);
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  throw badRequest('Dates must look like YYYY-MM-DD or DD/MM/YYYY.');
 };
 
 const r2 = (sql) => `ROUND((${sql})::numeric, 2)::float`;
@@ -18,7 +22,7 @@ const BASE_CTE = `WITH ${BILLS}, raw_lines AS (
     b.id AS invoice_id,
     b.invoice_date AS date,
     b.invoice_no,
-    COALESCE(NULLIF(b.channel, ''), NULLIF(b.invoice_type, ''), 'POS') AS sales_type,
+    COALESCE(NULLIF(b.payment_mode, ''), 'POS') AS sales_type,
     COALESCE(b.branch_name, 'Main Branch') AS branch,
     COALESCE(b.customer_name, 'Walk-in Customer') AS party_name,
     COALESCE(b.customer_mobile, '') AS mobile_no,
@@ -33,17 +37,17 @@ const BASE_CTE = `WITH ${BILLS}, raw_lines AS (
     COALESCE(v.product_name, e->>'product_name', 'Item') AS product_name,
     NULLIF(TRIM(CONCAT(COALESCE(v.size_name, e->>'size_name', ''), CASE WHEN COALESCE(v.color_name, e->>'color_name', '') <> '' THEN CONCAT(' / ', COALESCE(v.color_name, e->>'color_name', '')) ELSE '' END)), '') AS variant,
     COALESCE(v.barcode, e->>'barcode', v.item_code, '') AS barcode_no,
-    COALESCE((e->>'purchase_price')::float, v.purchase_price, p.purchase_price, 0) AS purchase_price,
-    COALESCE((e->>'landing_cost')::float, v.purchase_price, p.purchase_price, 0) AS landing_cost,
-    COALESCE((e->>'mrp')::float, v.mrp, p.mrp, 0) AS mrp,
-    COALESCE((e->>'qty')::float, 1) AS qty,
-    COALESCE((e->>'discount_amount')::float, (e->>'discount')::float, 0) AS line_discount,
-    COALESCE((e->>'other_discount')::float, (e->>'additional_discount')::float, 0) AS other_discount,
-    COALESCE((e->>'tax_rate')::float, v.tax_rate, p.tax_rate, 0) AS tax_rate,
-    COALESCE((e->>'net_amount')::float, (e->>'total')::float, COALESCE((e->>'qty')::float, 1) * COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, v.selling_price, 0)) AS net_amount,
-    COALESCE(e->>'salesman_name', b.created_by, '') AS salesman,
+    COALESCE(NULLIF(e->>'purchase_price', '')::float, v.purchase_price, p.purchase_price, 0) AS purchase_price,
+    COALESCE(NULLIF(e->>'landing_cost', '')::float, v.purchase_price, p.purchase_price, 0) AS landing_cost,
+    COALESCE(NULLIF(e->>'mrp', '')::float, v.mrp, p.mrp, 0) AS mrp,
+    COALESCE(NULLIF(e->>'qty', '')::float, 1) AS qty,
+    COALESCE(NULLIF(e->>'discount_amount', '')::float, NULLIF(e->>'discount', '')::float, 0) AS line_discount,
+    COALESCE(NULLIF(e->>'other_discount', '')::float, NULLIF(e->>'additional_discount', '')::float, 0) AS other_discount,
+    COALESCE(NULLIF(e->>'tax_rate', '')::float, v.tax_rate, p.tax_rate, 0) AS tax_rate,
+    COALESCE(NULLIF(e->>'net_amount', '')::float, NULLIF(e->>'total', '')::float, COALESCE(NULLIF(e->>'qty', '')::float, 1) * COALESCE(NULLIF(e->>'unit_cost', '')::float, NULLIF(e->>'selling_price', '')::float, v.selling_price, 0)) AS net_amount,
+    COALESCE(NULLIF(e->>'salesman_name', ''), b.salesman_name, b.created_by_name, '') AS salesman,
     COALESCE(v.commission_percent, p.commission_percent, 0) AS comm_pct,
-    COALESCE(b.created_by, 'POS') AS created_by
+    COALESCE(b.created_by_name, 'POS') AS created_by
   FROM bills b
   CROSS JOIN LATERAL ${items('b.items')} e
   LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
