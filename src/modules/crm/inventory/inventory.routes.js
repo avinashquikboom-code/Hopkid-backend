@@ -7,6 +7,15 @@ const { singleImage, saveImage } = require('../../../common/http/upload');
 const { documentNumber, todayIso, money } = require('../../../common/utils/documentNumber');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { createProduct, updateProduct, getProduct, assertCodesFree, setVariantStock } = require('../../catalog/product.service');
+const {
+  ensureProductMasterSchema,
+  formatVariantSku,
+  previewNextCodes,
+  allocateNextItemCode,
+  allocateNextPatternCode,
+  allocateNextProductCode,
+  allocateNextBarcode,
+} = require('../../catalog/productCodes.service');
 const stock = require('../../inventory/stock.service');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const { addMasterRoutes } = require('../masters/masterRoutes');
@@ -19,84 +28,8 @@ const id = (req) => idOf(req.params.id);
 const audit = (req, action, product, description) =>
   recordCrmAudit({ req, action, module: 'Products', entityType: 'CrmProduct', entityId: product.id, description });
 
-// Schema guard & auto item code ---------------------------------------------------------------
-
-const ITEM_CODE_PREFIX = 'ITM-';
-const formatItemCode = (num) => `${ITEM_CODE_PREFIX}${String(num).padStart(4, '0')}`;
-
-let productSchemaPromise = null;
-const ensureProductMasterSchema = () => {
-  if (productSchemaPromise) return productSchemaPromise;
-  productSchemaPromise = (async () => {
-    await crmPool.query(`
-      ALTER TABLE "CrmProduct"
-        ADD COLUMN IF NOT EXISTS "website_display_name" TEXT,
-        ADD COLUMN IF NOT EXISTS "item_code" TEXT,
-        ADD COLUMN IF NOT EXISTS "pattern_code" TEXT,
-        ADD COLUMN IF NOT EXISTS "sub_category_id" INTEGER,
-        ADD COLUMN IF NOT EXISTS "sub_category_name" TEXT,
-        ADD COLUMN IF NOT EXISTS "alert_stock" INTEGER NOT NULL DEFAULT 5,
-        ADD COLUMN IF NOT EXISTS "opening_stock" INTEGER NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "unit" TEXT DEFAULT 'PCS',
-        ADD COLUMN IF NOT EXISTS "tax_type" TEXT DEFAULT 'Exclusive',
-        ADD COLUMN IF NOT EXISTS "gst_tax_type" TEXT DEFAULT 'GST',
-        ADD COLUMN IF NOT EXISTS "purchase_tax" DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "sales_tax" DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "is_woocommerce" BOOLEAN NOT NULL DEFAULT false,
-        ADD COLUMN IF NOT EXISTS "is_gift" BOOLEAN NOT NULL DEFAULT false;
-    `);
-    await crmPool.query(`
-      ALTER TABLE "CrmVariant"
-        ADD COLUMN IF NOT EXISTS "online_size" TEXT,
-        ADD COLUMN IF NOT EXISTS "image_url" TEXT,
-        ADD COLUMN IF NOT EXISTS "landing_cost" DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "discount_percent" DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "selling_margin" DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "online_price" DOUBLE PRECISION NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS "min_qty" INTEGER NOT NULL DEFAULT 1;
-    `);
-    await crmPool.query(`CREATE SEQUENCE IF NOT EXISTS crm_product_item_code_seq START 1 MINVALUE 1 INCREMENT 1;`);
-    const maxRes = await crmPool.query(`
-      SELECT COALESCE(MAX(CAST(SUBSTRING(UPPER("item_code") FROM '^ITM-([0-9]+)$') AS INTEGER)), 0) AS max_num
-      FROM "CrmProduct"
-      WHERE "item_code" IS NOT NULL AND UPPER("item_code") ~ '^ITM-[0-9]+$';
-    `);
-    const maxNum = Number(maxRes.rows[0]?.max_num || 0);
-    if (maxNum > 0) {
-      await crmPool.query(
-        `SELECT setval('crm_product_item_code_seq', GREATEST($1, (SELECT last_value FROM crm_product_item_code_seq)), true);`,
-        [maxNum]
-      );
-    }
-  })().catch((err) => {
-    productSchemaPromise = null;
-    throw err;
-  });
-  return productSchemaPromise;
-};
-
-const previewNextItemCode = async () => {
-  await ensureProductMasterSchema();
-  const { rows } = await crmPool.query(`SELECT last_value::int AS last_val, is_called FROM crm_product_item_code_seq`);
-  let nextNum = rows[0]?.is_called ? Number(rows[0].last_val) + 1 : Number(rows[0]?.last_val || 1);
-  for (let i = 0; i < 100; i += 1) {
-    const candidate = formatItemCode(nextNum);
-    const exists = await crmPool.query(`SELECT 1 FROM "CrmProduct" WHERE UPPER(item_code) = UPPER($1) LIMIT 1`, [candidate]);
-    if (exists.rowCount === 0) return candidate;
-    nextNum += 1;
-  }
-  return formatItemCode(nextNum);
-};
-
-const allocateNextItemCode = async () => {
-  await ensureProductMasterSchema();
-  for (;;) {
-    const { rows } = await crmPool.query(`SELECT nextval('crm_product_item_code_seq')::int AS num`);
-    const candidate = formatItemCode(rows[0].num);
-    const exists = await crmPool.query(`SELECT 1 FROM "CrmProduct" WHERE UPPER(item_code) = UPPER($1) LIMIT 1`, [candidate]);
-    if (exists.rowCount === 0) return candidate;
-  }
-};
+// Schema guard & auto code generation live in ../../catalog/productCodes.service.js
+// (shared by both CRM Inventory and Ecommerce Admin Catalog).
 
 // Products ------------------------------------------------------------------------------------
 
@@ -134,12 +67,16 @@ const PRODUCT_FIELDS = {
   track_inventory: f.bool(),
   is_woocommerce: f.bool(),
   is_gift: f.bool(),
+  status: f.oneOf(['ACTIVE', 'DRAFT', 'INACTIVE', 'ARCHIVED']),
   active: f.bool(),
 };
 
 async function readProduct(body, options) {
-  const { active, ...data } = parseFields(body, PRODUCT_FIELDS, options);
-  if (active !== undefined) {
+  const { active, status, ...data } = parseFields(body, PRODUCT_FIELDS, options);
+  if (status !== undefined) {
+    data.status = status;
+    data.active = status === 'ACTIVE' ? 1 : 0;
+  } else if (active !== undefined) {
     data.active = Number(active);
     data.status = active ? 'ACTIVE' : 'INACTIVE';
   }
@@ -285,9 +222,14 @@ const buildVariantPayloads = (rawVariants, { sku, itemCode, basePrice, baseMrp, 
 };
 
 // Metadata & upload routes BEFORE /:id
+router.get('/products/next-codes', can('canView'), handle(async (_req, res) => {
+  const codes = await previewNextCodes();
+  return res.json({ success: true, ...codes, nextCode: codes.itemCode, data: codes });
+}));
+
 router.get('/products/next-item-code', can('canView'), handle(async (_req, res) => {
-  const nextCode = await previewNextItemCode();
-  return res.json({ success: true, itemCode: nextCode, nextCode, data: { itemCode: nextCode, nextCode } });
+  const codes = await previewNextCodes();
+  return res.json({ success: true, ...codes, nextCode: codes.itemCode, data: codes });
 }));
 
 router.post('/products/upload-image', can('canEdit'), singleImage, handle(async (req, res) => {
@@ -661,9 +603,11 @@ router.get('/products/:id', can('canView'), handle(async (req, res) => {
 router.post('/products', can('canCreate'), handle(async (req, res) => {
   await ensureProductMasterSchema();
   const { active = 1, ...data } = await readProduct(req.body);
-  await assertSkuFree(data);
   const autoItemCode = await allocateNextItemCode();
-  const sku = data.sku || documentNumber('SKU');
+  const autoPatternCode = data.pattern_code ? String(data.pattern_code).trim() : await allocateNextPatternCode();
+  const sku = data.sku ? String(data.sku).trim() : await allocateNextProductCode();
+  const autoBarcode = data.barcode ? String(data.barcode).trim() : await allocateNextBarcode();
+  await assertSkuFree({ sku, barcode: autoBarcode });
   const baseMrp = data.mrp ?? 0;
   const basePrice = data.selling_price ?? baseMrp;
   const basePurchase = data.purchase_price ?? 0;
@@ -677,9 +621,27 @@ router.post('/products', can('canCreate'), handle(async (req, res) => {
     defaultSize: req.body?.size_name,
     defaultColor: req.body?.color_name,
   });
+  for (let i = 0; i < variants.length; i += 1) {
+    const v = variants[i];
+    if (!v.item_code || /^AUTO-/i.test(v.item_code)) {
+      v.item_code = formatVariantSku(sku, v.size_name, v.color_name, variants.length > 1 ? String(i + 1) : '');
+    }
+    if (!v.barcode || /^AUTO-/i.test(v.barcode) || v.barcode === v.item_code) {
+      v.barcode = await allocateNextBarcode();
+    }
+  }
 
   let product = await createProduct({
-    product: { ...data, mrp: baseMrp, selling_price: basePrice, purchase_price: basePurchase, sku, item_code: autoItemCode },
+    product: {
+      ...data,
+      mrp: baseMrp,
+      selling_price: basePrice,
+      purchase_price: basePurchase,
+      sku,
+      item_code: autoItemCode,
+      pattern_code: autoPatternCode,
+      barcode: autoBarcode,
+    },
     variants,
     branchId: req.crmUser.branchId,
     actor: req.crmUser.name,
@@ -721,7 +683,10 @@ router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
   await ensureProductMasterSchema();
   const current = await getProduct(id(req));
   const data = await readProduct(req.body, { partial: true });
-  await assertSkuFree(data, current.id);
+  // Preserve existing auto-generated product identifiers during edits
+  delete data.pattern_code;
+  delete data.sku;
+  delete data.barcode;
   let product = await updateProduct(current.id, { product: data, actor: req.crmUser.name });
 
   if (Array.isArray(req.body?.variants)) {
@@ -765,13 +730,19 @@ router.put('/products/:id', can('canEdit'), handle(async (req, res) => {
           }
           keepIds.push(v.id);
         } else {
-          await assertCodesFree(tx, [{ item_code: v.item_code, barcode: v.barcode }]);
+          const newItemCode = !v.item_code || /^AUTO-/i.test(v.item_code)
+            ? formatVariantSku(product.sku || product.item_code || 'PRD', v.size_name, v.color_name, `${Date.now().toString(36).toUpperCase().slice(-3)}`)
+            : v.item_code;
+          const newBarcode = !v.barcode || /^AUTO-/i.test(v.barcode) || v.barcode === newItemCode
+            ? await allocateNextBarcode()
+            : v.barcode;
+          await assertCodesFree(tx, [{ item_code: newItemCode, barcode: newBarcode }]);
           const created = await tx.crmVariant.create({
             data: {
               product_id: product.id,
               product_name: product.name,
-              item_code: v.item_code,
-              barcode: v.barcode,
+              item_code: newItemCode,
+              barcode: newBarcode,
               size_name: v.size_name,
               online_size: v.online_size,
               color_name: v.color_name,

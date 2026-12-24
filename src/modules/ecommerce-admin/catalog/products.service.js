@@ -4,6 +4,14 @@ const { badRequest } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const products = require('../../catalog/product.service');
+const {
+  ensureProductMasterSchema,
+  formatVariantSku,
+  allocateNextItemCode,
+  allocateNextPatternCode,
+  allocateNextProductCode,
+  allocateNextBarcode,
+} = require('../../catalog/productCodes.service');
 
 const STATUSES = ['ACTIVE', 'DRAFT', 'INACTIVE', 'ARCHIVED'];
 const LOW_STOCK = 5;
@@ -29,13 +37,21 @@ const toInventory = (level) => ({
 const toVariant = (v) => ({
   id: String(v.id),
   sku: v.item_code,
+  itemCode: v.item_code,
   title: [v.size_name, v.color_name].filter(Boolean).join(' / ') || null,
   size: v.size_name,
+  onlineSize: v.online_size || v.size_name,
   color: v.color_name,
+  imageUrl: v.image_url || null,
   sellingPrice: v.selling_price,
+  onlinePrice: v.online_price ?? v.selling_price,
   mrp: v.mrp,
   costPrice: v.purchase_price,
+  landingCost: v.landing_cost ?? v.purchase_price,
+  discountPercent: v.discount_percent ?? 0,
+  sellingMargin: v.selling_margin ?? 0,
   taxRate: v.tax_rate,
+  minQty: v.min_qty ?? 1,
   stockQty: v.stock_qty,
   isActive: v.active === 1,
   barcodes: [{ id: String(v.id), code: v.barcode, isPrimary: true }],
@@ -47,21 +63,35 @@ const toImage = (i) => ({ id: String(i.id), url: i.url, fileName: i.file_name, i
 const toProduct = (p) => ({
   id: String(p.id),
   name: p.name,
+  websiteDisplayName: p.website_display_name || null,
   sku: p.sku,
+  patternCode: p.pattern_code || null,
+  itemCode: p.item_code || null,
+  barcode: p.barcode || null,
   slug: p.slug,
   skuPrefix: p.sku_prefix,
+  hsnCode: p.hsn_code || null,
+  unit: p.unit || 'PCS',
+  alertStock: p.alert_stock ?? 5,
+  openingStock: p.opening_stock ?? 0,
   shortDescription: p.short_description,
   description: p.description,
   productType: p.product_type,
   ageGroup: p.age_group,
   categoryId: p.category_id ? String(p.category_id) : null,
+  subCategoryId: p.sub_category_id ? String(p.sub_category_id) : null,
   brandId: p.brand_id ? String(p.brand_id) : null,
   category: reference(p.category_id, p.category_name),
+  subCategory: reference(p.sub_category_id, p.sub_category_name),
   brand: reference(p.brand_id, p.brand_name),
   basePrice: p.selling_price,
   mrp: p.mrp,
   costPrice: p.purchase_price,
   taxRate: p.tax_rate,
+  taxType: p.tax_type || 'Exclusive',
+  gstTaxType: p.gst_tax_type || 'GST',
+  purchaseTax: p.purchase_tax ?? p.tax_rate ?? 0,
+  salesTax: p.sales_tax ?? p.tax_rate ?? 0,
   discount: p.discount,
   discountType: p.discount_type,
   status: p.status,
@@ -92,19 +122,30 @@ const text = (max) => f.string({ max, nullable: true });
 /** Request field -> [column, type] */
 const FIELDS = {
   name: ['name', f.string({ required: true, max: 250 })],
+  websiteDisplayName: ['website_display_name', text(250)],
   sku: ['sku', f.string({ max: 80 })],
+  patternCode: ['pattern_code', text(80)],
   slug: ['slug', f.string({ max: 200 })],
   skuPrefix: ['sku_prefix', text(20)],
+  hsnCode: ['hsn_code', text(20)],
+  unit: ['unit', text(30)],
+  alertStock: ['alert_stock', f.int({ min: 0 })],
+  openingStock: ['opening_stock', f.int({ min: 0 })],
   shortDescription: ['short_description', text(500)],
   description: ['description', text(20000)],
   productType: ['product_type', text(100)],
   ageGroup: ['age_group', text(60)],
   categoryId: ['category_id', f.int({ min: 1, nullable: true })],
+  subCategoryId: ['sub_category_id', f.int({ min: 1, nullable: true })],
   brandId: ['brand_id', f.int({ min: 1, nullable: true })],
   basePrice: ['selling_price', amount],
   mrp: ['mrp', amount],
   costPrice: ['purchase_price', amount],
   taxRate: ['tax_rate', f.number({ min: 0, max: 100 })],
+  taxType: ['tax_type', text(30)],
+  gstTaxType: ['gst_tax_type', text(40)],
+  purchaseTax: ['purchase_tax', f.number({ min: 0, max: 100 })],
+  salesTax: ['sales_tax', f.number({ min: 0, max: 100 })],
   discount: ['discount', amount],
   discountType: ['discount_type', f.oneOf(['NONE', 'PERCENTAGE', 'FIXED'])],
   status: ['status', f.oneOf(STATUSES)],
@@ -150,21 +191,59 @@ const readVariants = (list) =>
 
 /** A product saved without an MRP shows no discount, so its MRP is the selling price. */
 const create = async (body, actor) => {
+  await ensureProductMasterSchema();
   const product = readProduct(body);
   if (!product.selling_price) throw badRequest('Enter a selling price.');
   product.mrp ||= product.selling_price;
+  // Use the exact same PostgreSQL sequences as CRM Inventory so both panels stay unified.
+  product.item_code = await allocateNextItemCode();
+  product.pattern_code = product.pattern_code || (await allocateNextPatternCode());
+  product.sku = product.sku || (await allocateNextProductCode());
+  product.barcode = product.barcode || (await allocateNextBarcode());
+  const rawVariants = body.variants?.length ? readVariants(body.variants) : [];
+  for (let i = 0; i < rawVariants.length; i += 1) {
+    const v = rawVariants[i];
+    if (!v.item_code) {
+      v.item_code = formatVariantSku(product.sku, v.size_name, v.color_name, rawVariants.length > 1 ? String(i + 1) : '');
+    }
+    if (!v.barcode) {
+      v.barcode = await allocateNextBarcode();
+    }
+  }
   const created = await products.createProduct({
-    product, variants: body.variants?.length ? readVariants(body.variants) : [], images: f.list({ of: f.string({ max: 1000 }), max: 20 }).convert(body.images ?? [], 'images'), actor: actor.name,
+    product,
+    variants: rawVariants,
+    images: f.list({ of: f.string({ max: 1000 }), max: 20 }).convert(body.images ?? [], 'images'),
+    actor: actor.name,
   });
   return get(created.id);
 };
 
 const update = async (id, body, actor) => {
-  await products.updateProduct(id, { product: readProduct(body, { partial: true }), variants: body.variants?.length ? readVariants(body.variants) : undefined, actor: actor.name });
+  await ensureProductMasterSchema();
+  const product = readProduct(body, { partial: true });
+  // Preserve existing canonical identifiers on edit.
+  delete product.pattern_code;
+  delete product.sku;
+  delete product.barcode;
+  delete product.item_code;
+  const rawVariants = body.variants?.length ? readVariants(body.variants) : undefined;
+  if (rawVariants) {
+    const existing = await products.getProduct(id);
+    for (let i = 0; i < rawVariants.length; i += 1) {
+      const v = rawVariants[i];
+      if (!v.id) {
+        if (!v.item_code) v.item_code = formatVariantSku(existing.sku || existing.item_code || 'PRD', v.size_name, v.color_name, `${Date.now().toString(36).toUpperCase().slice(-3)}`);
+        if (!v.barcode) v.barcode = await allocateNextBarcode();
+      }
+    }
+  }
+  await products.updateProduct(id, { product, variants: rawVariants, actor: actor.name });
   return get(id);
 };
 
 const get = async (id) => {
+  await ensureProductMasterSchema();
   await products.getProduct(id);
   return toProduct(await crm.crmProduct.findUnique({ where: { id }, include: ADMIN_INCLUDE }));
 };
@@ -184,7 +263,7 @@ function buildWhere(query) {
       STOCK_FILTERS[query.stockStatus] || {},
       query.categoryId ? { category_id: idOf(query.categoryId, 'category') } : {},
       query.brandId ? { brand_id: idOf(query.brandId, 'brand') } : {},
-      query.search ? { OR: [{ name: contains }, { sku: contains }, { variants: { some: { OR: [{ item_code: contains }, { barcode: contains }] } } }] } : {},
+      query.search ? { OR: [{ name: contains }, { sku: contains }, { item_code: contains }, { pattern_code: contains }, { variants: { some: { OR: [{ item_code: contains }, { barcode: contains }] } } }] } : {},
     ],
   };
 }

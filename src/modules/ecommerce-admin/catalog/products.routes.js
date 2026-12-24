@@ -8,6 +8,7 @@ const { f, idOf } = require('../../../common/validators/fields');
 const { requirePermission: can } = require('../../auth/authenticate');
 const { auditChanges } = require('../audit/audit.service');
 const catalog = require('../../catalog/product.service');
+const productCodes = require('../../catalog/productCodes.service');
 const products = require('./products.service');
 const attributesRoutes = require('./attributes.routes');
 
@@ -19,6 +20,7 @@ const imageId = (req) => idOf(req.params.imageId, 'image ID');
 router.use('/attributes', attributesRoutes);
 
 router.get('/', can('products.view'), handle(async (req, res) => okPage(res, await products.list(req.query))));
+router.get('/next-codes', can('products.view'), handle(async (_req, res) => ok(res, await productCodes.previewNextCodes())));
 router.get('/stats', can('products.view'), handle(async (_req, res) => ok(res, await products.stats())));
 router.get('/export', can('products.view'), handle(async (req, res) =>
   sendCsv(res, 'products', [
