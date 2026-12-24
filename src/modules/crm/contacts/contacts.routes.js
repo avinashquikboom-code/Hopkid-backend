@@ -24,6 +24,59 @@ async function ensureCustomerExtraColumns() {
   extraColsReady = true;
 }
 
+let supplierColsReady = false;
+async function ensureSupplierExtraColumns() {
+  if (supplierColsReady) return;
+  await crmPool.query(`
+    ALTER TABLE "CrmSupplier"
+      ADD COLUMN IF NOT EXISTS company_group text,
+      ADD COLUMN IF NOT EXISTS company_email text,
+      ADD COLUMN IF NOT EXISTS contact_person_name text,
+      ADD COLUMN IF NOT EXISTS contact_person_mobile text,
+      ADD COLUMN IF NOT EXISTS contact_person_email text,
+      ADD COLUMN IF NOT EXISTS country text,
+      ADD COLUMN IF NOT EXISTS state text,
+      ADD COLUMN IF NOT EXISTS state_code text;
+  `);
+  supplierColsReady = true;
+}
+
+const SUPPLIER_EXTRA_KEYS = [
+  'company_group',
+  'company_email',
+  'contact_person_name',
+  'contact_person_mobile',
+  'contact_person_email',
+  'country',
+  'state',
+  'state_code',
+];
+
+async function fetchSupplierExtrasMap(ids) {
+  if (!ids.length) return new Map();
+  await ensureSupplierExtraColumns();
+  const r = await crmPool.query(
+    `SELECT id, ${SUPPLIER_EXTRA_KEYS.join(', ')} FROM "CrmSupplier" WHERE id = ANY($1::int[])`,
+    [ids]
+  );
+  return new Map(r.rows.map((row) => [row.id, row]));
+}
+
+async function saveSupplierExtras(id, body = {}) {
+  await ensureSupplierExtraColumns();
+  const sets = [];
+  const params = [];
+  for (const key of SUPPLIER_EXTRA_KEYS) {
+    if (body[key] !== undefined) {
+      params.push(body[key] === '' ? null : String(body[key]).trim());
+      sets.push(`${key} = $${params.length}`);
+    }
+  }
+  if (!sets.length) return;
+  params.push(id);
+  await crmPool.query(`UPDATE "CrmSupplier" SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+}
+
 function normalizeOptionalGstin(raw) {
   if (raw === undefined) return undefined;
   const cleaned = String(raw ?? '').trim().toUpperCase();
@@ -136,33 +189,78 @@ for (const [path, type] of Object.entries(CONTACTS)) {
       const extras = await fetchExtrasMap(data.items.map((c) => c.id));
       data.items = data.items.map((c) => ({ ...c, ...(extras.get(c.id) || { gstin: null, dob: null }) }));
     }
+    if (path === 'suppliers' && data.items.length) {
+      const extras = await fetchSupplierExtrasMap(data.items.map((s) => s.id));
+      data.items = data.items.map((s) => ({ ...s, ...(extras.get(s.id) || {}) }));
+    }
     return res.json(data);
   }));
 
+  if (path === 'suppliers') {
+    router.get(`/suppliers/:id`, authenticateCrm, can('canView'), handle(async (req, res) => {
+      const row = await find(req);
+      const extras = await fetchSupplierExtrasMap([row.id]);
+      return res.json({ item: { ...row, ...(extras.get(row.id) || {}) } });
+    }));
+  }
+
   router.post(`/${path}`, authenticateCrm, can('canCreate'), handle(async (req, res) => {
-    const data = parseFields({ ...req.body, mobile: req.body?.mobile ?? req.body?.phone }, type.fields);
-    const gstin = path === 'customers' ? normalizeOptionalGstin(req.body?.gstin ?? req.body?.gst_number) : undefined;
+    const bodyForParse =
+      path === 'suppliers'
+        ? {
+            ...req.body,
+            name: req.body?.name || req.body?.contact_person_name || req.body?.company_name,
+            phone: req.body?.phone || req.body?.contact_person_mobile || '0000000000',
+            email: req.body?.email || req.body?.company_email || null,
+          }
+        : { ...req.body, mobile: req.body?.mobile ?? req.body?.phone };
+    const data = parseFields(bodyForParse, type.fields);
+    const gstin = path === 'customers' ? normalizeOptionalGstin(req.body?.gstin ?? req.body?.gst_number) : path === 'suppliers' ? normalizeOptionalGstin(req.body?.gstin) : undefined;
     const dob = path === 'customers' ? normalizeOptionalDob(req.body?.dob ?? req.body?.date_of_birth) : undefined;
+    if (path === 'suppliers' && gstin !== undefined) data.gstin = gstin;
     await assertFree(data[type.unique]);
     // The opening balance is what is owed to a new supplier.
     if (data.opening_balance && !data.payable_balance) data.payable_balance = data.opening_balance;
     const row = await type.model.create({ data });
     if (path === 'customers') await saveCustomerExtras(row.id, { gstin, dob });
+    if (path === 'suppliers') await saveSupplierExtras(row.id, req.body);
     await audit(req, 'CREATE', row, `Created ${type.name.toLowerCase()} ${row.name}`);
-    return res.status(201).json({ item: path === 'customers' ? toCustomer(row, { gstin: gstin ?? null, dob: dob ?? null }) : type.present(row) });
+    const extras = path === 'suppliers' ? await fetchSupplierExtrasMap([row.id]) : null;
+    return res.status(201).json({
+      item:
+        path === 'customers'
+          ? toCustomer(row, { gstin: gstin ?? null, dob: dob ?? null })
+          : { ...type.present(row), ...(extras?.get(row.id) || {}) },
+    });
   }));
 
   router.put(`/${path}/:id`, authenticateCrm, can('canEdit'), handle(async (req, res) => {
     const current = await find(req);
-    const data = parseFields(req.body, type.fields, { partial: true });
-    const gstin = path === 'customers' ? normalizeOptionalGstin(req.body?.gstin ?? req.body?.gst_number) : undefined;
+    const bodyForParse =
+      path === 'suppliers'
+        ? {
+            ...req.body,
+            name: req.body?.name ?? req.body?.contact_person_name ?? req.body?.company_name,
+            email: req.body?.email ?? req.body?.company_email,
+          }
+        : req.body;
+    const data = parseFields(bodyForParse, type.fields, { partial: true });
+    const gstin = path === 'customers' ? normalizeOptionalGstin(req.body?.gstin ?? req.body?.gst_number) : path === 'suppliers' ? normalizeOptionalGstin(req.body?.gstin) : undefined;
     const dob = path === 'customers' ? normalizeOptionalDob(req.body?.dob ?? req.body?.date_of_birth) : undefined;
+    if (path === 'suppliers' && gstin !== undefined) data.gstin = gstin;
+    if (path === 'suppliers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     await assertFree(data[type.unique], current.id);
     const row = await type.model.update({ where: { id: current.id }, data });
     if (path === 'customers') await saveCustomerExtras(row.id, { gstin, dob });
-    const extras = path === 'customers' ? (await fetchExtrasMap([row.id])).get(row.id) : null;
+    if (path === 'suppliers') await saveSupplierExtras(row.id, req.body);
+    const extras =
+      path === 'customers'
+        ? (await fetchExtrasMap([row.id])).get(row.id)
+        : path === 'suppliers'
+        ? (await fetchSupplierExtrasMap([row.id])).get(row.id)
+        : null;
     await audit(req, 'UPDATE', row, `Updated ${type.name.toLowerCase()} ${row.name}`);
-    return res.json({ item: path === 'customers' ? toCustomer(row, extras) : type.present(row) });
+    return res.json({ item: path === 'customers' ? toCustomer(row, extras) : { ...type.present(row), ...(extras || {}) } });
   }));
 
   router.patch(`/${path}/:id/status`, authenticateCrm, can('canEdit'), handle(async (req, res) => {

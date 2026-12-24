@@ -23,12 +23,42 @@ router.get('/:id/check-stock', can('canView'), handle(async (req, res) => {
 }));
 
 router.patch('/:id/assign-store', can('canEdit'), handle(async (req, res) => {
-  const { branchId, branch_id, reason = null, force = false } = req.body || {};
-  const result = await orders.assignOrderToStore(req.params.id, { branchId: branchId ?? branch_id, reason, force: Boolean(force) }, context(req));
+  const { branchId, branch_id, storeId, reason = null, force = false } = req.body || {};
+  const result = await orders.assignOrderToStore(req.params.id, { branchId: branchId ?? branch_id ?? storeId, reason, force: Boolean(force) }, context(req));
   await audit(req, 'ASSIGN_STORE', result.order, `Assigned online order ${result.order.order_no} to ${result.branch.name}`, {
     assigned_branch_id: result.branch.id, assigned_branch_name: result.branch.name, order_status: result.order.order_status,
   });
   return res.json({ success: true, ...result });
+}));
+
+router.post('/:id/reassign', can('canEdit'), handle(async (req, res) => {
+  const { branchId, branch_id, storeId, reason = 'Store reassignment', force = false } = req.body || {};
+  const { order: before } = await orders.getOnlineOrderById(req.params.id, { user: req.crmUser });
+  const result = await orders.assignOrderToStore(
+    req.params.id,
+    { branchId: branchId ?? branch_id ?? storeId, reason, force: Boolean(force) },
+    context(req)
+  );
+  await audit(req, 'REASSIGN_STORE', result.order, `Reassigned online order ${result.order.order_no} from ${before.assigned_branch_name || 'Unassigned'} to ${result.branch.name}`, {
+    previousStoreId: before.assigned_branch_id,
+    assignedStoreId: result.branch.id,
+    assigned_branch_name: result.branch.name,
+    acceptanceStatus: 'PENDING',
+    reason,
+  });
+  return res.json({
+    success: true,
+    message: 'Order reassigned successfully',
+    data: {
+      orderId: result.order.id,
+      orderNo: result.order.order_no,
+      previousStoreId: before.assigned_branch_id,
+      assignedStoreId: result.branch.id,
+      assignedStoreName: result.branch.name,
+      acceptanceStatus: 'PENDING',
+    },
+    ...result,
+  });
 }));
 
 router.patch('/:id/status', can('canEdit'), handle(async (req, res) => {

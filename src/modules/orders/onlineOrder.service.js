@@ -371,6 +371,7 @@ async function assignStep(tx, order, { branchId, reason, force, actor, requestId
       assigned_at: new Date(),
       assigned_by: actorName(actor),
       order_status: 'ASSIGNED_TO_STORE',
+      rejection_reason: null,
       stock_reserved: reserved,
       stock_branch_id: reserved ? branch.id : null,
     },
