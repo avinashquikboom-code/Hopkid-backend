@@ -249,13 +249,19 @@ const REPORTS = {
     FROM "CrmProduct" p WHERE p.active = 1 ORDER BY p.total_stock DESC, p.name`,
 
   // ---- OTHER ----
-  'gift-vouchers': `SELECT v.voucher_code AS code, COALESCE(v.customer_name, '—') AS customer,
-           ${INDIA_DAY('v."createdAt"')} AS issue_date, COALESCE(v.expiry_date, '—') AS expiry_date,
+  'gift-vouchers': `SELECT v.code AS voucher_code,
+           COALESCE(NULLIF(v.title, ''), NULLIF(v.style_name, ''), 'Gift Voucher') AS title,
+           COALESCE(v.style_name, 'Standard') AS style,
+           ${INDIA_DAY('v."createdAt"')} AS issue_date,
+           COALESCE(v.expiry_date, '—') AS expiry_date,
+           ${rupees('v.min_bill_amount')} AS min_bill_amount,
            ${rupees('v.initial_value')} AS original_amount,
-           ${rupees('v.initial_value - v.balance')} AS redeemed_amount,
-           ${rupees('v.balance')} AS remaining_balance,
+           ${rupees('GREATEST(0, v.initial_value - v.balance_value)')} AS redeemed_amount,
+           ${rupees('v.balance_value')} AS remaining_balance,
            v.status
-    FROM "CrmVoucher" v ORDER BY v.id DESC`,
+    FROM "CrmVoucher" v
+    WHERE ${inPeriod(INDIA_DAY('v."createdAt"'))}
+    ORDER BY v.id DESC`,
 
   'expense-summary': `SELECT x.expense_type AS expense, COUNT(*)::int AS entries, ${rupees('SUM(x.amount)')} AS amount
     FROM "CrmExpense" x WHERE ${orNoBranch('x')} AND ${inPeriod('x.expense_date')} GROUP BY 1 ORDER BY amount DESC`,
