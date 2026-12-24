@@ -1,13 +1,32 @@
 const express = require('express');
 const { handle } = require('../../../common/http/respond');
+const { forbidden } = require('../../../common/http/errors');
 const { parsePage } = require('../../../common/http/pagination');
 const { authenticateCrm, requireCrmPermission } = require('../middleware/crmAuth');
+const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 const dashboard = require('./dashboard.service');
 
 const router = express.Router();
 router.use(authenticateCrm, requireCrmPermission('dashboard', 'canView'));
 
-const send = (load) => handle(async (req, res) => res.json({ success: true, ...(await load(req.query, dashboard.readFilter(req.query))) }));
+/** Enforces store-level access on every dashboard request. */
+function scopedQuery(req) {
+  const user = req.crmUser;
+  const requested = Number(req.query.branchId) > 0 ? Number(req.query.branchId) : null;
+  if (!isUnrestrictedAdmin(user) && user?.branchId) {
+    if (requested && requested !== Number(user.branchId)) {
+      throw forbidden('You are not authorized to view dashboard data for another store.');
+    }
+    return { ...req.query, branchId: String(user.branchId) };
+  }
+  return req.query;
+}
+
+const send = (load) =>
+  handle(async (req, res) => {
+    const query = scopedQuery(req);
+    return res.json({ success: true, ...(await load(query, dashboard.readFilter(query))) });
+  });
 
 router.get('/overview', send((query) => dashboard.overview(query)));
 router.get('/summary', send((query) => dashboard.overview(query)));

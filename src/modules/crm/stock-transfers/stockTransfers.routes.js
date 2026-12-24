@@ -2,11 +2,12 @@
 const express = require('express');
 const { crm, crmTransaction } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
-const { badRequest, conflict, notFound } = require('../../../common/http/errors');
+const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
 const { documentNumber } = require('../../../common/utils/documentNumber');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const stock = require('../../inventory/stock.service');
 const { describeItems, transferNow } = require('../../inventory/transfer.service');
+const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const { listItems, searchIn } = require('../shared/records');
 
@@ -31,10 +32,19 @@ const readTransfer = (body) => {
 
 const routes = {
   async listTransfers(req, res) {
-    return res.json(await listItems(crm.crmStockTransfer, req.query, { where: searchIn(req.query.search, 'transfer_no', 'from_branch_name', 'to_branch_name'), map: toTransfer }));
+    const base = searchIn(req.query.search, 'transfer_no', 'from_branch_name', 'to_branch_name');
+    const user = req.crmUser;
+    const scope = !isUnrestrictedAdmin(user) && user?.branchId
+      ? { AND: [base, { OR: [{ from_branch_id: Number(user.branchId) }, { to_branch_id: Number(user.branchId) }] }] }
+      : base;
+    return res.json(await listItems(crm.crmStockTransfer, req.query, { where: scope, map: toTransfer }));
   },
   async createTransfer(req, res) {
     const input = readTransfer(req.body);
+    const user = req.crmUser;
+    if (!isUnrestrictedAdmin(user) && user?.branchId && input.source_branch_id !== Number(user.branchId)) {
+      throw forbidden('Store users can only transfer stock out of their assigned store.');
+    }
     const transfer = await crmTransaction((tx) =>
       transferNow(tx, { fromBranchId: input.source_branch_id, toBranchId: input.dest_branch_id, lines: input.items, notes: input.notes, actor: req.crmUser.name }));
     await recordCrmAudit({
@@ -94,10 +104,18 @@ const routes = {
     return res.json({ item: toRequest(request) });
   },
   async listRequests(req, res) {
-    return res.json(await listItems(crm.crmStockRequest, req.query, { map: toRequest }));
+    const user = req.crmUser;
+    const scope = !isUnrestrictedAdmin(user) && user?.branchId
+      ? { OR: [{ source_branch_id: Number(user.branchId) }, { dest_branch_id: Number(user.branchId) }] }
+      : {};
+    return res.json(await listItems(crm.crmStockRequest, req.query, { where: scope, map: toRequest }));
   },
   async createRequest(req, res) {
     const input = readTransfer(req.body);
+    const user = req.crmUser;
+    if (!isUnrestrictedAdmin(user) && user?.branchId && input.source_branch_id !== Number(user.branchId)) {
+      throw forbidden('Store users can only request stock transfers from their assigned store.');
+    }
     const request = await crmTransaction(async (tx) => {
       const [source, dest] = [await stock.resolveBranch(tx, input.source_branch_id), await stock.resolveBranch(tx, input.dest_branch_id)];
       const items = await describeItems(tx, input.items);
