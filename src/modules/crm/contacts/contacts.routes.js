@@ -7,6 +7,7 @@ const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { mobileOf } = require('../../auth/customerAuth.service');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const { listItems, searchIn, findOr404 } = require('../shared/records');
+const { lookupGstin } = require('./gstin.service');
 
 const router = express.Router();
 const can = (action) => requireCrmPermission('contacts', action);
@@ -197,6 +198,21 @@ for (const [path, type] of Object.entries(CONTACTS)) {
   }));
 
   if (path === 'suppliers') {
+    router.post('/suppliers/gst/lookup', authenticateCrm, can('canView'), handle(async (req, res) => {
+      const details = await lookupGstin(req.body?.gstin, { requestId: req.requestId });
+      const existing = await crm.crmSupplier.findFirst({
+        where: { gstin: { equals: details.gstin, mode: 'insensitive' } },
+        select: { id: true, name: true, gstin: true },
+      });
+      return res.json({
+        success: true,
+        data: details,
+        duplicateSupplier: existing
+          ? { id: existing.id, name: existing.name, gstin: existing.gstin }
+          : null,
+      });
+    }));
+
     router.get(`/suppliers/:id`, authenticateCrm, can('canView'), handle(async (req, res) => {
       const row = await find(req);
       const extras = await fetchSupplierExtrasMap([row.id]);
