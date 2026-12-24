@@ -211,11 +211,53 @@ router.get('/online-orders/:id/load', can('canView'), handle(async (req, res) =>
     },
   });
 }));
+const POS_ALLOWED_STATUSES = ['ACCEPTED_BY_STORE', 'REJECTED'];
+
 router.patch('/online-orders/:id/status', can('canEdit'), handle(async (req, res) => {
   const { status, reason = null, branchId } = req.body || {};
-  const result = await onlineOrders.updateOrderStatus(req.params.id, { status, reason }, { actor: atBranch(req, branchId), requestId: req.requestId, enforceBranchIsolation: true });
+  const normalized = String(status || '').trim().toUpperCase();
+  const actor = atBranch(req, branchId);
+  const { order: current } = await onlineOrders.getOnlineOrderById(req.params.id, { user: actor, enforceBranchIsolation: false });
+  if (!onlineOrders.isUnrestrictedAdmin(actor) && actor.branchId && Number(current.assigned_branch_id) !== Number(actor.branchId)) {
+    const { ApiError } = require('../../../common/http/errors');
+    throw new ApiError(403, 'Forbidden: This order is no longer assigned to your store.');
+  }
+  if (!POS_ALLOWED_STATUSES.includes(normalized)) {
+    const { ApiError } = require('../../../common/http/errors');
+    throw new ApiError(403, 'Forbidden: POS can only Accept or Reject assigned orders. Dispatch and delivery lifecycle are managed by central Admin.');
+  }
+  const result = await onlineOrders.updateOrderStatus(req.params.id, { status: normalized, reason }, { actor, requestId: req.requestId, enforceBranchIsolation: true });
   await audit(req, 'POS_ORDER_STATUS', 'OnlineOrder', result.order.id, `POS updated order ${result.order.order_no} to ${result.order.order_status}`, { newValues: { order_status: result.order.order_status, reason } });
   return res.json({ success: true, ...result });
+}));
+
+router.post('/orders/:id/accept', can('canEdit'), handle(async (req, res) => {
+  const actor = atBranch(req, req.body?.branchId);
+  const { order: current } = await onlineOrders.getOnlineOrderById(req.params.id, { user: actor, enforceBranchIsolation: false });
+  if (!onlineOrders.isUnrestrictedAdmin(actor) && actor.branchId && Number(current.assigned_branch_id) !== Number(actor.branchId)) {
+    const { ApiError } = require('../../../common/http/errors');
+    throw new ApiError(403, 'Forbidden: This order is no longer assigned to your store.');
+  }
+  const result = await onlineOrders.updateOrderStatus(req.params.id, { status: 'ACCEPTED_BY_STORE' }, { actor, requestId: req.requestId, enforceBranchIsolation: true });
+  await audit(req, 'POS_ORDER_ACCEPT', 'OnlineOrder', result.order.id, `POS store accepted order ${result.order.order_no}`);
+  return res.json({ success: true, message: 'Order accepted successfully', ...result });
+}));
+
+router.post('/orders/:id/reject', can('canEdit'), handle(async (req, res) => {
+  const actor = atBranch(req, req.body?.branchId);
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) {
+    const { badRequest } = require('../../../common/http/errors');
+    throw badRequest('Rejection reason is required.');
+  }
+  const { order: current } = await onlineOrders.getOnlineOrderById(req.params.id, { user: actor, enforceBranchIsolation: false });
+  if (!onlineOrders.isUnrestrictedAdmin(actor) && actor.branchId && Number(current.assigned_branch_id) !== Number(actor.branchId)) {
+    const { ApiError } = require('../../../common/http/errors');
+    throw new ApiError(403, 'Forbidden: This order is no longer assigned to your store.');
+  }
+  const result = await onlineOrders.updateOrderStatus(req.params.id, { status: 'REJECTED', reason }, { actor, requestId: req.requestId, enforceBranchIsolation: true });
+  await audit(req, 'POS_ORDER_REJECT', 'OnlineOrder', result.order.id, `POS store rejected order ${result.order.order_no}: ${reason}`);
+  return res.json({ success: true, message: 'Order rejected successfully', ...result });
 }));
 router.post('/online-orders/:id/handover', can('canEdit'), handle(async (req, res) => {
   const { agentId = null, agentName = 'Delivery Agent' } = req.body || {};
