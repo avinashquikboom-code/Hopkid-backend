@@ -163,9 +163,38 @@ const toRow = ({ variants, images, ...product }) => product;
 const toVariant = ({ inventory, ...variant }) => variant;
 
 async function assertSkuFree({ sku, barcode }, exceptId = 0) {
-  const codes = [sku && { sku }, barcode && { barcode }].filter(Boolean);
-  const clash = codes.length && (await crm.crmProduct.findFirst({ where: { OR: codes, id: { not: exceptId } } }));
-  if (clash) throw conflict(`This SKU or barcode is already used by ${clash.name}.`, { code: 'DUPLICATE' });
+  const cleanSku = typeof sku === 'string' ? sku.trim() : '';
+  const cleanBarcode = typeof barcode === 'string' ? barcode.trim() : '';
+  if (cleanSku) {
+    const skuClash = await crm.crmProduct.findFirst({
+      where: { sku: { equals: cleanSku, mode: 'insensitive' }, id: { not: exceptId } },
+      select: { id: true, name: true, item_code: true, sku: true },
+    });
+    if (skuClash) {
+      const ref = skuClash.item_code ? ` (${skuClash.item_code})` : '';
+      throw conflict(`SKU "${cleanSku}" is already assigned to product "${skuClash.name}"${ref}.`, {
+        code: 'DUPLICATE_SKU',
+        field: 'sku',
+        conflictProductId: skuClash.id,
+        conflictProductName: skuClash.name,
+      });
+    }
+  }
+  if (cleanBarcode) {
+    const barcodeClash = await crm.crmProduct.findFirst({
+      where: { barcode: { equals: cleanBarcode, mode: 'insensitive' }, id: { not: exceptId } },
+      select: { id: true, name: true, item_code: true, barcode: true },
+    });
+    if (barcodeClash) {
+      const ref = barcodeClash.item_code ? ` (${barcodeClash.item_code})` : '';
+      throw conflict(`Barcode "${cleanBarcode}" is already assigned to product "${barcodeClash.name}"${ref}.`, {
+        code: 'DUPLICATE_BARCODE',
+        field: 'barcode',
+        conflictProductId: barcodeClash.id,
+        conflictProductName: barcodeClash.name,
+      });
+    }
+  }
 }
 
 const sanitizeImages = (raw) => {

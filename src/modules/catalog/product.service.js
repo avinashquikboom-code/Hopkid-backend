@@ -54,16 +54,70 @@ async function withTaxonomyNames(tx, data) {
 }
 
 async function assertCodesFree(tx, variants) {
-  const seen = new Set();
+  const seenItemCodes = new Set();
+  const seenBarcodes = new Set();
   for (const v of variants) {
-    for (const code of [v.item_code, v.barcode]) {
-      if (!code) continue;
-      const where = { OR: [{ item_code: code }, { barcode: code }], ...(v.id ? { id: { not: v.id } } : {}) };
-      const clash = await tx.crmVariant.findFirst({ where, select: { product_name: true } });
-      if (clash) throw conflict(`The code "${code}" is already used by ${clash.product_name}.`, { code: 'DUPLICATE' });
+    const itemCode = typeof v.item_code === 'string' ? v.item_code.trim() : '';
+    const barcode = typeof v.barcode === 'string' ? v.barcode.trim() : '';
+    const excludeSelf = v.id ? { id: { not: Number(v.id) } } : {};
+
+    if (itemCode) {
+      const key = itemCode.toLowerCase();
+      if (seenItemCodes.has(key)) {
+        throw conflict(`Variant Item Code "${itemCode}" is used more than once in this product.`, {
+          code: 'DUPLICATE_ITEM_CODE',
+          field: 'item_code',
+        });
+      }
+      seenItemCodes.add(key);
+
+      const clash = await tx.crmVariant.findFirst({
+        where: {
+          OR: [
+            { item_code: { equals: itemCode, mode: 'insensitive' } },
+            { barcode: { equals: itemCode, mode: 'insensitive' } },
+          ],
+          ...excludeSelf,
+        },
+        select: { id: true, product_id: true, product_name: true, item_code: true, barcode: true },
+      });
+      if (clash) {
+        const matchedField = clash.item_code?.toLowerCase() === key ? 'item_code' : 'barcode';
+        throw conflict(
+          `Variant Item Code "${itemCode}" is already assigned to product "${clash.product_name}" (${matchedField === 'barcode' ? 'barcode' : 'item code'}).`,
+          { code: 'DUPLICATE_ITEM_CODE', field: 'item_code', conflictProductId: clash.product_id }
+        );
+      }
     }
-    if (v.item_code && seen.has(v.item_code)) throw conflict(`The SKU "${v.item_code}" is used twice.`, { code: 'DUPLICATE' });
-    seen.add(v.item_code);
+
+    if (barcode) {
+      const key = barcode.toLowerCase();
+      if (seenBarcodes.has(key)) {
+        throw conflict(`Barcode "${barcode}" is used more than once in this product.`, {
+          code: 'DUPLICATE_BARCODE',
+          field: 'barcode',
+        });
+      }
+      seenBarcodes.add(key);
+
+      const clash = await tx.crmVariant.findFirst({
+        where: {
+          OR: [
+            { barcode: { equals: barcode, mode: 'insensitive' } },
+            { item_code: { equals: barcode, mode: 'insensitive' } },
+          ],
+          ...excludeSelf,
+        },
+        select: { id: true, product_id: true, product_name: true, item_code: true, barcode: true },
+      });
+      if (clash) {
+        const matchedField = clash.barcode?.toLowerCase() === key ? 'barcode' : 'item_code';
+        throw conflict(
+          `Barcode "${barcode}" is already assigned to product "${clash.product_name}" (${matchedField === 'barcode' ? 'barcode' : 'item code'}).`,
+          { code: 'DUPLICATE_BARCODE', field: 'barcode', conflictProductId: clash.product_id }
+        );
+      }
+    }
   }
 }
 
