@@ -24,7 +24,7 @@ const { listItems, searchIn, flatten, findOr404 } = require('../shared/records')
 const router = express.Router();
 router.use(authenticateCrm);
 const can = (action) => requireCrmPermission('inventory', action);
-const id = (req) => idOf(req.params.id);
+const id = (req) => idOf(req.params.id, 'product ID');
 const audit = (req, action, product, description) =>
   recordCrmAudit({ req, action, module: 'Products', entityType: 'CrmProduct', entityId: product.id, description });
 
@@ -900,7 +900,7 @@ router.post('/products/:id/variants', can('canEdit'), handle(async (req, res) =>
 router.put('/products/:id/variants/:variantId', can('canEdit'), handle(async (req, res) => {
   await ensureProductMasterSchema();
   const product = await getProduct(id(req));
-  const variantId = idOf(req.params.variantId);
+  const variantId = idOf(req.params.variantId, 'variant ID');
   const existing = product.variants.find((v) => v.id === variantId);
   if (!existing) throw notFound('Variant not found for this product.');
   const [payload] = buildVariantPayloads([{ ...existing, ...req.body, id: variantId }], {
@@ -944,7 +944,7 @@ router.put('/products/:id/variants/:variantId', can('canEdit'), handle(async (re
 router.delete('/products/:id/variants/:variantId', can('canDelete'), handle(async (req, res) => {
   await ensureProductMasterSchema();
   const product = await getProduct(id(req));
-  const variantId = idOf(req.params.variantId);
+  const variantId = idOf(req.params.variantId, 'variant ID');
   const existing = product.variants.find((v) => v.id === variantId);
   if (!existing) throw notFound('Variant not found for this product.');
   const { rows: [{ used }] } = await crmPool.query(
