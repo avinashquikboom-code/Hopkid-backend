@@ -17,7 +17,7 @@ const openRegister = (tx, branch) => tx.crmPosRegister.findFirst({ where: { stat
 
 function assertRegisterBranchAccess(register, user) {
   if (!user || isUnrestrictedAdmin(user)) return;
-  if (user.branchId && register.branch_id && Number(register.branch_id) !== Number(user.branchId)) {
+  if (!user.branchId || !register.branch_id || Number(register.branch_id) !== Number(user.branchId)) {
     throw forbidden('Not authorized to access or close a register from another branch.');
   }
 }
@@ -96,7 +96,7 @@ async function list(query = {}, take = 50, user = null) {
   const unrestricted = !user || isUnrestrictedAdmin(user);
   const branchId = !unrestricted && user?.branchId ? Number(user.branchId) : Number(query.branchId) || null;
   const and = [];
-  if (branchId > 0) and.push({ OR: [{ branch_id: branchId }, { branch_id: null }] });
+  if (branchId > 0) and.push({ branch_id: branchId });
   const status = String(query.status || '').trim().toUpperCase();
   if (status && status !== 'ALL') and.push({ status });
   const search = String(query.search || '').trim();
@@ -135,11 +135,14 @@ async function findOpen(branchId) {
 async function computeSummary(tx, register) {
   const since = register.opened_at;
   const until = register.closed_at || new Date();
-  const branchId = register.branch_id;
+  const branchId = Number(register.branch_id) || null;
 
   const [invoices, cashLogs, expenses, payments, returnRecords] = await Promise.all([
     tx.crmInvoice.findMany({
-      where: { register_id: register.id },
+      where: {
+        register_id: register.id,
+        ...(branchId ? { branch_id: branchId } : {}),
+      },
       select: {
         id: true,
         status: true,
@@ -154,20 +157,24 @@ async function computeSummary(tx, register) {
       where: { register_id: register.id },
       orderBy: { id: 'desc' },
     }),
-    tx.crmExpense.findMany({
-      where: {
-        ...(branchId ? { branch_id: branchId } : {}),
-        createdAt: { gte: since, lte: until },
-      },
-      select: { amount: true, payment_mode: true },
-    }),
-    tx.crmPayment.findMany({
-      where: {
-        ...(branchId ? { branch_id: branchId } : {}),
-        createdAt: { gte: since, lte: until },
-      },
-      select: { party_type: true, txn_type: true, amount: true, payment_mode: true },
-    }),
+    branchId
+      ? tx.crmExpense.findMany({
+          where: {
+            branch_id: branchId,
+            createdAt: { gte: since, lte: until },
+          },
+          select: { amount: true, payment_mode: true },
+        })
+      : [],
+    branchId
+      ? tx.crmPayment.findMany({
+          where: {
+            branch_id: branchId,
+            createdAt: { gte: since, lte: until },
+          },
+          select: { party_type: true, txn_type: true, amount: true, payment_mode: true },
+        })
+      : [],
     tx.crmMasterRecord.findMany({
       where: {
         collection: { in: ['sale_returns', 'exchanges'] },
@@ -272,9 +279,12 @@ async function computeSummary(tx, register) {
     if (['DRAFT', 'CANCELLED', 'REJECTED', 'PENDING_APPROVAL', 'FAILED'].includes(status)) continue;
     if (['CANCELLED', 'FAILED'].includes(refundStatus)) continue;
 
-    // Match register session directly if recorded; otherwise scope strictly by branch_id
-    const matchesRegister = d.register_id && Number(d.register_id) === Number(register.id);
-    const matchesBranch = !d.register_id && (!branchId || Number(d.branch_id) === Number(branchId));
+    // Match register session directly if recorded (and same branch when known); otherwise strictly require matching branch_id
+    const matchesRegister =
+      d.register_id &&
+      Number(d.register_id) === Number(register.id) &&
+      (!branchId || !d.branch_id || Number(d.branch_id) === Number(branchId));
+    const matchesBranch = !d.register_id && !!branchId && Number(d.branch_id) === Number(branchId);
     if (!matchesRegister && !matchesBranch) continue;
 
     const refKey = `${rec.collection}:${d.return_no || d.return_id || rec.id}`;
