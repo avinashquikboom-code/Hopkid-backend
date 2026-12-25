@@ -964,6 +964,263 @@ router.delete('/products/:id/variants/:variantId', can('canDelete'), handle(asyn
   return res.json({ success: true });
 }));
 
+// Variant Stock Level Management (branch-wise min/max/manage thresholds) ----------------------
+
+const VSL_COLLECTION = 'variant_stock_levels';
+
+async function loadMasterNameMap(collection) {
+  const rows = await crm.crmMasterRecord.findMany({ where: { collection }, select: { id: true, name: true } });
+  return new Map(rows.map((r) => [r.id, r.name]));
+}
+
+async function fetchFilteredVariantsWithMeta(query = {}) {
+  const q = String(query.search ?? query.q ?? '').trim().toLowerCase();
+  const patternCode = String(query.patternCode || '').trim().toLowerCase();
+  const categoryId = Number(query.categoryId) || null;
+  const subCategoryId = Number(query.subCategoryId) || null;
+  const brandId = Number(query.brandId) || null;
+  const departmentName = String(query.departmentName || '').trim().toLowerCase();
+
+  const pWhere = { active: 1 };
+  if (categoryId) pWhere.category_id = categoryId;
+  if (subCategoryId) pWhere.sub_category_id = subCategoryId;
+  if (brandId) pWhere.brand_id = brandId;
+  if (patternCode) pWhere.pattern_code = { contains: patternCode, mode: 'insensitive' };
+
+  const products = await crm.crmProduct.findMany({
+    where: pWhere,
+    select: {
+      id: true,
+      name: true,
+      sku: true,
+      item_code: true,
+      pattern_code: true,
+      brand_id: true,
+      brand_name: true,
+      category_id: true,
+      category_name: true,
+      sub_category_id: true,
+      sub_category_name: true,
+    },
+    take: 500,
+  });
+  if (products.length === 0) return [];
+  const pMap = new Map(products.map((p) => [p.id, p]));
+  const variants = await crm.crmVariant.findMany({
+    where: { product_id: { in: Array.from(pMap.keys()) }, active: 1 },
+    orderBy: { id: 'desc' },
+    take: 1000,
+  });
+
+  return variants
+    .map((v) => {
+      const p = pMap.get(v.product_id);
+      return {
+        product_id: v.product_id,
+        variant_id: v.id,
+        department_name: p?.category_name || 'General',
+        category_id: p?.category_id ?? null,
+        category_name: p?.category_name || '—',
+        sub_category_id: p?.sub_category_id ?? null,
+        sub_category_name: p?.sub_category_name || '—',
+        brand_id: p?.brand_id ?? null,
+        brand_name: p?.brand_name || '—',
+        design_no: p?.pattern_code || '',
+        barcode: v.barcode ? String(v.barcode).trim() : '',
+        product_name: v.product_name || p?.name || '',
+        item_code: v.item_code || '',
+        variant_label: `${v.size_name || '—'} / ${v.color_name || '—'}`,
+        size_name: v.size_name || '—',
+        color_name: v.color_name || '—',
+      };
+    })
+    .filter((row) => {
+      if (departmentName && !row.department_name.toLowerCase().includes(departmentName)) return false;
+      if (q) {
+        const hay = `${row.product_name} ${row.design_no} ${row.barcode} ${row.item_code} ${row.brand_name} ${row.category_name} ${row.variant_label}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+}
+
+router.get('/variant-stock-levels', can('canView'), handle(async (req, res) => {
+  const branchId = Number(req.query.branchId ?? req.query.branch_id) || null;
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 25));
+
+  const [levelRows, branches, eligible] = await Promise.all([
+    crm.crmMasterRecord.findMany({ where: { collection: VSL_COLLECTION }, orderBy: { id: 'desc' } }),
+    crm.crmBranch.findMany({ select: { id: true, name: true } }),
+    fetchFilteredVariantsWithMeta(req.query),
+  ]);
+  const bMap = new Map(branches.map((b) => [b.id, b.name]));
+  const vMap = new Map(eligible.map((v) => [v.variant_id, v]));
+
+  const hasFilter = Boolean(req.query.search || req.query.q || req.query.categoryId || req.query.subCategoryId || req.query.brandId || req.query.patternCode);
+  const enriched = levelRows
+    .map((rec) => {
+      const d = rec.data && typeof rec.data === 'object' ? rec.data : {};
+      const recBranchId = Number(d.branchId || 0);
+      const recVariantId = Number(d.variantId || 0);
+      if (branchId && recBranchId !== branchId) return null;
+      const vm = vMap.get(recVariantId);
+      if (hasFilter && !vm) return null;
+      return {
+        id: rec.id,
+        branch_id: recBranchId,
+        branch_name: bMap.get(recBranchId) || d.branchName || '—',
+        product_id: Number(d.productId || vm?.product_id || 0),
+        variant_id: recVariantId,
+        department_name: vm?.department_name || d.departmentName || '—',
+        category_name: vm?.category_name || d.categoryName || '—',
+        sub_category_name: vm?.sub_category_name || d.subCategoryName || '—',
+        brand_name: vm?.brand_name || d.brandName || '—',
+        design_no: vm?.design_no || d.designNo || '',
+        barcode: vm?.barcode || d.barcode || '',
+        product_name: vm?.product_name || d.productName || rec.name || '',
+        item_code: vm?.item_code || d.itemCode || '',
+        variant_label: vm?.variant_label || d.variantLabel || '—',
+        is_manage: d.isManage !== false,
+        min_level: Number(d.minLevel || 0),
+        max_level: Number(d.maxLevel || 0),
+      };
+    })
+    .filter(Boolean);
+
+  const total = enriched.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const items = enriched.slice((page - 1) * limit, page * limit);
+  return res.json({ success: true, items, total, page, limit, totalPages });
+}));
+
+router.get('/variant-stock-levels/search-new', can('canView'), handle(async (req, res) => {
+  const branchId = Number(req.query.branchId ?? req.query.branch_id);
+  if (!Number.isInteger(branchId) || branchId <= 0) throw badRequest('Select a valid branch first.');
+
+  const [existingRows, variants] = await Promise.all([
+    crm.crmMasterRecord.findMany({ where: { collection: VSL_COLLECTION }, select: { data: true } }),
+    fetchFilteredVariantsWithMeta(req.query),
+  ]);
+  const configuredSet = new Set(
+    existingRows
+      .filter((r) => Number(r.data?.branchId) === branchId)
+      .map((r) => Number(r.data?.variantId)),
+  );
+  const items = variants
+    .filter((v) => !configuredSet.has(v.variant_id))
+    .map((v) => ({ ...v, is_manage: true, min_level: 0, max_level: 0 }));
+  return res.json({ success: true, items, total: items.length });
+}));
+
+router.get('/variant-stock-levels/load-records', can('canView'), handle(async (req, res) => {
+  const branchId = Number(req.query.branchId ?? req.query.branch_id);
+  if (!Number.isInteger(branchId) || branchId <= 0) throw badRequest('Select a valid branch first.');
+
+  const [existingRows, variants] = await Promise.all([
+    crm.crmMasterRecord.findMany({ where: { collection: VSL_COLLECTION } }),
+    fetchFilteredVariantsWithMeta(req.query),
+  ]);
+  const vMap = new Map(variants.map((v) => [v.variant_id, v]));
+  const items = existingRows
+    .filter((r) => Number(r.data?.branchId) === branchId)
+    .map((r) => {
+      const d = r.data || {};
+      const vm = vMap.get(Number(d.variantId));
+      if (!vm) return null;
+      return {
+        id: r.id,
+        ...vm,
+        is_manage: d.isManage !== false,
+        min_level: Number(d.minLevel || 0),
+        max_level: Number(d.maxLevel || 0),
+      };
+    })
+    .filter(Boolean);
+  return res.json({ success: true, items, total: items.length });
+}));
+
+router.post('/variant-stock-levels/save', can('canEdit'), handle(async (req, res) => {
+  const branchId = Number(req.body?.branchId ?? req.body?.branch_id);
+  const items = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (!Number.isInteger(branchId) || branchId <= 0) throw badRequest('Valid branchId is required.');
+  if (items.length === 0) throw badRequest('No variant stock level rows to save.');
+
+  const branch = await crm.crmBranch.findUnique({ where: { id: branchId }, select: { id: true, name: true } });
+  if (!branch) throw notFound('Selected branch not found.');
+
+  let created = 0;
+  let updated = 0;
+  const errors = [];
+
+  await crmTransaction(async (tx) => {
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i] || {};
+      const variantId = Number(it.variantId ?? it.variant_id);
+      const minLevel = Number(it.minLevel ?? it.min_level ?? 0);
+      const maxLevel = Number(it.maxLevel ?? it.max_level ?? 0);
+      const isManage = it.isManage !== undefined ? Boolean(it.isManage) : Boolean(it.is_manage ?? true);
+
+      if (!Number.isInteger(variantId) || variantId <= 0) {
+        errors.push({ row: i + 1, message: 'Invalid variant ID' });
+        continue;
+      }
+      if (!Number.isFinite(minLevel) || minLevel < 0 || !Number.isFinite(maxLevel) || maxLevel < 0) {
+        errors.push({ row: i + 1, message: 'Min/Max levels cannot be negative' });
+        continue;
+      }
+      if (maxLevel > 0 && minLevel > maxLevel) {
+        errors.push({ row: i + 1, message: 'Min level cannot exceed Max level' });
+        continue;
+      }
+
+      const code = `VSL-${branchId}-${variantId}`;
+      const existing = await tx.crmMasterRecord.findFirst({ where: { collection: VSL_COLLECTION, code } });
+      const data = {
+        branchId,
+        branchName: branch.name,
+        variantId,
+        productId: Number(it.productId ?? it.product_id ?? existing?.data?.productId ?? 0),
+        productName: String(it.productName ?? it.product_name ?? existing?.data?.productName ?? ''),
+        itemCode: String(it.itemCode ?? it.item_code ?? existing?.data?.itemCode ?? ''),
+        barcode: String(it.barcode ?? existing?.data?.barcode ?? ''),
+        designNo: String(it.designNo ?? it.design_no ?? existing?.data?.designNo ?? ''),
+        variantLabel: String(it.variantLabel ?? it.variant_label ?? existing?.data?.variantLabel ?? ''),
+        brandName: String(it.brandName ?? it.brand_name ?? existing?.data?.brandName ?? ''),
+        categoryName: String(it.categoryName ?? it.category_name ?? existing?.data?.categoryName ?? ''),
+        subCategoryName: String(it.subCategoryName ?? it.sub_category_name ?? existing?.data?.subCategoryName ?? ''),
+        departmentName: String(it.departmentName ?? it.department_name ?? existing?.data?.departmentName ?? ''),
+        isManage,
+        minLevel: Math.floor(minLevel),
+        maxLevel: Math.floor(maxLevel),
+        updatedBy: req.crmUser?.name || 'Admin',
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (existing) {
+        await tx.crmMasterRecord.update({ where: { id: existing.id }, data: { name: data.productName || code, data } });
+        updated += 1;
+      } else {
+        await tx.crmMasterRecord.create({
+          data: { collection: VSL_COLLECTION, code, name: data.productName || code, data, active: 1 },
+        });
+        created += 1;
+      }
+    }
+  });
+
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Inventory',
+    entityType: 'VariantStockLevel',
+    entityId: branchId,
+    description: `Saved variant stock levels for ${branch.name} (${created} created, ${updated} updated)`,
+  });
+
+  return res.json({ success: true, created, updated, errors });
+}));
+
 // Variants and barcodes -----------------------------------------------------------------------
 
 /** Attaches store-specific stock and parent product active/image metadata to variant rows. */

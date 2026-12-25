@@ -11,7 +11,9 @@ const { MODULES, PERMISSION_TREE, toPermissionMap, toChildRightsMap } = require(
 const can = (action) => requireCrmPermission('user_management', action);
 const WITH_NAMES = { role: { select: { name: true } }, branch: { select: { name: true } } };
 
-const toUser = (u) => ({
+const PROFILE_COLLECTION = 'user_profiles';
+
+const toUser = (u, profile = null) => ({
   id: u.id,
   username: u.username,
   name: u.name,
@@ -20,10 +22,54 @@ const toUser = (u) => ({
   role_name: u.role?.name ?? null,
   branch_id: u.branchId,
   branch_name: u.branch?.name ?? null,
+  company_name: profile?.company_name || 'Hopkid Retail',
+  mobile: profile?.mobile || '',
+  alt_mobile: profile?.alt_mobile || '',
+  gender: profile?.gender || 'Male',
+  dob: profile?.dob || '',
+  address: profile?.address || '',
+  profile_image: profile?.profile_image || '',
   active: u.active,
   lastLoginAt: u.lastLoginAt,
   createdAt: u.createdAt,
 });
+
+async function loadProfilesMap(userIds) {
+  if (!userIds.length) return new Map();
+  const rows = await crm.crmMasterRecord.findMany({
+    where: { collection: PROFILE_COLLECTION, code: { in: userIds.map(String) } },
+  });
+  const map = new Map();
+  for (const r of rows) {
+    map.set(Number(r.code), r.data || {});
+  }
+  return map;
+}
+
+async function saveUserProfile(userId, body = {}) {
+  const code = String(userId);
+  const existing = await crm.crmMasterRecord.findFirst({
+    where: { collection: PROFILE_COLLECTION, code },
+  });
+  const prev = existing?.data && typeof existing.data === 'object' ? existing.data : {};
+  const data = {
+    company_name: body.company_name !== undefined ? String(body.company_name || '').trim() : (prev.company_name || 'Hopkid Retail'),
+    mobile: body.mobile !== undefined ? String(body.mobile || '').trim() : (prev.mobile || ''),
+    alt_mobile: body.alt_mobile !== undefined ? String(body.alt_mobile || '').trim() : (prev.alt_mobile || ''),
+    gender: body.gender !== undefined ? String(body.gender || 'Male').trim() : (prev.gender || 'Male'),
+    dob: body.dob !== undefined ? String(body.dob || '').trim() : (prev.dob || ''),
+    address: body.address !== undefined ? String(body.address || '').trim() : (prev.address || ''),
+    profile_image: body.profile_image !== undefined ? String(body.profile_image || '').trim() : (prev.profile_image || ''),
+  };
+  if (existing) {
+    await crm.crmMasterRecord.update({ where: { id: existing.id }, data: { data } });
+  } else {
+    await crm.crmMasterRecord.create({
+      data: { collection: PROFILE_COLLECTION, code, name: `User #${userId}`, data, active: 1 },
+    });
+  }
+  return data;
+}
 
 const audit = (req, action, entity, description) =>
   recordCrmAudit({ req, action, module: entity.username ? 'Users' : 'Roles', entityType: entity.username ? 'CrmUser' : 'CrmRole', entityId: entity.id, description });
@@ -91,15 +137,23 @@ const saveUser = (user, data) =>
 
 usersRouter.get('/', can('canView'), handle(async (_req, res) => {
   const rows = await crm.crmUser.findMany({ include: WITH_NAMES, orderBy: { id: 'desc' } });
-  return res.json({ items: rows.map(toUser) });
+  const profiles = await loadProfilesMap(rows.map((u) => u.id));
+  return res.json({ items: rows.map((u) => toUser(u, profiles.get(u.id))) });
+}));
+
+usersRouter.get('/:id', can('canView'), handle(async (req, res) => {
+  const user = await findUser(idOf(req.params.id));
+  const profiles = await loadProfilesMap([user.id]);
+  return res.json({ item: toUser(user, profiles.get(user.id)) });
 }));
 
 usersRouter.post('/', can('canCreate'), handle(async (req, res) => {
   const data = await readUser(req.body);
   await assertMayManage(req, null, data.roleId);
   const user = await crm.crmUser.create({ data, include: WITH_NAMES });
+  const profile = await saveUserProfile(user.id, req.body);
   await audit(req, 'CREATE', user, `Created CRM user ${user.username}`);
-  return res.status(201).json({ item: toUser(user) });
+  return res.status(201).json({ item: toUser(user, profile) });
 }));
 
 usersRouter.put('/:id', can('canEdit'), handle(async (req, res) => {
@@ -107,8 +161,9 @@ usersRouter.put('/:id', can('canEdit'), handle(async (req, res) => {
   const { username, ...data } = await readUser(req.body, { partial: true });
   await assertMayManage(req, user, data.roleId);
   const saved = await saveUser(user, data);
+  const profile = await saveUserProfile(saved.id, req.body);
   await audit(req, 'UPDATE', saved, `Updated CRM user ${saved.username}`);
-  return res.json({ item: toUser(saved) });
+  return res.json({ item: toUser(saved, profile) });
 }));
 
 usersRouter.patch('/:id/status', can('canEdit'), handle(async (req, res) => {
