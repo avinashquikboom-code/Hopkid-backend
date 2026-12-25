@@ -6,7 +6,7 @@ const { handle } = require('../../../common/http/respond');
 const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { SUPER_ADMIN, authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
-const { MODULES, toPermissionMap } = require('./permissions');
+const { MODULES, PERMISSION_TREE, toPermissionMap, toChildRightsMap } = require('./permissions');
 
 const can = (action) => requireCrmPermission('user_management', action);
 const WITH_NAMES = { role: { select: { name: true } }, branch: { select: { name: true } } };
@@ -152,15 +152,64 @@ async function findRole(id) {
   return role;
 }
 
-rolesRouter.get('/', can('canView'), handle(async (_req, res) => res.json({ items: await crm.crmRole.findMany({ orderBy: { id: 'asc' } }), modules: MODULES })));
+async function presentRole(role) {
+  const raw = role.permissions && typeof role.permissions === 'object' ? role.permissions : {};
+  const meta = raw.__meta && typeof raw.__meta === 'object' ? raw.__meta : {};
+  const permissions = toPermissionMap(raw);
+  const rights = toChildRightsMap(meta.rights);
+  const userCount = await crm.crmUser.count({ where: { roleId: role.id } });
+  return {
+    id: role.id,
+    code: meta.code || `ROLE-${String(role.id).padStart(3, '0')}`,
+    name: role.name,
+    description: meta.description || '',
+    is_default: Boolean(meta.isDefault),
+    user_count: userCount,
+    permissions,
+    rights,
+    createdAt: role.createdAt,
+    updatedAt: role.updatedAt,
+  };
+}
+
+function buildRolePermissionsBlob(existingRaw, body, nextPermissions) {
+  const prevMeta = existingRaw?.__meta && typeof existingRaw.__meta === 'object' ? existingRaw.__meta : {};
+  const code = body.code !== undefined ? String(body.code || '').trim().toUpperCase() : prevMeta.code || '';
+  const description = body.description !== undefined ? String(body.description || '').trim() : prevMeta.description || '';
+  const isDefault = body.is_default !== undefined ? Boolean(body.is_default) : body.isDefault !== undefined ? Boolean(body.isDefault) : Boolean(prevMeta.isDefault);
+  const rights = body.rights !== undefined ? toChildRightsMap(body.rights) : toChildRightsMap(prevMeta.rights);
+  return {
+    ...(nextPermissions || toPermissionMap(existingRaw)),
+    __meta: { code, description, isDefault, rights },
+  };
+}
+
+rolesRouter.get('/', can('canView'), handle(async (_req, res) => {
+  const rows = await crm.crmRole.findMany({ orderBy: { id: 'asc' } });
+  const items = await Promise.all(rows.map(presentRole));
+  return res.json({ items, modules: MODULES, permissionTree: PERMISSION_TREE });
+}));
+
+rolesRouter.get('/:id', can('canView'), handle(async (req, res) => {
+  const role = await findRole(idOf(req.params.id));
+  return res.json({ item: await presentRole(role), modules: MODULES, permissionTree: PERMISSION_TREE });
+}));
 
 rolesRouter.post('/', can('canCreate'), handle(async (req, res) => {
   const { name } = parseFields(req.body, { name: f.string({ required: true, max: 80 }) });
+  const code = String(req.body?.code || '').trim().toUpperCase();
+  if (code) {
+    const existingAll = await crm.crmRole.findMany({ select: { id: true, permissions: true } });
+    if (existingAll.some((r) => String(r.permissions?.__meta?.code || '').toUpperCase() === code)) {
+      throw conflict(`Role Code "${code}" is already in use.`);
+    }
+  }
   const permissions = toPermissionMap(req.body?.permissions);
   assertWithinOwnAccess(req, permissions);
-  const role = await crm.crmRole.create({ data: { name, permissions } });
+  const blob = buildRolePermissionsBlob({}, req.body || {}, permissions);
+  const role = await crm.crmRole.create({ data: { name, permissions: blob } });
   await audit(req, 'CREATE', role, `Created CRM role ${role.name}`);
-  return res.status(201).json({ item: role });
+  return res.status(201).json({ item: await presentRole(role) });
 }));
 
 async function updateRole(req, res) {
@@ -168,11 +217,22 @@ async function updateRole(req, res) {
   const { name } = parseFields(req.body, { name: f.string({ required: true, max: 80 }) }, { partial: true });
   // Access checks look for this role by its name.
   if (role.name === SUPER_ADMIN) throw badRequest('The Super Admin role always has full access and cannot be changed.');
-  const permissions = req.body?.permissions === undefined ? undefined : toPermissionMap(req.body.permissions);
-  if (permissions) assertWithinOwnAccess(req, permissions);
-  const saved = await crm.crmRole.update({ where: { id: role.id }, data: { name, permissions } });
+  const code = req.body?.code !== undefined ? String(req.body.code || '').trim().toUpperCase() : undefined;
+  if (code) {
+    const existingAll = await crm.crmRole.findMany({ where: { id: { not: role.id } }, select: { id: true, permissions: true } });
+    if (existingAll.some((r) => String(r.permissions?.__meta?.code || '').toUpperCase() === code)) {
+      throw conflict(`Role Code "${code}" is already in use.`);
+    }
+  }
+  const nextPermissions = req.body?.permissions === undefined ? undefined : toPermissionMap(req.body.permissions);
+  if (nextPermissions) assertWithinOwnAccess(req, nextPermissions);
+  const blob = buildRolePermissionsBlob(role.permissions, req.body || {}, nextPermissions);
+  const saved = await crm.crmRole.update({
+    where: { id: role.id },
+    data: { ...(name ? { name } : {}), permissions: blob },
+  });
   await audit(req, 'UPDATE', saved, `Updated CRM role ${saved.name}`);
-  return res.json({ item: saved });
+  return res.json({ item: await presentRole(saved) });
 }
 rolesRouter.put('/:id', can('canEdit'), handle(updateRole));
 rolesRouter.put('/:id/permissions', can('canEdit'), handle(updateRole));
