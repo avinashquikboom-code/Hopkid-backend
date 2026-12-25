@@ -25,20 +25,31 @@ const toNum = (v, fallback = 0) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-/** Sums previously returned quantities per variant_id/item_code for a given original invoice. */
+/** Sums previously returned quantities per variant_id/item_code and collects prior exchange summaries for a given original invoice. */
 async function getReturnedQtyMap(tx, invoiceId, invoiceNo) {
   const rows = await tx.crmMasterRecord.findMany({
     where: { collection: COLLECTION },
-    select: { data: true },
+    select: { id: true, data: true },
   });
   const byVariant = new Map();
   const byCode = new Map();
+  const previousExchanges = [];
   for (const row of rows) {
     const d = row.data || {};
     if (d.status === 'CANCELLED') continue;
     const sameId = invoiceId && Number(d.invoice_id) === Number(invoiceId);
     const sameNo = invoiceNo && String(d.invoice_no || '').toUpperCase() === String(invoiceNo).toUpperCase();
     if (!sameId && !sameNo) continue;
+    previousExchanges.push({
+      id: row.id,
+      return_id: d.return_id || '',
+      exchange_no: d.exchange_no || '',
+      exchange_date: d.exchange_date || '',
+      status: d.status || 'RETURNED',
+      return_amount: money(d.return_amount),
+      new_amount: money(d.new_amount),
+      net_difference: money(d.net_difference ?? (toNum(d.new_amount) - toNum(d.return_amount))),
+    });
     const items = Array.isArray(d.returned_items) ? d.returned_items : [];
     for (const it of items) {
       const qty = Math.max(0, Math.floor(toNum(it.return_qty)));
@@ -50,12 +61,12 @@ async function getReturnedQtyMap(tx, invoiceId, invoiceNo) {
       }
     }
   }
-  return { byVariant, byCode };
+  return { byVariant, byCode, previousExchanges };
 }
 
 /** Formats an invoice with line-level returnable quantities and original pricing/tax. */
 async function enrichInvoiceForReturn(tx, invoice) {
-  const { byVariant, byCode } = await getReturnedQtyMap(tx, invoice.id, invoice.invoice_no);
+  const { byVariant, byCode, previousExchanges } = await getReturnedQtyMap(tx, invoice.id, invoice.invoice_no);
   const rawItems = Array.isArray(invoice.items) ? invoice.items : [];
   const items = rawItems.map((it, idx) => {
     const variantId = Number(it.variant_id) || null;
@@ -119,6 +130,7 @@ async function enrichInvoiceForReturn(tx, invoice) {
     status: invoice.status,
     ref_no: invoice.ref_no || '',
     eligible: String(invoice.status).toUpperCase() === 'COMPLETED',
+    previous_exchanges: previousExchanges,
     items,
   };
 }
@@ -127,7 +139,9 @@ async function enrichInvoiceForReturn(tx, invoice) {
 async function lookupInvoices(query = {}) {
   const q = String(query.q ?? query.search ?? query.invoiceNo ?? query.mobile ?? '').trim();
   const date = String(query.date || '').trim();
+  const branchId = Number(query.branch_id ?? query.branchId);
   const clauses = [{ status: 'COMPLETED' }];
+  if (branchId > 0) clauses.push({ branch_id: branchId });
   if (q) {
     clauses.push({
       OR: [
@@ -389,6 +403,7 @@ async function createExchange(body = {}, user) {
       new_discount_amount: newDiscount,
       new_tax_amount: newTax,
       new_amount: newTotal,
+      net_difference: difference,
       additional_payment: additionalPayment,
       refund_amount: refundAmount,
       payment_mode: additionalPayment > 0 ? paymentMode : null,
