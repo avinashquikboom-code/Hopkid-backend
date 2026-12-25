@@ -4,7 +4,7 @@ const { badRequest, conflict, notFound } = require('../../../common/http/errors'
 const { findPage } = require('../../../common/http/pagination');
 const { money } = require('../../../common/utils/documentNumber');
 const { f, parseFields } = require('../../../common/validators/fields');
-const { assignOrderToStore, moveToShopStatus, withBranch } = require('../../orders/onlineOrder.service');
+const { assignOrderToStore, cancelOrder, moveToShopStatus, withBranch } = require('../../orders/onlineOrder.service');
 const { SHOP_TRANSITIONS, shopStatusWhere, paymentStatusWhere } = require('../../orders/orderStatus');
 const { toAdminOrder, toStatusHistory } = require('../../orders/order.presenter');
 const { readPeriod } = require('../../reports/sales.query');
@@ -110,4 +110,18 @@ async function invoice(id) {
   return { invoice: current.invoice, order: current };
 }
 
-module.exports = { list, listAssignableBranches, assignStore, exportRows, stats, get, updateStatus, invoice };
+async function cancel(id, body = {}, { actor, requestId } = {}) {
+  const reason = f.string({ max: 1000 }).convert(body?.reason ?? '', 'reason') || 'Cancelled by admin';
+  const items = Array.isArray(body?.items) && body.items.length > 0 ? body.items : null;
+  const result = await cancelOrder(id, { items, reason }, { actor, requestId });
+  const order = await get(id);
+  return {
+    ...order,
+    alreadyCancelled: result.alreadyCancelled,
+    partial: result.partial,
+    stockRestored: result.restored,
+    restoredBranchId: result.branchId,
+  };
+}
+
+module.exports = { list, listAssignableBranches, assignStore, exportRows, stats, get, updateStatus, cancel, invoice };

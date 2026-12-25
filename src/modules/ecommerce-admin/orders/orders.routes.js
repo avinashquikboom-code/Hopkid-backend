@@ -25,5 +25,7 @@ router.patch('/:id/assign-store', can('orders.update'), handle(async (req, res) 
   ok(res, await orders.assignStore(id(req), req.body, { actor: req.admin, requestId: req.requestId }), { message: 'Order assigned to store' })));
 router.patch('/:id/status', can('orders.update'), handle(async (req, res) =>
   ok(res, await orders.updateStatus(id(req), req.body, { actor: req.admin, requestId: req.requestId }))));
+router.post('/:id/cancel', can('orders.update'), handle(async (req, res) =>
+  ok(res, await orders.cancel(id(req), req.body, { actor: req.admin, requestId: req.requestId }), { message: 'Order cancellation processed' })));
 
 module.exports = router;

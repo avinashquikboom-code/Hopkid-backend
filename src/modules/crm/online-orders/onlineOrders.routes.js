@@ -68,6 +68,19 @@ router.patch('/:id/status', can('canEdit'), handle(async (req, res) => {
   return res.json({ success: true, ...result });
 }));
 
+router.post('/:id/cancel', can('canEdit'), handle(async (req, res) => {
+  const { items = null, reason = null } = req.body || {};
+  const result = await orders.cancelOrder(req.params.id, { items, reason }, context(req));
+  await audit(
+    req,
+    result.partial ? 'PARTIAL_CANCEL_ORDER' : 'CANCEL_ORDER',
+    result.order,
+    `${result.partial ? 'Partially cancelled' : 'Cancelled'} online order ${result.order.order_no} (restored ${result.restored?.length || 0} variant(s))`,
+    { order_status: result.order.order_status, reason, restored: result.restored, branchId: result.branchId }
+  );
+  return res.json({ success: true, ...result });
+}));
+
 router.post('/:id/assign-delivery', can('canEdit'), handle(async (req, res) => {
   const { agentId, agent_id, agentName, agent_name } = req.body || {};
   const result = await orders.assignDeliveryAgent(req.params.id, { agentId: agentId ?? agent_id, agentName: agentName ?? agent_name }, context(req));

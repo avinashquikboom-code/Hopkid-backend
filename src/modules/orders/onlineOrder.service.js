@@ -329,10 +329,57 @@ async function holdStock(tx, order, actor) {
 /** Orders from before stock_branch_id existed hold their stock in the store they are assigned to. */
 const holdingBranchId = (order) => order.stock_branch_id ?? order.assigned_branch_id;
 
+/** Remaining uncancelled stock lines for an order (respects prior partial cancellations). */
+const remainingStockLines = (order) =>
+  itemsOf(order)
+    .filter((it) => it.variant_id)
+    .map((it) => {
+      const ordered = Math.max(1, Math.trunc(Number(it.qty)) || 1);
+      const cancelled = Math.max(0, Math.trunc(Number(it.cancelled_qty) || 0));
+      return { variantId: Number(it.variant_id), qty: Math.max(0, ordered - cancelled) };
+    })
+    .filter((l) => l.qty > 0);
+
+/**
+ * Restores deducted stock or releases reserved stock back to the order's EXACT original branch.
+ * Never falls back to a default warehouse or the logged-in user's branch.
+ * Idempotent via `cancelRef` checked in CrmStockMovement inside the caller's transaction.
+ */
+async function restoreOrderStockOnCancel(tx, order, { lines, actor, cancelRef, reason }) {
+  const mode = order.stock_deducted ? 'DEDUCTED' : order.stock_reserved ? 'RESERVED' : null;
+  if (!mode) return { restored: [], skipped: [], mode: null, branchId: null };
+
+  const branchId = holdingBranchId(order);
+  if (!branchId) {
+    throw badRequest(`Cannot restore stock for order ${order.order_no}: original assigned branch is missing.`);
+  }
+  const targetLines = (lines || remainingStockLines(order)).filter((l) => l.variantId && Number(l.qty) > 0);
+  if (!targetLines.length) return { restored: [], skipped: [], mode, branchId };
+
+  const branch = await tx.crmBranch.findUnique({ where: { id: Number(branchId) } });
+  if (!branch) {
+    throw badRequest(`Original branch (#${branchId}) for order ${order.order_no} no longer exists.`);
+  }
+
+  const result = await stock.restoreCancelledStock(tx, {
+    lines: targetLines,
+    branch,
+    mode,
+    info: {
+      reference: cancelRef || `CANCEL:${order.order_no}:FULL`,
+      referenceType: 'ORDER_CANCELLATION',
+      reason: reason || `Stock restored on cancellation of ${order.order_no}`,
+      actor: actorName(actor),
+    },
+  });
+  return { ...result, mode, branchId: branch.id, branchName: branch.name };
+}
+
 async function releaseReservation(tx, order, actor) {
   if (!order.stock_reserved || order.stock_deducted || !holdingBranchId(order)) return;
-  const branch = await stock.resolveBranch(tx, holdingBranchId(order));
-  await stock.releaseStock(tx, { lines: stockLines(order), branch, info: stockInfo(order, actor) });
+  const branch = await tx.crmBranch.findUnique({ where: { id: Number(holdingBranchId(order)) } });
+  if (!branch) return;
+  await stock.releaseStock(tx, { lines: remainingStockLines(order), branch, info: stockInfo(order, actor) });
 }
 
 async function assignStep(tx, order, { branchId, reason, force, actor, requestId }) {
@@ -418,12 +465,39 @@ async function statusStep(tx, order, { status, reason, actor, requestId }) {
   if (status === 'ASSIGNED_TO_STORE') throw badRequest('Choose a store to assign this order to.');
 
   const data = { order_status: status };
-  if (status === 'REJECTED') data.rejection_reason = reason;
-  if (status === 'CANCELLED') data.cancel_reason = reason;
-  // An order that a store turned down keeps its goods until another store takes it.
+  if (status === 'REJECTED') {
+    data.rejection_reason = reason;
+    // Release/restore the rejecting store's stock so it is not locked up; next reassignment will reserve on the new store.
+    await restoreOrderStockOnCancel(tx, order, {
+      lines: remainingStockLines(order),
+      actor,
+      cancelRef: `REJECT:${order.order_no}:${order.id}:${Date.now()}`,
+      reason: reason || `Order rejected by store (${order.order_no})`,
+    });
+    Object.assign(data, { stock_reserved: false, stock_deducted: false, stock_branch_id: null });
+  }
   if (status === 'CANCELLED') {
-    await releaseReservation(tx, order, actor);
-    if (!order.stock_deducted) Object.assign(data, { stock_reserved: false, stock_branch_id: null });
+    data.cancel_reason = reason;
+    const cancelRef = `CANCEL:${order.order_no}:FULL`;
+    const restoration = await restoreOrderStockOnCancel(tx, order, {
+      lines: remainingStockLines(order),
+      actor,
+      cancelRef,
+      reason: reason || `Order cancelled (${order.order_no})`,
+    });
+    const restoredMap = new Map(restoration.restored.map((r) => [r.variantId, r.qty]));
+    data.items = itemsOf(order).map((it) => {
+      const ordered = Math.max(1, Math.trunc(Number(it.qty)) || 1);
+      const prevRestored = Math.max(0, Math.trunc(Number(it.stock_restored_qty) || 0));
+      const added = it.variant_id ? restoredMap.get(Number(it.variant_id)) || 0 : 0;
+      return {
+        ...it,
+        cancelled_qty: ordered,
+        item_status: 'CANCELLED',
+        stock_restored_qty: prevRestored + added,
+      };
+    });
+    Object.assign(data, { stock_reserved: false, stock_deducted: false, stock_branch_id: null });
     await coupons.reverseRedemption(tx, { order_id: order.id });
     await refundVoucher(tx, order.voucher_code, order.voucher_amount);
   }
@@ -438,6 +512,177 @@ async function statusStep(tx, order, { status, reason, actor, requestId }) {
   const updated = await tx.onlineOrder.update({ where: { id: order.id }, data });
   await recordHistory(tx, order, { action: ACTIONS[status] || 'STATUS_CHANGE', newStatus: status, reason, actor, requestId });
   return updated;
+}
+
+/**
+ * Cancels an entire order or specific line items inside a single DB transaction.
+ * Restores deducted stock or releases reserved stock back to the order's original assigned branch.
+ * Idempotent: repeating a full cancellation returns `alreadyCancelled: true` without touching stock.
+ * Never modifies payment refund status (cancellation and refund remain separate workflows).
+ */
+async function cancelOrder(id, { items = null, reason = null } = {}, { actor = null, requestId = null, enforceBranchIsolation = false, isCustomer = false } = {}) {
+  const note = String(reason || '').trim() || (isCustomer ? 'Cancelled by customer' : 'Order cancelled');
+  const isPartial = Array.isArray(items) && items.length > 0;
+
+  return crmTransaction(async (tx) => {
+    const order = await lockOrder(tx, id);
+    if (!isCustomer) {
+      assertBranchAccess(order, actor, enforceBranchIsolation, 'Not authorized to cancel an order assigned to another branch');
+    }
+
+    // Idempotent full cancellation: already cancelled order must never restore stock twice.
+    if (order.order_status === 'CANCELLED') {
+      return { order, alreadyCancelled: true, partial: false, restored: [], skipped: [] };
+    }
+
+    if (['DELIVERED', 'COMPLETED'].includes(order.order_status)) {
+      throw badRequest(`Cannot cancel an order that is already ${order.order_status}.`);
+    }
+    if (isCustomer && order.order_status === 'DISPATCHED') {
+      throw badRequest('This order has already been dispatched and cannot be cancelled online.');
+    }
+
+    // Full cancellation
+    if (!isPartial) {
+      const cancelRef = `CANCEL:${order.order_no}:FULL`;
+      const restoration = await restoreOrderStockOnCancel(tx, order, {
+        lines: remainingStockLines(order),
+        actor,
+        cancelRef,
+        reason: note,
+      });
+      const restoredMap = new Map(restoration.restored.map((r) => [r.variantId, r.qty]));
+      const nextItems = itemsOf(order).map((it) => {
+        const ordered = Math.max(1, Math.trunc(Number(it.qty)) || 1);
+        const prevRestored = Math.max(0, Math.trunc(Number(it.stock_restored_qty) || 0));
+        const added = it.variant_id ? restoredMap.get(Number(it.variant_id)) || 0 : 0;
+        return {
+          ...it,
+          cancelled_qty: ordered,
+          item_status: 'CANCELLED',
+          stock_restored_qty: prevRestored + added,
+        };
+      });
+
+      const updated = await tx.onlineOrder.update({
+        where: { id: order.id },
+        data: {
+          order_status: 'CANCELLED',
+          cancel_reason: note,
+          items: nextItems,
+          stock_reserved: false,
+          stock_deducted: false,
+          stock_branch_id: null,
+        },
+      });
+      await coupons.reverseRedemption(tx, { order_id: order.id });
+      await refundVoucher(tx, order.voucher_code, order.voucher_amount);
+      await recordHistory(tx, order, { action: 'CANCELLED', newStatus: 'CANCELLED', reason: note, actor, requestId });
+      return {
+        order: updated,
+        alreadyCancelled: false,
+        partial: false,
+        restored: restoration.restored,
+        skipped: restoration.skipped,
+        branchId: restoration.branchId,
+      };
+    }
+
+    // Partial cancellation
+    const currentItems = itemsOf(order).map((it) => ({ ...it }));
+    const cancelLines = [];
+    let anyChange = false;
+    const partialSeq = Date.now();
+
+    for (const reqItem of items) {
+      const qtyToCancel = Math.trunc(Number(reqItem.qty ?? reqItem.quantity) || 0);
+      if (qtyToCancel <= 0) throw badRequest('Cancelled item quantity must be greater than zero.');
+
+      const idx = currentItems.findIndex((it, i) => {
+        if (reqItem.index !== undefined && i === Number(reqItem.index)) return true;
+        if (reqItem.variantId !== undefined || reqItem.variant_id !== undefined) {
+          return Number(it.variant_id) === Number(reqItem.variantId ?? reqItem.variant_id);
+        }
+        if (reqItem.sku && it.sku) return String(it.sku) === String(reqItem.sku);
+        return false;
+      });
+      if (idx === -1) throw badRequest('One or more requested items were not found in this order.');
+
+      const line = currentItems[idx];
+      const ordered = Math.max(1, Math.trunc(Number(line.qty)) || 1);
+      const alreadyCancelled = Math.max(0, Math.trunc(Number(line.cancelled_qty) || 0));
+      const remaining = ordered - alreadyCancelled;
+      if (qtyToCancel > remaining) {
+        throw badRequest(
+          `Cannot cancel ${qtyToCancel} of ${line.product_name || 'item'}. Only ${remaining} remaining.`
+        );
+      }
+
+      const newCancelled = alreadyCancelled + qtyToCancel;
+      line.cancelled_qty = newCancelled;
+      line.item_status = newCancelled >= ordered ? 'CANCELLED' : 'PARTIALLY_CANCELLED';
+      if (line.variant_id) {
+        cancelLines.push({ variantId: Number(line.variant_id), qty: qtyToCancel });
+      }
+      anyChange = true;
+    }
+
+    if (!anyChange) {
+      return { order, alreadyCancelled: false, partial: true, restored: [], skipped: [] };
+    }
+
+    const allCancelled = currentItems.every((it) => {
+      const ordered = Math.max(1, Math.trunc(Number(it.qty)) || 1);
+      return Math.max(0, Math.trunc(Number(it.cancelled_qty) || 0)) >= ordered;
+    });
+
+    const cancelRef = allCancelled
+      ? `CANCEL:${order.order_no}:FULL`
+      : `CANCEL:${order.order_no}:PARTIAL:${partialSeq}`;
+    const restoration = await restoreOrderStockOnCancel(tx, order, {
+      lines: cancelLines,
+      actor,
+      cancelRef,
+      reason: note,
+    });
+    const restoredMap = new Map(restoration.restored.map((r) => [r.variantId, r.qty]));
+    for (const line of currentItems) {
+      if (line.variant_id && restoredMap.has(Number(line.variant_id))) {
+        const prevRestored = Math.max(0, Math.trunc(Number(line.stock_restored_qty) || 0));
+        line.stock_restored_qty = prevRestored + restoredMap.get(Number(line.variant_id));
+      }
+    }
+
+    const updateData = { items: currentItems };
+    if (allCancelled) {
+      Object.assign(updateData, {
+        order_status: 'CANCELLED',
+        cancel_reason: note,
+        stock_reserved: false,
+        stock_deducted: false,
+        stock_branch_id: null,
+      });
+      await coupons.reverseRedemption(tx, { order_id: order.id });
+      await refundVoucher(tx, order.voucher_code, order.voucher_amount);
+    }
+
+    const updated = await tx.onlineOrder.update({ where: { id: order.id }, data: updateData });
+    await recordHistory(tx, order, {
+      action: allCancelled ? 'CANCELLED' : 'PARTIAL_CANCELLED',
+      newStatus: updated.order_status,
+      reason: note,
+      actor,
+      requestId,
+    });
+    return {
+      order: updated,
+      alreadyCancelled: false,
+      partial: !allCancelled,
+      restored: restoration.restored,
+      skipped: restoration.skipped,
+      branchId: restoration.branchId,
+    };
+  });
 }
 
 function assignOrderToStore(id, { branchId, reason = null, force = false } = {}, { actor = null, requestId = null } = {}) {
@@ -621,7 +866,7 @@ async function getOnlineOrderById(id, { user = null, enforceBranchIsolation = fa
 }
 
 module.exports = {
-  PREPAID_MODES, isUnrestrictedAdmin, itemsOf, stockLines, lockOrder, recordHistory,
-  withBranch, placeOrder, createOnlineOrder, checkOrderStockForBranch, assignOrderToStore, updateOrderStatus, moveToShopStatus, assignDeliveryAgent,
+  PREPAID_MODES, isUnrestrictedAdmin, itemsOf, stockLines, remainingStockLines, lockOrder, recordHistory,
+  withBranch, placeOrder, createOnlineOrder, checkOrderStockForBranch, assignOrderToStore, updateOrderStatus, cancelOrder, restoreOrderStockOnCancel, moveToShopStatus, assignDeliveryAgent,
   listOnlineOrders, getOnlineOrderById, dayStart, nextDay, DATE_RE,
 };
