@@ -161,6 +161,8 @@ router.post('/returns/:id/cancel', can('canEdit'), handle(async (req, res) => {
 const REGISTERS = ['/sales-register', '/registers'];
 router.get('/banks', can('canView'), handle(async (_req, res) => res.json({ success: true, banks: await registers.listActiveBanks() })));
 router.get(REGISTERS, can('canView'), handle(async (req, res) => res.json({ items: await registers.list(req.query, 50, req.crmUser) })));
+router.get(REGISTERS.map((path) => `${path}/consolidated-summary`), can('canView'), handle(async (req, res) =>
+  res.json({ success: true, ...(await registers.getConsolidatedSummary(req.query, req.crmUser)) })));
 router.get(REGISTERS.map((path) => `${path}/:id/summary`), can('canView'), handle(async (req, res) => {
   const data = await registers.getSummary(id(req), req.crmUser);
   return res.json({ success: true, ...data });

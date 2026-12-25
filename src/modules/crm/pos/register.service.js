@@ -15,6 +15,13 @@ const ECOM_MODES = ['ONLINE', 'ECOMMERCE', 'RAZORPAY'];
 const inBranch = (branch) => ({ OR: [{ branch_id: branch.id }, { branch_id: null, branch_name: branch.name }] });
 const openRegister = (tx, branch) => tx.crmPosRegister.findFirst({ where: { status: 'OPEN', ...inBranch(branch) }, orderBy: { id: 'desc' } });
 
+const canViewAllStores = (user) => {
+  if (!user) return false;
+  if (isUnrestrictedAdmin(user)) return true;
+  const role = String(user.roleName || user.role || '').toLowerCase();
+  return role.includes('warehouse') || role.includes('ho manager') || role.includes('ho_manager') || role.includes('head office');
+};
+
 function assertRegisterBranchAccess(register, user) {
   if (!user || isUnrestrictedAdmin(user)) return;
   if (!user.branchId || !register.branch_id || Number(register.branch_id) !== Number(user.branchId)) {
@@ -93,8 +100,12 @@ async function present(registers) {
 }
 
 async function list(query = {}, take = 50, user = null) {
-  const unrestricted = !user || isUnrestrictedAdmin(user);
-  const branchId = !unrestricted && user?.branchId ? Number(user.branchId) : Number(query.branchId) || null;
+  const allowAll = !user || canViewAllStores(user);
+  const requestedBranchId = Number(query.branchId ?? query.branch_id) || null;
+  if (!allowAll && user?.branchId && requestedBranchId && requestedBranchId !== Number(user.branchId)) {
+    throw forbidden('Not authorized to view registers from another store.');
+  }
+  const branchId = !allowAll && user?.branchId ? Number(user.branchId) : requestedBranchId;
   const and = [];
   if (branchId > 0) and.push({ branch_id: branchId });
   const status = String(query.status || '').trim().toUpperCase();
@@ -629,14 +640,93 @@ const cashControl = (id, body, user) =>
     return tx.crmCashControlLog.create({ data: { ...input, register_id: id } });
   });
 
+async function getConsolidatedSummary(query = {}, user = null) {
+  const allowAll = !user || canViewAllStores(user);
+  const requestedBranchId = Number(query.branchId ?? query.branch_id) || null;
+  if (!allowAll && user?.branchId && requestedBranchId && requestedBranchId !== Number(user.branchId)) {
+    throw forbidden('Not authorized to access financial data from another store.');
+  }
+  const scopedBranchId = !allowAll && user?.branchId ? Number(user.branchId) : requestedBranchId;
+
+  const and = [];
+  if (scopedBranchId > 0) and.push({ branch_id: scopedBranchId });
+  if (query.status && String(query.status).toUpperCase() !== 'ALL') {
+    and.push({ status: String(query.status).toUpperCase() });
+  }
+  if (query.startDate) {
+    const d = new Date(String(query.startDate));
+    if (!Number.isNaN(d.getTime())) and.push({ opened_at: { gte: d } });
+  }
+  if (query.endDate) {
+    const d = new Date(`${String(query.endDate)}T23:59:59.999Z`);
+    if (!Number.isNaN(d.getTime())) and.push({ opened_at: { lte: d } });
+  }
+
+  const registers = await crm.crmPosRegister.findMany({
+    where: and.length > 0 ? { AND: and } : {},
+    orderBy: { id: 'desc' },
+    take: 200,
+  });
+
+  const totals = {
+    register_count: registers.length,
+    open_registers: registers.filter((r) => r.status === 'OPEN').length,
+    opening_cash: 0,
+    added_cash: 0,
+    cash_payment: 0,
+    card_payment: 0,
+    upi_payment: 0,
+    ecommerce_payment: 0,
+    wallet_payment: 0,
+    sales_return: 0,
+    cash_refund: 0,
+    bank_refund: 0,
+    upi_refund: 0,
+    store_credit_refund: 0,
+    pay_later: 0,
+    pay_later_received: 0,
+    withdrawal: 0,
+    gross_sales: 0,
+    net_sales: 0,
+    system_cash: 0,
+    counted_cash: 0,
+    cash_difference: 0,
+  };
+
+  for (const reg of registers) {
+    const { savedDraft: _ignored, ...s } = await computeSummary(crm, reg);
+    for (const k of [
+      'opening_cash', 'added_cash', 'cash_payment', 'card_payment', 'upi_payment',
+      'ecommerce_payment', 'wallet_payment', 'sales_return', 'cash_refund', 'bank_refund',
+      'upi_refund', 'store_credit_refund', 'pay_later', 'pay_later_received', 'withdrawal',
+      'gross_sales', 'net_sales', 'system_cash',
+    ]) {
+      totals[k] = money(totals[k] + (Number(s[k]) || 0));
+    }
+    if (reg.actual_cash !== null && reg.actual_cash !== undefined) {
+      totals.counted_cash = money(totals.counted_cash + Number(reg.actual_cash || 0));
+      totals.cash_difference = money(totals.cash_difference + (Number(reg.actual_cash || 0) - Number(s.system_cash || 0)));
+    }
+  }
+
+  return {
+    scope: scopedBranchId ? 'SINGLE_STORE' : 'ALL_STORES',
+    branch_id: scopedBranchId,
+    can_view_all_stores: allowAll,
+    totals,
+  };
+}
+
 module.exports = {
   DENOMINATIONS,
+  canViewAllStores,
   openRegister,
   list,
   listActiveBanks,
   findOpen,
   computeSummary,
   getSummary,
+  getConsolidatedSummary,
   open,
   saveTempClose,
   close,
