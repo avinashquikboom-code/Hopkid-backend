@@ -16,6 +16,7 @@ const { router: invoicesRouter } = require('./invoices.routes');
 const { listCombinedPosOrders } = require('./posOrders.service');
 const registers = require('./register.service');
 const exchanges = require('./exchange.service');
+const walkinReturns = require('./walkinReturn.service');
 
 const router = express.Router();
 router.use(authenticateCrm);
@@ -109,6 +110,47 @@ router.post('/exchanges', can('canCreate'), handle(async (req, res) => {
 router.patch('/exchanges/:id/refund', can('canEdit'), handle(async (req, res) => {
   const item = await exchanges.updateRefundStatus(id(req), req.body, req.crmUser);
   await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Updated refund status of ${item.return_id} to ${item.refund_status}`);
+  return res.json({ success: true, item });
+}));
+
+// Walk-in Sale Returns (physical POS sales only — excludes Ecommerce/online orders) -----------
+
+router.get('/returns/lookup', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, items: await walkinReturns.lookupWalkinInvoices(req.query, req.crmUser) })));
+router.get('/returns', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, ...(await walkinReturns.listReturns(req.query, req.crmUser)) })));
+router.get('/returns/:id', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, item: await walkinReturns.getReturn(id(req), req.crmUser) })));
+router.post('/returns', can('canCreate'), handle(async (req, res) => {
+  const result = await walkinReturns.createReturn(req.body, req.crmUser);
+  if (!result.duplicate) {
+    await audit(req, 'CREATE', 'CrmMasterRecord', result.item.id, `Created walk-in return ${result.item.return_no} against ${result.item.invoice_no} (${result.item.status})`);
+  }
+  return res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
+}));
+router.post('/returns/:id/approve', can('canEdit'), handle(async (req, res) => {
+  const item = await walkinReturns.approveReturn(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Approved walk-in return ${item.return_no}`);
+  return res.json({ success: true, item });
+}));
+router.post('/returns/:id/reject', can('canEdit'), handle(async (req, res) => {
+  const item = await walkinReturns.rejectReturn(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Rejected walk-in return ${item.return_no}`);
+  return res.json({ success: true, item });
+}));
+router.patch('/returns/:id/inspect', can('canEdit'), handle(async (req, res) => {
+  const item = await walkinReturns.inspectReturn(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Updated inspection on walk-in return ${item.return_no}`);
+  return res.json({ success: true, item });
+}));
+router.post('/returns/:id/refund', can('canEdit'), handle(async (req, res) => {
+  const item = await walkinReturns.processRefund(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Processed ${item.refund_method} refund ₹${item.refund_amount} for walk-in return ${item.return_no}`);
+  return res.json({ success: true, item });
+}));
+router.post('/returns/:id/cancel', can('canEdit'), handle(async (req, res) => {
+  const item = await walkinReturns.cancelReturn(id(req), req.body, req.crmUser);
+  await audit(req, 'UPDATE', 'CrmMasterRecord', item.id, `Cancelled walk-in return ${item.return_no}`);
   return res.json({ success: true, item });
 }));
 

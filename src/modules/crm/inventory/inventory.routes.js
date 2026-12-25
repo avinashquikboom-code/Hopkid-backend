@@ -966,33 +966,112 @@ router.delete('/products/:id/variants/:variantId', can('canDelete'), handle(asyn
 
 // Variants and barcodes -----------------------------------------------------------------------
 
-const listVariants = handle(async (req, res) =>
-  res.json(await listItems(crm.crmVariant, req.query, { where: searchIn(req.query.search ?? req.query.q, 'product_name', 'item_code', 'barcode') })));
+/** Attaches store-specific stock and parent product active/image metadata to variant rows. */
+async function enrichVariantsWithBranchStock(items, branchId) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const variantIds = items.map((v) => v.id).filter(Boolean);
+  const productIds = Array.from(new Set(items.map((v) => v.product_id).filter(Boolean)));
+
+  const [products, levels] = await Promise.all([
+    productIds.length
+      ? crm.crmProduct.findMany({
+          where: { id: { in: productIds } },
+          select: { id: true, name: true, sku: true, image_url: true, active: true, status: true, tax_rate: true },
+        })
+      : [],
+    branchId && variantIds.length
+      ? crm.crmInventoryLevel.findMany({
+          where: { branch_id: Number(branchId), variant_id: { in: variantIds } },
+          select: { variant_id: true, stock_qty: true },
+        })
+      : [],
+  ]);
+
+  const productMap = new Map(products.map((p) => [p.id, p]));
+  const levelMap = new Map(levels.map((l) => [l.variant_id, Number(l.stock_qty ?? 0)]));
+
+  return items.map((v) => {
+    const p = productMap.get(v.product_id);
+    const hasBranchRow = branchId && levelMap.has(v.id);
+    const branchStock = hasBranchRow ? levelMap.get(v.id) : (branchId ? 0 : Number(v.stock_qty ?? 0));
+    const isActive = p ? (p.active !== 0 && String(p.status || 'ACTIVE').toUpperCase() !== 'INACTIVE' && String(p.status || 'ACTIVE').toUpperCase() !== 'ARCHIVED') : true;
+    return {
+      ...v,
+      sku: v.item_code || p?.sku || '',
+      barcode: v.barcode ? String(v.barcode).trim() : null,
+      image_url: v.image_url || p?.image_url || null,
+      tax_rate: v.tax_rate ?? p?.tax_rate ?? 0,
+      stock_qty: hasBranchRow ? branchStock : Number(v.stock_qty ?? 0),
+      branch_stock_qty: branchId ? (hasBranchRow ? branchStock : 0) : Number(v.stock_qty ?? 0),
+      has_branch_stock: !!hasBranchRow,
+      is_active: isActive,
+      product_status: p?.status || 'ACTIVE',
+    };
+  });
+}
+
+const listVariants = handle(async (req, res) => {
+  const q = String(req.query.search ?? req.query.q ?? '').trim();
+  const branchId = Number(req.query.branchId ?? req.query.branch_id ?? req.crmUser?.branchId) || null;
+  const activeOnly = String(req.query.activeOnly || '').toLowerCase() === 'true';
+
+  const result = await listItems(crm.crmVariant, req.query, {
+    where: q ? searchIn(q, 'product_name', 'item_code', 'barcode', 'size_name', 'color_name') : {},
+  });
+  let items = await enrichVariantsWithBranchStock(result.items || [], branchId);
+  if (activeOnly) {
+    items = items.filter((v) => v.is_active !== false);
+  }
+  return res.json({ ...result, items });
+});
 router.get('/variants', can('canView'), listVariants);
 router.get('/variants/search', can('canView'), listVariants);
 
-const findByCode = (code) => crm.crmVariant.findFirst({ where: { OR: [{ barcode: code }, { item_code: code }] } });
+const findByCode = (code) => {
+  const clean = String(code || '').trim();
+  if (!clean) return null;
+  return crm.crmVariant.findFirst({
+    where: {
+      OR: [
+        { barcode: { equals: clean, mode: 'insensitive' } },
+        { item_code: { equals: clean, mode: 'insensitive' } },
+      ],
+    },
+  });
+};
 const lookup = (codeOf) => handle(async (req, res) => {
   const code = String(codeOf(req) || '').trim();
-  if (!code) throw badRequest('barcode is required');
-  const variant = await findByCode(code);
-  if (!variant) throw notFound('Barcode not found');
+  if (!code) throw badRequest('barcode or SKU is required');
+  const raw = await findByCode(code);
+  if (!raw) throw notFound('Product barcode or SKU not found');
+  const branchId = Number(req.query.branchId ?? req.query.branch_id ?? req.crmUser?.branchId) || null;
+  const [variant] = await enrichVariantsWithBranchStock([raw], branchId);
+  if (!variant || variant.is_active === false) {
+    throw notFound('Product is inactive or unavailable for sale');
+  }
   return res.json({ success: true, variant, item: variant });
 });
-router.get('/lookup', can('canView'), lookup((req) => req.query.barcode || req.query.q));
+router.get('/lookup', can('canView'), lookup((req) => req.query.barcode || req.query.sku || req.query.q));
 router.get('/variants/barcode/:code', can('canView'), lookup((req) => req.params.code));
 
 const findVariant = (req) => findOr404(crm.crmVariant, { id: id(req) }, 'Variant');
 
 router.patch('/variants/:id/barcode', can('canEdit'), handle(async (req, res) => {
   const current = await findVariant(req);
-  const code = f.string({ max: 80 });
-  const data = parseFields(req.body, { barcode: code, item_code: code });
-  const item = await crmTransaction(async (tx) => {
-    await assertCodesFree(tx, [{ ...data, id: current.id }]);
-    return tx.crmVariant.update({ where: { id: current.id }, data });
+  const data = parseFields(req.body, {
+    barcode: f.string({ max: 80, nullable: true }),
+    item_code: f.string({ max: 80, nullable: true }),
   });
-  await audit(req, 'UPDATE', { id: item.product_id }, `Changed the barcode of ${item.product_name} to ${item.barcode}`);
+  const normalizedBarcode = data.barcode !== undefined ? (String(data.barcode || '').trim() || null) : undefined;
+  const updatePayload = {
+    ...(normalizedBarcode !== undefined ? { barcode: normalizedBarcode } : {}),
+    ...(data.item_code ? { item_code: String(data.item_code).trim() } : {}),
+  };
+  const item = await crmTransaction(async (tx) => {
+    await assertCodesFree(tx, [{ ...updatePayload, id: current.id }]);
+    return tx.crmVariant.update({ where: { id: current.id }, data: updatePayload });
+  });
+  await audit(req, 'UPDATE', { id: item.product_id }, `Changed the barcode/SKU of ${item.product_name} to ${item.barcode || item.item_code}`);
   return res.json({ item });
 }));
 
