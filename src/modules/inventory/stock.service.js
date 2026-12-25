@@ -21,6 +21,7 @@ const MOVEMENT = {
   ORDER_RESERVED: 'ORDER_RESERVED',
   ORDER_RELEASED: 'ORDER_RELEASED',
   ORDER_FULFILLED: 'ORDER_FULFILLED',
+  ORDER_CANCELLATION_RETURN: 'ORDER_CANCELLATION_RETURN',
   RETURN_RESTOCKED: 'RETURN_RESTOCKED',
   DAMAGE: 'DAMAGE',
   STOCK_CORRECTION: 'STOCK_CORRECTION',
@@ -207,13 +208,81 @@ async function reserveStock(tx, { lines, branch, info }) {
 }
 
 /** Gives reserved stock back when an order is cancelled, rejected or moved to another branch. */
-async function releaseStock(tx, { lines, branch, info }) {
+async function releaseStock(tx, { lines, branch, info, type = MOVEMENT.ORDER_RELEASED }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
   for (const { variantId, qty } of merged) {
-    await applyChange(tx, { variant: variants.get(variantId), branch, reserved: -qty, info: { ...info, type: MOVEMENT.ORDER_RELEASED } });
+    await applyChange(tx, { variant: variants.get(variantId), branch, reserved: -qty, info: { ...info, type } });
   }
   await syncTotals(tx, merged.map((l) => l.variantId));
+}
+
+/**
+ * Idempotently restores or releases stock on order cancellation / store rejection.
+ * Always targets the exact original branch passed in (`branch`) and records ORDER_CANCELLATION_RETURN.
+ * Must be called inside a database transaction.
+ */
+async function restoreCancelledStock(tx, { lines, branch, mode, info }) {
+  if (!branch || !branch.id) {
+    throw badRequest('Original assigned branch is required to restore cancelled order stock.');
+  }
+  const merged = mergeLines(lines);
+  if (!merged.length) return { restored: [], skipped: [] };
+
+  const variants = await lockVariants(tx, merged.map((l) => l.variantId));
+  const reference = info?.reference || null;
+  const restored = [];
+  const skipped = [];
+
+  for (const { variantId, qty } of merged) {
+    const variant = variants.get(variantId);
+
+    // Idempotency guard: never restore the same variant for the same cancellation reference twice.
+    if (reference) {
+      const existing = await tx.crmStockMovement.findFirst({
+        where: {
+          variant_id: variant.id,
+          branch_id: branch.id,
+          type: MOVEMENT.ORDER_CANCELLATION_RETURN,
+          reference,
+        },
+        select: { id: true },
+      });
+      if (existing) {
+        skipped.push({ variantId: variant.id, branchId: branch.id, reason: 'ALREADY_RESTORED' });
+        continue;
+      }
+    }
+
+    const level = await levelOf(tx, variant.id, branch.id);
+    if (mode === 'DEDUCTED') {
+      await applyChange(tx, {
+        variant,
+        branch,
+        onHand: qty,
+        info: { ...info, type: MOVEMENT.ORDER_CANCELLATION_RETURN },
+      });
+      restored.push({ variantId: variant.id, qty, branchId: branch.id, mode: 'DEDUCTED' });
+    } else if (mode === 'RESERVED') {
+      const releasable = Math.min(qty, Math.max(0, level.reserved));
+      if (releasable <= 0) {
+        skipped.push({ variantId: variant.id, branchId: branch.id, reason: 'NOTHING_RESERVED' });
+        continue;
+      }
+      await applyChange(tx, {
+        variant,
+        branch,
+        reserved: -releasable,
+        info: { ...info, type: MOVEMENT.ORDER_CANCELLATION_RETURN },
+      });
+      restored.push({ variantId: variant.id, qty: releasable, branchId: branch.id, mode: 'RESERVED' });
+    } else {
+      skipped.push({ variantId: variant.id, branchId: branch.id, reason: 'NO_STOCK_CHANGE' });
+    }
+  }
+
+  await syncTotals(tx, merged.map((l) => l.variantId));
+  return { restored, skipped };
 }
 
 /** Reserved goods leave the branch with the courier. */
@@ -285,6 +354,7 @@ module.exports = {
   sellStock,
   reserveStock,
   releaseStock,
+  restoreCancelledStock,
   fulfilStock,
   setOnHand,
   setFreeStock,

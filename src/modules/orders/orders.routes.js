@@ -15,6 +15,7 @@ router.post('/', handle(async (req, res) => {
   return ok(res, order, { status: duplicate ? 200 : 201, message: 'Order placed' });
 }));
 router.get('/:id', handle(async (req, res) => ok(res, await orders.get(req.customer.id, req.params.id))));
+router.post('/:id/cancel', handle(async (req, res) => ok(res, await orders.cancel(req.customer.id, req.params.id, req.body, req.requestId), { message: 'Order cancellation processed' })));
 router.post('/:id/returns', handle(async (req, res) => created(res, await returns.requestReturn(req.customer.id, idOf(req.params.id, 'order ID'), req.body), 'Return requested')));
 
 module.exports = router;

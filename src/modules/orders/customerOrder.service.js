@@ -8,7 +8,7 @@ const { quote } = require('../settings/shipping.service');
 const { getSettings } = require('../settings/store.service');
 const { clearCart } = require('../cart/cart.service');
 const { channelCode } = require('../coupons/coupon.rules');
-const { placeOrder } = require('./onlineOrder.service');
+const { placeOrder, cancelOrder } = require('./onlineOrder.service');
 const { toOrder, toStatusHistory } = require('./order.presenter');
 
 const ADDRESS = {
@@ -84,4 +84,26 @@ async function get(customerId, idOrNumber) {
   };
 }
 
-module.exports = { place, list, get };
+async function cancel(customerId, idOrNumber, body = {}, requestId = null) {
+  const key = String(idOrNumber);
+  const existing = await crm.onlineOrder.findFirst({
+    where: { customer_id: customerId, ...(/^\d{1,9}$/.test(key) ? { id: Number(key) } : { order_no: key }) },
+    select: { id: true },
+  });
+  if (!existing) throw notFound('Order not found.');
+  const reason = f.string({ max: 1000 }).convert(body.reason ?? '', 'reason') || 'Cancelled by customer';
+  const items = Array.isArray(body.items) && body.items.length > 0 ? body.items : null;
+  const result = await cancelOrder(
+    existing.id,
+    { items, reason },
+    { actor: { id: customerId, name: 'Customer', domain: 'CUSTOMER' }, requestId, isCustomer: true }
+  );
+  return {
+    ...toOrder(result.order),
+    alreadyCancelled: result.alreadyCancelled,
+    partial: result.partial,
+    stockRestored: result.restored,
+  };
+}
+
+module.exports = { place, list, get, cancel };
