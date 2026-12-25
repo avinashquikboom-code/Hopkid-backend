@@ -9,6 +9,7 @@ const { documentNumber, todayIso, money } = require('../../../common/utils/docum
 const { parsePage, pageMeta } = require('../../../common/http/pagination');
 const stock = require('../../inventory/stock.service');
 const { flatten } = require('../shared/records');
+const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 
 const COLLECTION = 'exchanges';
 const RETURN_REASONS = [
@@ -135,47 +136,72 @@ async function enrichInvoiceForReturn(tx, invoice) {
   };
 }
 
-/** Searches invoices for Sales Return / Exchange lookup. */
-async function lookupInvoices(query = {}) {
+/** Searches and paginates eligible COMPLETED invoices for Sales Return / Exchange lookup. */
+async function lookupInvoices(query = {}, user = null) {
+  const unrestricted = !user || isUnrestrictedAdmin(user);
+  const requestedBranchId = Number(query.branch_id ?? query.branchId) || null;
+  const branchId = !unrestricted && user?.branchId ? Number(user.branchId) : requestedBranchId;
   const q = String(query.q ?? query.search ?? query.invoiceNo ?? query.mobile ?? '').trim();
   const date = String(query.date || '').trim();
-  const branchId = Number(query.branch_id ?? query.branchId);
+  const fromDate = String(query.fromDate || '').trim();
+  const toDate = String(query.toDate || '').trim();
+  const eligibility = String(query.eligibility || 'ELIGIBLE').trim().toUpperCase();
+  const paging = parsePage({ page: query.page || 1, limit: query.limit || 10 });
+
   const clauses = [{ status: 'COMPLETED' }];
   if (branchId > 0) clauses.push({ branch_id: branchId });
-  if (q) {
-    clauses.push({
-      OR: [
-        { invoice_no: { contains: q, mode: 'insensitive' } },
-        { customer_name: { contains: q, mode: 'insensitive' } },
-        { ref_no: { contains: q, mode: 'insensitive' } },
-      ],
-    });
-  }
   if (date) clauses.push({ invoice_date: { startsWith: date } });
+  if (fromDate) clauses.push({ invoice_date: { gte: fromDate } });
+  if (toDate) clauses.push({ invoice_date: { lte: `${toDate}T23:59:59.999Z` } });
 
-  const invoices = await crm.crmInvoice.findMany({
+  const baseInvoices = await crm.crmInvoice.findMany({
     where: { AND: clauses },
     orderBy: { id: 'desc' },
-    take: 25,
+    take: 250,
   });
 
-  // Also support searching by customer mobile inside JSON adjustments
-  let matched = invoices;
-  if (q && /^\d{4,}$/.test(q) && invoices.length < 5) {
-    const recent = await crm.crmInvoice.findMany({
-      where: { status: 'COMPLETED' },
-      orderBy: { id: 'desc' },
-      take: 150,
-    });
-    const byId = new Map(invoices.map((i) => [i.id, i]));
-    for (const inv of recent) {
-      const mobile = String(inv.adjustments?.customerMobile || '');
-      if (mobile.includes(q) && !byId.has(inv.id)) byId.set(inv.id, inv);
-    }
-    matched = Array.from(byId.values()).slice(0, 25);
-  }
+  const ql = q.toLowerCase();
+  const searched = ql
+    ? baseInvoices.filter((inv) => {
+        const mobile = String(inv.adjustments?.customerMobile || inv.customer_mobile || '');
+        const hay = `${inv.invoice_no || ''} ${inv.ref_no || ''} ${inv.customer_name || ''} ${mobile}`.toLowerCase();
+        return hay.includes(ql);
+      })
+    : baseInvoices;
 
-  return Promise.all(matched.map((inv) => enrichInvoiceForReturn(crm, inv)));
+  const enrichedAll = await Promise.all(searched.map((inv) => enrichInvoiceForReturn(crm, inv)));
+  const withMeta = enrichedAll.map((inv) => {
+    const totalPurchased = inv.items.reduce((s, it) => s + Number(it.purchased_qty || 0), 0);
+    const totalReturned = inv.items.reduce((s, it) => s + Number(it.returned_qty || 0), 0);
+    const totalRemaining = inv.items.reduce((s, it) => s + Number(it.returnable_qty || 0), 0);
+    let eligibility_status = 'ELIGIBLE';
+    if (totalRemaining <= 0) eligibility_status = 'FULLY_RETURNED';
+    else if (totalReturned > 0) eligibility_status = 'PARTIALLY_RETURNED';
+    return {
+      ...inv,
+      total_purchased_qty: totalPurchased,
+      total_returned_qty: totalReturned,
+      total_remaining_qty: totalRemaining,
+      eligibility_status,
+    };
+  });
+
+  const filtered = withMeta.filter((inv) => {
+    if (eligibility === 'ALL') return true;
+    if (eligibility === 'ELIGIBLE') return inv.total_remaining_qty > 0;
+    if (eligibility === 'PARTIALLY_RETURNED') return inv.eligibility_status === 'PARTIALLY_RETURNED';
+    if (eligibility === 'FULLY_RETURNED') return inv.eligibility_status === 'FULLY_RETURNED';
+    return true;
+  });
+
+  const items = filtered.slice(paging.skip, paging.skip + paging.take);
+  return { items, pagination: pageMeta(paging, filtered.length), total: filtered.length };
+}
+
+/** Backwards-compatible array helper for existing callers. */
+async function lookupInvoicesList(query = {}, user = null) {
+  const res = await lookupInvoices({ ...query, page: 1, limit: 25 }, user);
+  return res.items;
 }
 
 /** Executes a transactional Return & Sales Exchange without altering the original invoice. */
@@ -489,6 +515,7 @@ async function updateRefundStatus(id, body = {}, user) {
 module.exports = {
   RETURN_REASONS,
   lookupInvoices,
+  lookupInvoicesList,
   createExchange,
   listExchanges,
   getExchange,

@@ -137,7 +137,7 @@ async function computeSummary(tx, register) {
   const until = register.closed_at || new Date();
   const branchId = register.branch_id;
 
-  const [invoices, cashLogs, expenses, payments] = await Promise.all([
+  const [invoices, cashLogs, expenses, payments, returnRecords] = await Promise.all([
     tx.crmInvoice.findMany({
       where: { register_id: register.id },
       select: {
@@ -168,9 +168,16 @@ async function computeSummary(tx, register) {
       },
       select: { party_type: true, txn_type: true, amount: true, payment_mode: true },
     }),
+    tx.crmMasterRecord.findMany({
+      where: {
+        collection: { in: ['sale_returns', 'exchanges'] },
+        createdAt: { gte: since, lte: until },
+      },
+      select: { id: true, collection: true, data: true, createdAt: true },
+    }),
   ]);
 
-  let totalSalesP = 0;
+  let grossSalesP = 0;
   let cashPaymentP = 0;
   let cardPaymentP = 0;
   let upiPaymentP = 0;
@@ -180,6 +187,8 @@ async function computeSummary(tx, register) {
   let salesReturnP = 0;
   let cashRefundP = 0;
   let bankRefundP = 0;
+  let upiRefundP = 0;
+  let storeCreditRefundP = 0;
   let pointsRedeemedP = 0;
   let creditNoteRedeemedP = 0;
 
@@ -200,18 +209,22 @@ async function computeSummary(tx, register) {
           const amtP = Math.max(0, toPaise(p?.amount));
           if (amtP <= 0) continue;
           if (mode === 'CASH') cashRefundP += amtP;
+          else if (mode === 'UPI') upiRefundP += amtP;
+          else if (mode === 'WALLET' || mode === 'STORE_CREDIT') storeCreditRefundP += amtP;
           else if (!PAY_LATER_MODES.includes(mode)) bankRefundP += amtP;
         }
       } else if (paidP > 0) {
         const mode = String(inv.payment_mode || '').toUpperCase();
         if (mode === 'CASH') cashRefundP += paidP;
+        else if (mode === 'UPI') upiRefundP += paidP;
+        else if (mode === 'WALLET' || mode === 'STORE_CREDIT') storeCreditRefundP += paidP;
         else if (!PAY_LATER_MODES.includes(mode)) bankRefundP += paidP;
       }
       continue;
     }
     if (status !== 'COMPLETED') continue;
 
-    totalSalesP += totalP;
+    grossSalesP += totalP;
     pointsRedeemedP += Math.max(0, toPaise(adj.redeemedLoyalty));
     creditNoteRedeemedP += Math.max(0, toPaise(adj.redeemedCredits));
 
@@ -247,19 +260,80 @@ async function computeSummary(tx, register) {
     }
   }
 
+  // Include completed Walk-in Sale Returns & Sales Exchanges belonging to this branch/register session.
+  // Track seen return refs to guarantee no duplicate counting.
+  const seenReturnRefs = new Set();
+  for (const rec of returnRecords) {
+    const d = rec.data && typeof rec.data === 'object' ? rec.data : {};
+    const status = String(d.status || '').toUpperCase();
+    const refundStatus = String(d.refund_status || '').toUpperCase();
+
+    // Exclude draft, cancelled, rejected, pending-approval, or failed records
+    if (['DRAFT', 'CANCELLED', 'REJECTED', 'PENDING_APPROVAL', 'FAILED'].includes(status)) continue;
+    if (['CANCELLED', 'FAILED'].includes(refundStatus)) continue;
+
+    // Match register session directly if recorded; otherwise scope strictly by branch_id
+    const matchesRegister = d.register_id && Number(d.register_id) === Number(register.id);
+    const matchesBranch = !d.register_id && (!branchId || Number(d.branch_id) === Number(branchId));
+    if (!matchesRegister && !matchesBranch) continue;
+
+    const refKey = `${rec.collection}:${d.return_no || d.return_id || rec.id}`;
+    if (seenReturnRefs.has(refKey)) continue;
+    seenReturnRefs.add(refKey);
+
+    if (rec.collection === 'sale_returns') {
+      // Only count posted/refunded walk-in returns
+      if (!['COMPLETED', 'REFUNDED', 'PARTIALLY_REFUNDED'].includes(status) && !['REFUNDED', 'PARTIALLY_REFUNDED'].includes(refundStatus)) {
+        continue;
+      }
+      const retAmtP = Math.max(0, toPaise(d.refund_amount || d.eligible_refund_amount || 0));
+      salesReturnP += retAmtP;
+      const rMethod = String(d.refund_method || '').toUpperCase();
+      if (rMethod === 'CASH') cashRefundP += retAmtP;
+      else if (rMethod === 'UPI') upiRefundP += retAmtP;
+      else if (rMethod === 'STORE_CREDIT' || rMethod === 'WALLET') storeCreditRefundP += retAmtP;
+      else if (rMethod) bankRefundP += retAmtP;
+    } else if (rec.collection === 'exchanges') {
+      const retAmtP = Math.max(0, toPaise(d.return_amount || 0));
+      salesReturnP += retAmtP;
+      const refundAmtP = Math.max(0, toPaise(d.refund_amount || 0));
+      if (refundAmtP > 0 && ['REFUNDED', 'PARTIALLY_REFUNDED'].includes(refundStatus)) {
+        const rMethod = String(d.refund_method || '').toUpperCase();
+        if (rMethod === 'CASH') cashRefundP += refundAmtP;
+        else if (rMethod === 'UPI') upiRefundP += refundAmtP;
+        else if (rMethod === 'STORE_CREDIT' || rMethod === 'WALLET') storeCreditRefundP += refundAmtP;
+        else if (rMethod) bankRefundP += refundAmtP;
+      }
+      // If exchange generated additional payment, record it in Gross Sales & payment mode
+      const addPayP = Math.max(0, toPaise(d.additional_payment || 0));
+      if (addPayP > 0) {
+        grossSalesP += addPayP;
+        const pMode = String(d.payment_mode || 'CASH').toUpperCase();
+        if (pMode === 'CASH') cashPaymentP += addPayP;
+        else if (pMode === 'UPI') upiPaymentP += addPayP;
+        else if (pMode === 'CARD') cardPaymentP += addPayP;
+      }
+    }
+  }
+
   let addedCashP = 0;
   let withdrawalP = 0;
   let savedDraft = null;
   for (const log of cashLogs) {
     if (log.type === 'CASH_IN') addedCashP += Math.max(0, toPaise(log.amount));
-    else if (log.type === 'CASH_OUT') withdrawalP += Math.max(0, toPaise(log.amount));
+    else if (log.type === 'CASH_OUT') {
+      // Avoid double counting Walk-in Sale Return cash refunds that are already in cashRefundP
+      const meta = parseJsonSafe(log.notes);
+      if (meta && String(meta.source || '').toUpperCase() === 'WALKIN_SALE_RETURN') continue;
+      withdrawalP += Math.max(0, toPaise(log.amount));
+    }
     else if (log.type === 'ECOMMERCE_PAYMENT') {
       // Online order payments collected during this register session:
-      // counted in Ecommerce Payment and Total Sales, NEVER in physical Cash in Drawer unless paid in CASH.
+      // counted in Ecommerce Payment and Gross Sales, NEVER in physical Cash in Drawer unless paid in CASH.
       const amtP = Math.max(0, toPaise(log.amount));
       const meta = parseJsonSafe(log.notes);
       ecommercePaymentP += amtP;
-      totalSalesP += amtP;
+      grossSalesP += amtP;
       if (meta && String(meta.payment_mode || '').toUpperCase() === 'CASH') {
         cashPaymentP += amtP;
       }
@@ -305,6 +379,8 @@ async function computeSummary(tx, register) {
     cashExpenseP -
     cashPurchasePaymentP;
 
+  const netSalesP = Math.max(0, grossSalesP - salesReturnP);
+
   return {
     opening_cash: fromPaise(openingCashP),
     added_cash: fromPaise(addedCashP),
@@ -316,6 +392,8 @@ async function computeSummary(tx, register) {
     sales_return: fromPaise(salesReturnP),
     cash_refund: fromPaise(cashRefundP),
     bank_refund: fromPaise(bankRefundP),
+    upi_refund: fromPaise(upiRefundP),
+    store_credit_refund: fromPaise(storeCreditRefundP),
     points_redeemed: fromPaise(pointsRedeemedP),
     credit_note_redeemed: fromPaise(creditNoteRedeemedP),
     credit_note_given: 0,
@@ -327,7 +405,9 @@ async function computeSummary(tx, register) {
     purchase_payment: fromPaise(purchasePaymentP),
     cash_purchase_payment: fromPaise(cashPurchasePaymentP),
     withdrawal: fromPaise(withdrawalP),
-    total_sales: fromPaise(totalSalesP),
+    gross_sales: fromPaise(grossSalesP),
+    net_sales: fromPaise(netSalesP),
+    total_sales: fromPaise(netSalesP),
     system_cash: fromPaise(systemCashP),
     savedDraft,
   };

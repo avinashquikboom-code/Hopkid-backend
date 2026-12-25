@@ -94,8 +94,10 @@ router.get('/orders', can('canView'), handle(async (req, res) =>
     success: true,
     ...(await listCombinedPosOrders({ query: req.query, user: req.crmUser, requestId: req.requestId || req.headers?.['x-request-id'] || null })),
   })));
+router.get('/exchanges/eligible-bills', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, ...(await exchanges.lookupInvoices(req.query, req.crmUser)) })));
 router.get('/exchanges/lookup', can('canView'), handle(async (req, res) =>
-  res.json({ success: true, items: await exchanges.lookupInvoices(req.query) })));
+  res.json({ success: true, items: await exchanges.lookupInvoicesList(req.query, req.crmUser) })));
 router.get('/exchanges', can('canView'), handle(async (req, res) =>
   res.json({ success: true, ...(await exchanges.listExchanges(req.query)) })));
 router.get('/exchanges/:id', can('canView'), handle(async (req, res) =>
