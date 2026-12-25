@@ -6,12 +6,14 @@ const { handle } = require('../../../common/http/respond');
 const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { SUPER_ADMIN, authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
-const { MODULES, toPermissionMap } = require('./permissions');
+const { MODULES, PERMISSION_TREE, toPermissionMap, toChildRightsMap } = require('./permissions');
 
 const can = (action) => requireCrmPermission('user_management', action);
 const WITH_NAMES = { role: { select: { name: true } }, branch: { select: { name: true } } };
 
-const toUser = (u) => ({
+const PROFILE_COLLECTION = 'user_profiles';
+
+const toUser = (u, profile = null) => ({
   id: u.id,
   username: u.username,
   name: u.name,
@@ -20,10 +22,54 @@ const toUser = (u) => ({
   role_name: u.role?.name ?? null,
   branch_id: u.branchId,
   branch_name: u.branch?.name ?? null,
+  company_name: profile?.company_name || 'Hopkid Retail',
+  mobile: profile?.mobile || '',
+  alt_mobile: profile?.alt_mobile || '',
+  gender: profile?.gender || 'Male',
+  dob: profile?.dob || '',
+  address: profile?.address || '',
+  profile_image: profile?.profile_image || '',
   active: u.active,
   lastLoginAt: u.lastLoginAt,
   createdAt: u.createdAt,
 });
+
+async function loadProfilesMap(userIds) {
+  if (!userIds.length) return new Map();
+  const rows = await crm.crmMasterRecord.findMany({
+    where: { collection: PROFILE_COLLECTION, code: { in: userIds.map(String) } },
+  });
+  const map = new Map();
+  for (const r of rows) {
+    map.set(Number(r.code), r.data || {});
+  }
+  return map;
+}
+
+async function saveUserProfile(userId, body = {}) {
+  const code = String(userId);
+  const existing = await crm.crmMasterRecord.findFirst({
+    where: { collection: PROFILE_COLLECTION, code },
+  });
+  const prev = existing?.data && typeof existing.data === 'object' ? existing.data : {};
+  const data = {
+    company_name: body.company_name !== undefined ? String(body.company_name || '').trim() : (prev.company_name || 'Hopkid Retail'),
+    mobile: body.mobile !== undefined ? String(body.mobile || '').trim() : (prev.mobile || ''),
+    alt_mobile: body.alt_mobile !== undefined ? String(body.alt_mobile || '').trim() : (prev.alt_mobile || ''),
+    gender: body.gender !== undefined ? String(body.gender || 'Male').trim() : (prev.gender || 'Male'),
+    dob: body.dob !== undefined ? String(body.dob || '').trim() : (prev.dob || ''),
+    address: body.address !== undefined ? String(body.address || '').trim() : (prev.address || ''),
+    profile_image: body.profile_image !== undefined ? String(body.profile_image || '').trim() : (prev.profile_image || ''),
+  };
+  if (existing) {
+    await crm.crmMasterRecord.update({ where: { id: existing.id }, data: { data } });
+  } else {
+    await crm.crmMasterRecord.create({
+      data: { collection: PROFILE_COLLECTION, code, name: `User #${userId}`, data, active: 1 },
+    });
+  }
+  return data;
+}
 
 const audit = (req, action, entity, description) =>
   recordCrmAudit({ req, action, module: entity.username ? 'Users' : 'Roles', entityType: entity.username ? 'CrmUser' : 'CrmRole', entityId: entity.id, description });
@@ -91,15 +137,23 @@ const saveUser = (user, data) =>
 
 usersRouter.get('/', can('canView'), handle(async (_req, res) => {
   const rows = await crm.crmUser.findMany({ include: WITH_NAMES, orderBy: { id: 'desc' } });
-  return res.json({ items: rows.map(toUser) });
+  const profiles = await loadProfilesMap(rows.map((u) => u.id));
+  return res.json({ items: rows.map((u) => toUser(u, profiles.get(u.id))) });
+}));
+
+usersRouter.get('/:id', can('canView'), handle(async (req, res) => {
+  const user = await findUser(idOf(req.params.id));
+  const profiles = await loadProfilesMap([user.id]);
+  return res.json({ item: toUser(user, profiles.get(user.id)) });
 }));
 
 usersRouter.post('/', can('canCreate'), handle(async (req, res) => {
   const data = await readUser(req.body);
   await assertMayManage(req, null, data.roleId);
   const user = await crm.crmUser.create({ data, include: WITH_NAMES });
+  const profile = await saveUserProfile(user.id, req.body);
   await audit(req, 'CREATE', user, `Created CRM user ${user.username}`);
-  return res.status(201).json({ item: toUser(user) });
+  return res.status(201).json({ item: toUser(user, profile) });
 }));
 
 usersRouter.put('/:id', can('canEdit'), handle(async (req, res) => {
@@ -107,8 +161,9 @@ usersRouter.put('/:id', can('canEdit'), handle(async (req, res) => {
   const { username, ...data } = await readUser(req.body, { partial: true });
   await assertMayManage(req, user, data.roleId);
   const saved = await saveUser(user, data);
+  const profile = await saveUserProfile(saved.id, req.body);
   await audit(req, 'UPDATE', saved, `Updated CRM user ${saved.username}`);
-  return res.json({ item: toUser(saved) });
+  return res.json({ item: toUser(saved, profile) });
 }));
 
 usersRouter.patch('/:id/status', can('canEdit'), handle(async (req, res) => {
@@ -152,15 +207,64 @@ async function findRole(id) {
   return role;
 }
 
-rolesRouter.get('/', can('canView'), handle(async (_req, res) => res.json({ items: await crm.crmRole.findMany({ orderBy: { id: 'asc' } }), modules: MODULES })));
+async function presentRole(role) {
+  const raw = role.permissions && typeof role.permissions === 'object' ? role.permissions : {};
+  const meta = raw.__meta && typeof raw.__meta === 'object' ? raw.__meta : {};
+  const permissions = toPermissionMap(raw);
+  const rights = toChildRightsMap(meta.rights);
+  const userCount = await crm.crmUser.count({ where: { roleId: role.id } });
+  return {
+    id: role.id,
+    code: meta.code || `ROLE-${String(role.id).padStart(3, '0')}`,
+    name: role.name,
+    description: meta.description || '',
+    is_default: Boolean(meta.isDefault),
+    user_count: userCount,
+    permissions,
+    rights,
+    createdAt: role.createdAt,
+    updatedAt: role.updatedAt,
+  };
+}
+
+function buildRolePermissionsBlob(existingRaw, body, nextPermissions) {
+  const prevMeta = existingRaw?.__meta && typeof existingRaw.__meta === 'object' ? existingRaw.__meta : {};
+  const code = body.code !== undefined ? String(body.code || '').trim().toUpperCase() : prevMeta.code || '';
+  const description = body.description !== undefined ? String(body.description || '').trim() : prevMeta.description || '';
+  const isDefault = body.is_default !== undefined ? Boolean(body.is_default) : body.isDefault !== undefined ? Boolean(body.isDefault) : Boolean(prevMeta.isDefault);
+  const rights = body.rights !== undefined ? toChildRightsMap(body.rights) : toChildRightsMap(prevMeta.rights);
+  return {
+    ...(nextPermissions || toPermissionMap(existingRaw)),
+    __meta: { code, description, isDefault, rights },
+  };
+}
+
+rolesRouter.get('/', can('canView'), handle(async (_req, res) => {
+  const rows = await crm.crmRole.findMany({ orderBy: { id: 'asc' } });
+  const items = await Promise.all(rows.map(presentRole));
+  return res.json({ items, modules: MODULES, permissionTree: PERMISSION_TREE });
+}));
+
+rolesRouter.get('/:id', can('canView'), handle(async (req, res) => {
+  const role = await findRole(idOf(req.params.id));
+  return res.json({ item: await presentRole(role), modules: MODULES, permissionTree: PERMISSION_TREE });
+}));
 
 rolesRouter.post('/', can('canCreate'), handle(async (req, res) => {
   const { name } = parseFields(req.body, { name: f.string({ required: true, max: 80 }) });
+  const code = String(req.body?.code || '').trim().toUpperCase();
+  if (code) {
+    const existingAll = await crm.crmRole.findMany({ select: { id: true, permissions: true } });
+    if (existingAll.some((r) => String(r.permissions?.__meta?.code || '').toUpperCase() === code)) {
+      throw conflict(`Role Code "${code}" is already in use.`);
+    }
+  }
   const permissions = toPermissionMap(req.body?.permissions);
   assertWithinOwnAccess(req, permissions);
-  const role = await crm.crmRole.create({ data: { name, permissions } });
+  const blob = buildRolePermissionsBlob({}, req.body || {}, permissions);
+  const role = await crm.crmRole.create({ data: { name, permissions: blob } });
   await audit(req, 'CREATE', role, `Created CRM role ${role.name}`);
-  return res.status(201).json({ item: role });
+  return res.status(201).json({ item: await presentRole(role) });
 }));
 
 async function updateRole(req, res) {
@@ -168,11 +272,22 @@ async function updateRole(req, res) {
   const { name } = parseFields(req.body, { name: f.string({ required: true, max: 80 }) }, { partial: true });
   // Access checks look for this role by its name.
   if (role.name === SUPER_ADMIN) throw badRequest('The Super Admin role always has full access and cannot be changed.');
-  const permissions = req.body?.permissions === undefined ? undefined : toPermissionMap(req.body.permissions);
-  if (permissions) assertWithinOwnAccess(req, permissions);
-  const saved = await crm.crmRole.update({ where: { id: role.id }, data: { name, permissions } });
+  const code = req.body?.code !== undefined ? String(req.body.code || '').trim().toUpperCase() : undefined;
+  if (code) {
+    const existingAll = await crm.crmRole.findMany({ where: { id: { not: role.id } }, select: { id: true, permissions: true } });
+    if (existingAll.some((r) => String(r.permissions?.__meta?.code || '').toUpperCase() === code)) {
+      throw conflict(`Role Code "${code}" is already in use.`);
+    }
+  }
+  const nextPermissions = req.body?.permissions === undefined ? undefined : toPermissionMap(req.body.permissions);
+  if (nextPermissions) assertWithinOwnAccess(req, nextPermissions);
+  const blob = buildRolePermissionsBlob(role.permissions, req.body || {}, nextPermissions);
+  const saved = await crm.crmRole.update({
+    where: { id: role.id },
+    data: { ...(name ? { name } : {}), permissions: blob },
+  });
   await audit(req, 'UPDATE', saved, `Updated CRM role ${saved.name}`);
-  return res.json({ item: saved });
+  return res.json({ item: await presentRole(saved) });
 }
 rolesRouter.put('/:id', can('canEdit'), handle(updateRole));
 rolesRouter.put('/:id/permissions', can('canEdit'), handle(updateRole));
