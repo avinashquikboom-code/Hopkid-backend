@@ -155,9 +155,23 @@ async function lookupInvoices(query = {}, user = null) {
   const paging = parsePage({ page: query.page || 1, limit: query.limit || 10 });
 
   const clauses = [{ status: 'COMPLETED' }];
-  if (branchId > 0) clauses.push({ branch_id: branchId });
-  if (customerId > 0) clauses.push({ customer_id: customerId });
-  else if (walkInOnly) clauses.push({ customer_id: null });
+  if (branchId > 0) {
+    // Store users only see their own branch; include legacy NULL branch_id invoices for admins.
+    clauses.push(unrestricted ? { OR: [{ branch_id: branchId }, { branch_id: null }] } : { branch_id: branchId });
+  }
+
+  let matchedCustomer = null;
+  if (customerId > 0) {
+    matchedCustomer = await crm.crmCustomer.findUnique({ where: { id: customerId }, select: { id: true, name: true, mobile: true } });
+    const legacyMatch = [{ customer_id: customerId }];
+    if (matchedCustomer?.name) {
+      legacyMatch.push({ AND: [{ customer_id: null }, { customer_name: { equals: matchedCustomer.name, mode: 'insensitive' } }] });
+    }
+    clauses.push({ OR: legacyMatch });
+  } else if (walkInOnly) {
+    clauses.push({ customer_id: null });
+  }
+
   if (date) clauses.push({ invoice_date: { startsWith: date } });
   if (fromDate) clauses.push({ invoice_date: { gte: fromDate } });
   if (toDate) clauses.push({ invoice_date: { lte: `${toDate}T23:59:59.999Z` } });
@@ -170,11 +184,17 @@ async function lookupInvoices(query = {}, user = null) {
 
   const ql = q.toLowerCase();
   const mobileDigits = customerMobile.replace(/\D/g, '');
+  const custDigits = String(matchedCustomer?.mobile || '').replace(/\D/g, '');
   const searched = baseInvoices.filter((inv) => {
-    const mobile = String(inv.adjustments?.customerMobile || inv.customer_mobile || '');
-    if (mobileDigits && !mobile.replace(/\D/g, '').includes(mobileDigits)) return false;
+    const invMobile = String(inv.adjustments?.customerMobile || inv.customer_mobile || '');
+    const invMobileDigits = invMobile.replace(/\D/g, '');
+    if (mobileDigits && !invMobileDigits.includes(mobileDigits)) return false;
+    // Extra safety: if matched by legacy customer_name without customer_id, reject when a different mobile is on the invoice.
+    if (matchedCustomer && inv.customer_id === null && invMobileDigits && custDigits && !invMobileDigits.endsWith(custDigits.slice(-10))) {
+      return false;
+    }
     if (ql) {
-      const hay = `${inv.invoice_no || ''} ${inv.ref_no || ''} ${inv.customer_name || ''} ${mobile}`.toLowerCase();
+      const hay = `${inv.invoice_no || ''} ${inv.ref_no || ''} ${inv.customer_name || ''} ${invMobile}`.toLowerCase();
       if (!hay.includes(ql)) return false;
     }
     return true;
@@ -207,6 +227,18 @@ async function lookupInvoices(query = {}, user = null) {
 
   const items = filtered.slice(paging.skip, paging.skip + paging.take);
   return { items, pagination: pageMeta(paging, filtered.length), total: filtered.length };
+}
+
+/** Fetches a single original invoice with canonical enriched line items and returnable quantities. */
+async function getInvoiceForExchange(invoiceId, user = null) {
+  const id = Number(invoiceId);
+  if (!Number.isInteger(id) || id <= 0) throw badRequest('Valid invoice ID is required.');
+  const invoice = await crm.crmInvoice.findUnique({ where: { id } });
+  if (!invoice) throw notFound('Original invoice not found.');
+  if (user && !isUnrestrictedAdmin(user) && user.branchId && invoice.branch_id && Number(invoice.branch_id) !== Number(user.branchId)) {
+    throw conflict('Not authorized to access an invoice from another branch.');
+  }
+  return enrichInvoiceForReturn(crm, invoice);
 }
 
 /** Backwards-compatible array helper for existing callers. */
@@ -535,6 +567,7 @@ module.exports = {
   RETURN_REASONS,
   lookupInvoices,
   lookupInvoicesList,
+  getInvoiceForExchange,
   createExchange,
   listExchanges,
   getExchange,

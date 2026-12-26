@@ -197,7 +197,26 @@ for (const [path, type] of Object.entries(CONTACTS)) {
   };
 
   router.get(`/${path}`, authenticateCrm, can('canView'), handle(async (req, res) => {
-    const data = await listItems(type.model, req.query, { where: searchIn(req.query.search, ...type.search), map: type.present });
+    const rawSearch = String(req.query.search || '').trim();
+    let where = searchIn(rawSearch, ...type.search);
+    if (path === 'customers' && rawSearch) {
+      const digits = rawSearch.replace(/\D/g, '');
+      const last10 = digits.length > 10 ? digits.slice(-10) : digits;
+      const orClauses = [
+        { name: { contains: rawSearch, mode: 'insensitive' } },
+        { mobile: { contains: rawSearch, mode: 'insensitive' } },
+        { email: { contains: rawSearch, mode: 'insensitive' } },
+      ];
+      if (digits.length >= 2) {
+        orClauses.push({ mobile: { contains: last10 } });
+      }
+      if (/^(?:cust-?)?(\d+)$/i.test(rawSearch)) {
+        const matchId = Number(rawSearch.replace(/\D/g, ''));
+        if (Number.isInteger(matchId) && matchId > 0) orClauses.push({ id: matchId });
+      }
+      where = { OR: orClauses };
+    }
+    const data = await listItems(type.model, req.query, { where, map: type.present });
     if (path === 'customers' && data.items.length) {
       const extras = await fetchExtrasMap(data.items.map((c) => c.id));
       data.items = data.items.map((c) => ({ ...c, ...(extras.get(c.id) || { gstin: null, dob: null }) }));
