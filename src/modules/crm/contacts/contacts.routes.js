@@ -14,13 +14,32 @@ const can = (action) => requireCrmPermission('contacts', action);
 const text = (max) => f.string({ max, nullable: true });
 
 const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
+const CUSTOMER_EXTRA_KEYS = [
+  'gstin',
+  'dob',
+  'company_name',
+  'branch_id',
+  'branch_name',
+  'country',
+  'state',
+  'pincode',
+  'branch_access',
+];
+
 let extraColsReady = false;
 async function ensureCustomerExtraColumns() {
   if (extraColsReady) return;
   await crmPool.query(`
     ALTER TABLE "CrmCustomer"
       ADD COLUMN IF NOT EXISTS gstin text,
-      ADD COLUMN IF NOT EXISTS dob text;
+      ADD COLUMN IF NOT EXISTS dob text,
+      ADD COLUMN IF NOT EXISTS company_name text,
+      ADD COLUMN IF NOT EXISTS branch_id integer,
+      ADD COLUMN IF NOT EXISTS branch_name text,
+      ADD COLUMN IF NOT EXISTS country text,
+      ADD COLUMN IF NOT EXISTS state text,
+      ADD COLUMN IF NOT EXISTS pincode text,
+      ADD COLUMN IF NOT EXISTS branch_access text;
   `);
   extraColsReady = true;
 }
@@ -110,23 +129,44 @@ function normalizeOptionalDob(raw) {
 async function fetchExtrasMap(ids) {
   if (!ids.length) return new Map();
   await ensureCustomerExtraColumns();
-  const r = await crmPool.query(`SELECT id, gstin, dob FROM "CrmCustomer" WHERE id = ANY($1::int[])`, [ids]);
-  return new Map(r.rows.map((row) => [row.id, { gstin: row.gstin || null, dob: row.dob || null }]));
+  const r = await crmPool.query(
+    `SELECT id, ${CUSTOMER_EXTRA_KEYS.join(', ')} FROM "CrmCustomer" WHERE id = ANY($1::int[])`,
+    [ids]
+  );
+  return new Map(
+    r.rows.map((row) => [
+      row.id,
+      {
+        gstin: row.gstin || null,
+        dob: row.dob || null,
+        company_name: row.company_name || null,
+        branch_id: row.branch_id ?? null,
+        branch_name: row.branch_name || null,
+        country: row.country || null,
+        state: row.state || null,
+        pincode: row.pincode || null,
+        branch_access: row.branch_access || null,
+      },
+    ])
+  );
 }
 
-async function saveCustomerExtras(id, { gstin, dob }) {
-  if (gstin === undefined && dob === undefined) return;
+async function saveCustomerExtras(id, extras = {}) {
   await ensureCustomerExtraColumns();
   const sets = [];
   const params = [];
-  if (gstin !== undefined) {
-    params.push(gstin);
-    sets.push(`gstin = $${params.length}`);
+  for (const key of CUSTOMER_EXTRA_KEYS) {
+    if (extras[key] !== undefined) {
+      if (key === 'branch_id') {
+        const n = Number(extras[key]);
+        params.push(Number.isInteger(n) && n > 0 ? n : null);
+      } else {
+        params.push(extras[key] === '' || extras[key] === null ? null : String(extras[key]).trim());
+      }
+      sets.push(`${key} = $${params.length}`);
+    }
   }
-  if (dob !== undefined) {
-    params.push(dob);
-    sets.push(`dob = $${params.length}`);
-  }
+  if (!sets.length) return;
   params.push(id);
   await crmPool.query(`UPDATE "CrmCustomer" SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
 }
@@ -137,6 +177,13 @@ const toCustomer = ({ password_hash, is_active, last_login_at, ...customer }, ex
   mobile: mobileOf(customer) || '',
   gstin: extras?.gstin ?? customer.gstin ?? null,
   dob: extras?.dob ?? customer.dob ?? null,
+  company_name: extras?.company_name ?? customer.company_name ?? null,
+  branch_id: extras?.branch_id ?? customer.branch_id ?? null,
+  branch_name: extras?.branch_name ?? customer.branch_name ?? null,
+  country: extras?.country ?? customer.country ?? null,
+  state: extras?.state ?? customer.state ?? null,
+  pincode: extras?.pincode ?? customer.pincode ?? null,
+  branch_access: extras?.branch_access ?? customer.branch_access ?? null,
 });
 
 /** What differs between the two lists. `linked` counts the records that forbid deleting a contact. */
@@ -214,6 +261,18 @@ for (const [path, type] of Object.entries(CONTACTS)) {
         const matchId = Number(rawSearch.replace(/\D/g, ''));
         if (Number.isInteger(matchId) && matchId > 0) orClauses.push({ id: matchId });
       }
+      try {
+        await ensureCustomerExtraColumns();
+        const gstMatch = await crmPool.query(
+          `SELECT id FROM "CrmCustomer" WHERE gstin ILIKE $1 LIMIT 100`,
+          [`%${rawSearch}%`]
+        );
+        if (gstMatch.rows.length) {
+          orClauses.push({ id: { in: gstMatch.rows.map((r) => r.id) } });
+        }
+      } catch {
+        // Ignore GSTIN fallback search errors
+      }
       where = { OR: orClauses };
     }
     const data = await listItems(type.model, req.query, { where, map: type.present });
@@ -227,6 +286,14 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     }
     return res.json(data);
   }));
+
+  if (path === 'customers') {
+    router.get(`/customers/:id`, authenticateCrm, can('canView'), handle(async (req, res) => {
+      const row = await find(req);
+      const extras = (await fetchExtrasMap([row.id])).get(row.id);
+      return res.json({ item: toCustomer(row, extras) });
+    }));
+  }
 
   if (path === 'suppliers') {
     router.post('/suppliers/gst/lookup', authenticateCrm, can('canView'), handle(async (req, res) => {
@@ -268,15 +335,33 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     await assertFree(data[type.unique]);
     // The opening balance is what is owed to a new supplier.
     if (data.opening_balance && !data.payable_balance) data.payable_balance = data.opening_balance;
+    if (path === 'customers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     const row = await type.model.create({ data });
-    if (path === 'customers') await saveCustomerExtras(row.id, { gstin, dob });
+    if (path === 'customers') {
+      await saveCustomerExtras(row.id, {
+        gstin,
+        dob,
+        company_name: req.body?.company_name,
+        branch_id: req.body?.branch_id,
+        branch_name: req.body?.branch_name,
+        country: req.body?.country,
+        state: req.body?.state,
+        pincode: req.body?.pincode,
+        branch_access: req.body?.branch_access,
+      });
+    }
     if (path === 'suppliers') await saveSupplierExtras(row.id, req.body);
     await audit(req, 'CREATE', row, `Created ${type.name.toLowerCase()} ${row.name}`);
-    const extras = path === 'suppliers' ? await fetchSupplierExtrasMap([row.id]) : null;
+    const extras =
+      path === 'customers'
+        ? (await fetchExtrasMap([row.id])).get(row.id)
+        : path === 'suppliers'
+        ? await fetchSupplierExtrasMap([row.id])
+        : null;
     return res.status(201).json({
       item:
         path === 'customers'
-          ? toCustomer(row, { gstin: gstin ?? null, dob: dob ?? null })
+          ? toCustomer(row, extras)
           : { ...type.present(row), ...(extras?.get(row.id) || {}) },
     });
   }));
@@ -297,8 +382,21 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     if (path === 'suppliers' && gstin !== undefined) data.gstin = gstin;
     if (path === 'suppliers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     await assertFree(data[type.unique], current.id);
+    if (path === 'customers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     const row = await type.model.update({ where: { id: current.id }, data });
-    if (path === 'customers') await saveCustomerExtras(row.id, { gstin, dob });
+    if (path === 'customers') {
+      await saveCustomerExtras(row.id, {
+        gstin,
+        dob,
+        company_name: req.body?.company_name,
+        branch_id: req.body?.branch_id,
+        branch_name: req.body?.branch_name,
+        country: req.body?.country,
+        state: req.body?.state,
+        pincode: req.body?.pincode,
+        branch_access: req.body?.branch_access,
+      });
+    }
     if (path === 'suppliers') await saveSupplierExtras(row.id, req.body);
     const extras =
       path === 'customers'
