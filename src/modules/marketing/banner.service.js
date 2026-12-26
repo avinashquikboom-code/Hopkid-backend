@@ -1,5 +1,5 @@
 /** Banners shown in the online store. */
-const { main } = require('../../database');
+const { main, mainPool } = require('../../database');
 const { badRequest, notFound } = require('../../common/http/errors');
 const { findPage } = require('../../common/http/pagination');
 const { f, parseFields, idOf } = require('../../common/validators/fields');
@@ -19,6 +19,10 @@ const FIELDS = {
   ctaText: f.string({ max: 100, nullable: true }),
   redirectType: f.string({ max: 50, nullable: true }),
   linkUrl: url,
+  showPrimaryCta: f.bool(),
+  showSecondaryCta: f.bool(),
+  secondaryCtaText: f.string({ max: 100, nullable: true }),
+  secondaryLinkUrl: url,
   placement: f.string({ max: 60, default: 'HOME_HERO' }),
   status: f.oneOf(STATUSES, { default: 'DRAFT' }),
   priority: f.int(),
@@ -54,7 +58,53 @@ const statusWhere = (status, now = new Date()) => {
   }
 };
 
-const toPublic = (b) => ({
+let ctaColsReady = false;
+async function ensureBannerCtaColumns() {
+  if (ctaColsReady) return;
+  await mainPool.query(`
+    ALTER TABLE "EcomBanner"
+      ADD COLUMN IF NOT EXISTS "showPrimaryCta" boolean DEFAULT false,
+      ADD COLUMN IF NOT EXISTS "showSecondaryCta" boolean DEFAULT false,
+      ADD COLUMN IF NOT EXISTS "secondaryCtaText" text,
+      ADD COLUMN IF NOT EXISTS "secondaryLinkUrl" text;
+  `);
+  ctaColsReady = true;
+}
+
+const CTA_KEYS = ['showPrimaryCta', 'showSecondaryCta', 'secondaryCtaText', 'secondaryLinkUrl'];
+
+async function fetchCtaMap(ids) {
+  if (!ids.length) return new Map();
+  await ensureBannerCtaColumns();
+  const r = await mainPool.query(
+    `SELECT id, "showPrimaryCta", "showSecondaryCta", "secondaryCtaText", "secondaryLinkUrl" FROM "EcomBanner" WHERE id = ANY($1::int[])`,
+    [ids]
+  );
+  return new Map(r.rows.map((row) => [row.id, row]));
+}
+
+async function saveCtaFields(id, body = {}) {
+  await ensureBannerCtaColumns();
+  const sets = [];
+  const params = [];
+  for (const key of CTA_KEYS) {
+    if (body[key] !== undefined) {
+      if (key === 'showPrimaryCta' || key === 'showSecondaryCta') {
+        params.push(Boolean(body[key]));
+      } else {
+        params.push(body[key] === '' || body[key] === null ? null : String(body[key]).trim());
+      }
+      sets.push(`"${key}" = $${params.length}`);
+    }
+  }
+  if (!sets.length) return;
+  params.push(id);
+  await mainPool.query(`UPDATE "EcomBanner" SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+}
+
+const stripCta = ({ showPrimaryCta, showSecondaryCta, secondaryCtaText, secondaryLinkUrl, ...rest }) => rest;
+
+const toPublic = (b, cta = null) => ({
   id: String(b.id),
   title: b.title,
   subtitle: b.subtitle,
@@ -66,17 +116,31 @@ const toPublic = (b) => ({
   ctaText: b.ctaText,
   redirectType: b.redirectType,
   linkUrl: b.linkUrl,
+  showPrimaryCta: Boolean(cta?.showPrimaryCta ?? false),
+  showSecondaryCta: Boolean(cta?.showSecondaryCta ?? false),
+  secondaryCtaText: cta?.secondaryCtaText ?? null,
+  secondaryLinkUrl: cta?.secondaryLinkUrl ?? null,
   placement: b.placement,
   priority: b.priority,
 });
 
-const toAdmin = (b) => ({ ...b, id: String(b.id), status: effectiveStatus(b) });
+const toAdmin = (b, cta = null) => ({
+  ...b,
+  id: String(b.id),
+  status: effectiveStatus(b),
+  showPrimaryCta: Boolean(cta?.showPrimaryCta ?? false),
+  showSecondaryCta: Boolean(cta?.showSecondaryCta ?? false),
+  secondaryCtaText: cta?.secondaryCtaText ?? null,
+  secondaryLinkUrl: cta?.secondaryLinkUrl ?? null,
+});
 const channelWhere = (channel) => (/APP/i.test(channel || '') ? { appVisible: true } : { websiteVisible: true });
 const BY_PRIORITY = [{ priority: 'asc' }, { id: 'desc' }];
 
 async function listPublic({ channel, placement } = {}) {
   const where = { AND: [statusWhere('PUBLISHED'), { isActive: true }, channelWhere(channel), placement ? { placement: String(placement) } : {}] };
-  return (await main.ecomBanner.findMany({ where, orderBy: BY_PRIORITY, take: 50 })).map(toPublic);
+  const rows = await main.ecomBanner.findMany({ where, orderBy: BY_PRIORITY, take: 50 });
+  const ctaMap = await fetchCtaMap(rows.map((r) => r.id));
+  return rows.map((r) => toPublic(r, ctaMap.get(r.id)));
 }
 
 async function listAdmin(query) {
@@ -91,7 +155,8 @@ async function listAdmin(query) {
   }
   const orderBy = query.sortBy === 'createdAt' ? { createdAt: 'desc' } : BY_PRIORITY;
   const { rows, meta } = await findPage(main.ecomBanner, query, { where: { AND: and }, orderBy });
-  return { data: rows.map(toAdmin), meta };
+  const ctaMap = await fetchCtaMap(rows.map((r) => r.id));
+  return { data: rows.map((r) => toAdmin(r, ctaMap.get(r.id))), meta };
 }
 
 async function stats() {
@@ -124,14 +189,23 @@ function validate(banner) {
 async function create(body) {
   const data = parseFields(body, FIELDS);
   validate(data);
-  return toAdmin(await main.ecomBanner.create({ data }));
+  const created = await main.ecomBanner.create({ data: stripCta(data) });
+  await saveCtaFields(created.id, data);
+  const cta = (await fetchCtaMap([created.id])).get(created.id);
+  return toAdmin(created, cta);
 }
 
 async function update(id, body) {
   const current = await getBanner(id);
   const data = parseFields(body, FIELDS, { partial: true });
   validate({ ...current, ...data });
-  return toAdmin(await main.ecomBanner.update({ where: { id }, data }));
+  const prismaData = stripCta(data);
+  const updated = Object.keys(prismaData).length
+    ? await main.ecomBanner.update({ where: { id }, data: prismaData })
+    : current;
+  await saveCtaFields(id, data);
+  const cta = (await fetchCtaMap([id])).get(id);
+  return toAdmin(updated, cta);
 }
 
 const setStatus = (id, { status, isActive } = {}) => update(id, { status, isActive });
