@@ -96,6 +96,8 @@ router.get('/orders', can('canView'), handle(async (req, res) =>
   })));
 router.get('/exchanges/eligible-bills', can('canView'), handle(async (req, res) =>
   res.json({ success: true, ...(await exchanges.lookupInvoices(req.query, req.crmUser)) })));
+router.get('/exchanges/invoices/:id', can('canView'), handle(async (req, res) =>
+  res.json({ success: true, item: await exchanges.getInvoiceForExchange(id(req), req.crmUser) })));
 router.get('/exchanges/lookup', can('canView'), handle(async (req, res) =>
   res.json({ success: true, items: await exchanges.lookupInvoicesList(req.query, req.crmUser) })));
 router.get('/exchanges', can('canView'), handle(async (req, res) =>
