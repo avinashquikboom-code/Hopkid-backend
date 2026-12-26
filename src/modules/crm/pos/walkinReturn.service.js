@@ -215,13 +215,17 @@ async function enrichWalkinInvoice(tx, invoice) {
   };
 }
 
-/** Searches eligible physical walk-in POS invoices strictly scoped by store. */
+/** Searches eligible physical walk-in POS invoices strictly scoped by store and optional customer. */
 async function lookupWalkinInvoices(query = {}, user = null) {
   const allowedBranchId = resolveAllowedBranchId(user, query.branch_id ?? query.branchId);
+  const customerId = Number(query.customer_id ?? query.customerId) || null;
+  const walkInOnly = String(query.walk_in ?? query.walkIn ?? '').toLowerCase() === 'true';
   const q = String(query.q ?? query.search ?? query.invoiceNo ?? query.mobile ?? '').trim();
   const date = String(query.date || '').trim();
   const clauses = [{ status: 'COMPLETED' }];
   if (allowedBranchId) clauses.push({ branch_id: allowedBranchId });
+  if (customerId > 0) clauses.push({ customer_id: customerId });
+  else if (walkInOnly) clauses.push({ customer_id: null });
   if (date) clauses.push({ invoice_date: { startsWith: date } });
   if (q) {
     clauses.push({
