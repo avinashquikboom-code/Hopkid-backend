@@ -458,9 +458,16 @@ async function createExchange(body = {}, user) {
       });
     }
 
+    const activeReg = await tx.crmPosRegister.findFirst({
+      where: { branch_id: branch.id, status: 'OPEN' },
+      orderBy: { id: 'desc' },
+      select: { id: true },
+    });
+
     const recordData = {
       return_id: returnId,
       exchange_no: exchangeNo,
+      register_id: activeReg?.id ?? null,
       invoice_id: invoice.id,
       invoice_no: invoice.invoice_no,
       exchange_date: todayIso(),
