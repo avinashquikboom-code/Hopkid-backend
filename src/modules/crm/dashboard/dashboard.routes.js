@@ -33,6 +33,6 @@ router.get('/summary', send((query) => dashboard.overview(query)));
 router.get('/analytics', send((query) => dashboard.analytics(query)));
 router.get('/sales-trend', send(async (query, filter) => ({ period: dashboard.periodOf(query.period), points: await dashboard.salesTrend(filter, query.period) })));
 router.get('/payment-modes', send((_query, filter) => dashboard.paymentModes(filter)));
-router.get('/recent-invoices', send((query, filter) => dashboard.recentInvoices(filter, parsePage(query, 10, 50))));
+router.get('/recent-invoices', send((query, filter) => dashboard.recentInvoices(filter, parsePage(query, 10, 100), query)));
 
 module.exports = router;
