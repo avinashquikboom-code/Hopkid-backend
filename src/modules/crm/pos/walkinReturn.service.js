@@ -18,12 +18,13 @@ const EXCHANGE_COLLECTION = 'exchanges';
 const WALLET_COLLECTION = 'wallet_transactions';
 
 const RETURN_REASONS = [
+  'Size Issue',
   'Wrong Size',
-  'Wrong Product',
   'Defective Product',
-  'Damaged Product',
-  'Quality Issue',
+  'Wrong Product',
   'Customer Changed Mind',
+  'Quality Issue',
+  'Damaged Product',
   'Other',
 ];
 
@@ -812,6 +813,211 @@ async function getReturn(id, user = null) {
   return flatten(row);
 }
 
+/**
+ * Direct Product Return (without mandatory invoice lookup).
+ * Reuses CrmMasterRecord ('sale_returns'), CrmVariant pricing, CrmCustomer credit,
+ * and stock.service.js inside a single atomic transaction with idempotency protection.
+ */
+async function createDirectReturn(body = {}, user) {
+  const rawItems = Array.isArray(body.items) ? body.items : Array.isArray(body.returned_items) ? body.returned_items : [];
+  const idempotencyKey = String(body.idempotency_key ?? body.idempotencyKey ?? '').trim();
+  const returnReason = String(body.return_reason || '').trim();
+  const remarks = String(body.remarks || '').trim().slice(0, 1000);
+  const refundMethod = String(body.refund_method || 'CASH').toUpperCase();
+  const requestedDeduction = Math.max(0, money(toNum(body.deduction_amount ?? body.deduction ?? 0)));
+  const returnDate = String(body.return_date || todayIso()).slice(0, 10);
+
+  if (rawItems.length === 0) throw badRequest('Select at least one product to return.');
+  if (!returnReason || !RETURN_REASONS.includes(returnReason)) {
+    throw badRequest(`Return reason is required and must be one of: ${RETURN_REASONS.join(', ')}.`);
+  }
+  if (!REFUND_METHODS.includes(refundMethod)) {
+    throw badRequest(`Refund method must be one of: ${REFUND_METHODS.join(', ')}.`);
+  }
+
+  if (idempotencyKey) {
+    const existing = await crm.crmMasterRecord.findFirst({
+      where: { collection: COLLECTION, data: { path: ['idempotency_key'], equals: idempotencyKey } },
+    });
+    if (existing) return { duplicate: true, item: flatten(existing) };
+  }
+
+  const saved = await crmTransaction(async (tx) => {
+    const allowedBranchId = resolveAllowedBranchId(user, body.branch_id ?? body.branchId);
+    const branch = await stock.resolveBranch(tx, allowedBranchId || user?.branchId);
+
+    const customerId = Number(body.customer_id ?? body.customerId) || null;
+    let customerName = String(body.customer_name || 'Walk-in Customer').trim() || 'Walk-in Customer';
+    let customerMobile = String(body.customer_mobile || '').trim();
+    if (customerId) {
+      const cust = await tx.crmCustomer.findUnique({ where: { id: customerId } });
+      if (!cust) throw badRequest('Selected customer was not found.');
+      customerName = cust.name;
+      customerMobile = cust.mobile || customerMobile;
+    } else if (refundMethod === 'STORE_CREDIT') {
+      throw badRequest('Store Credit refund requires selecting a registered customer.');
+    }
+
+    const variantIds = [...new Set(rawItems.map((it) => Number(it.variant_id ?? it.variantId)).filter((n) => Number.isInteger(n) && n > 0))];
+    if (!variantIds.length) throw badRequest('Valid product variant IDs are required.');
+    const variantMap = await stock.lockVariants(tx, variantIds);
+
+    const returnedItems = [];
+    let totalReturnAmount = 0;
+    let totalTaxAdj = 0;
+
+    for (const reqItem of rawItems) {
+      const vid = Number(reqItem.variant_id ?? reqItem.variantId);
+      const qty = Math.floor(toNum(reqItem.return_qty ?? reqItem.qty));
+      if (!vid || qty <= 0) continue;
+      const v = variantMap.get(vid);
+      if (!v) throw notFound(`Product variant #${vid} not found.`);
+
+      // Server is the single source of truth for pricing and tax.
+      const unitRate = toNum(v.selling_price ?? v.mrp ?? 0);
+      const taxRate = toNum(v.tax_rate || 0);
+      const lineAmount = money(unitRate * qty);
+      const lineTax = money(lineAmount - lineAmount / (1 + taxRate / 100));
+      const condition = INSPECTION_CONDITIONS.includes(String(reqItem.condition || '').toUpperCase())
+        ? String(reqItem.condition).toUpperCase()
+        : (String(reqItem.condition || 'SELLABLE').toUpperCase() === 'DAMAGED' ? 'DAMAGED_NON_RESTOCKABLE' : 'GOOD_RESTOCKABLE');
+
+      totalReturnAmount = money(totalReturnAmount + lineAmount);
+      totalTaxAdj = money(totalTaxAdj + lineTax);
+
+      returnedItems.push({
+        variant_id: v.id,
+        product_id: v.product_id,
+        item_code: v.item_code,
+        barcode: v.barcode || '',
+        product_name: v.product_name,
+        size_name: v.size_name || '—',
+        color_name: v.color_name || '—',
+        return_qty: qty,
+        sold_qty: qty,
+        unit_price: unitRate,
+        tax_rate: taxRate,
+        tax_amount: lineTax,
+        net_amount: lineAmount,
+        return_reason: returnReason,
+        inspection_condition: condition,
+      });
+    }
+
+    if (returnedItems.length === 0) throw badRequest('Enter a return quantity greater than 0 for at least one product.');
+    if (requestedDeduction > totalReturnAmount) {
+      throw badRequest(`Deduction (${requestedDeduction}) cannot exceed total return amount (${totalReturnAmount}).`);
+    }
+
+    const refundAmount = money(totalReturnAmount - requestedDeduction);
+    const returnNo = documentNumber('DRET');
+
+    // Inventory update: restockable items go back to branch sellable stock; damaged/defective go to ledger only.
+    const restockLines = returnedItems
+      .filter((it) => it.inspection_condition === 'GOOD_RESTOCKABLE' && it.variant_id)
+      .map((it) => ({ variantId: it.variant_id, qty: it.return_qty }));
+
+    if (restockLines.length > 0) {
+      await stock.addStock(tx, {
+        lines: restockLines,
+        branch,
+        info: {
+          type: stock.MOVEMENT.RETURN_RESTOCKED,
+          reference: returnNo,
+          referenceType: 'DIRECT_SALE_RETURN',
+          reason: `Direct Return (${returnReason})`,
+          actor: user.name,
+        },
+      });
+    }
+
+    const nonRestockable = returnedItems.filter((it) => it.inspection_condition !== 'GOOD_RESTOCKABLE' && it.variant_id);
+    for (const dmg of nonRestockable) {
+      await tx.crmStockMovement.create({
+        data: {
+          variant_id: dmg.variant_id,
+          item_code: dmg.item_code,
+          product_name: dmg.product_name,
+          branch_id: branch.id,
+          branch_name: branch.name,
+          type: 'DAMAGED_RETURN',
+          qty_change: 0,
+          reference: returnNo,
+          reference_type: 'DIRECT_SALE_RETURN',
+          reason: `${returnReason} (${dmg.return_qty} qty held for inspection / non-restockable)`,
+          created_by: user.name,
+        },
+      });
+    }
+
+    // Apply store credit immediately when selected
+    if (refundMethod === 'STORE_CREDIT' && customerId && refundAmount > 0) {
+      await tx.crmCustomer.update({
+        where: { id: customerId },
+        data: { credit_balance: { increment: refundAmount } },
+      });
+      await tx.crmMasterRecord.create({
+        data: {
+          collection: WALLET_COLLECTION,
+          code: returnNo,
+          name: `Direct Return Credit - ${returnNo}`,
+          active: 1,
+          data: {
+            customer_id: customerId,
+            customer_name: customerName,
+            type: 'CREDIT',
+            amount: refundAmount,
+            reference: returnNo,
+            reason: `Direct Return (${returnReason})`,
+            created_by: user.name,
+            created_at: new Date().toISOString(),
+          },
+        },
+      });
+    }
+
+    const recordData = {
+      return_no: returnNo,
+      return_type: 'DIRECT',
+      invoice_id: Number(body.invoice_id) || null,
+      invoice_no: String(body.invoice_no || 'DIRECT-RETURN'),
+      return_date: returnDate,
+      created_at_iso: new Date().toISOString(),
+      branch_id: branch.id,
+      branch_name: branch.name,
+      customer_id: customerId,
+      customer_name: customerName,
+      customer_mobile: customerMobile,
+      returned_items: returnedItems,
+      return_subtotal: totalReturnAmount,
+      total_tax_adjustment: totalTaxAdj,
+      deduction_amount: requestedDeduction,
+      eligible_refund_amount: refundAmount,
+      refund_amount: refundAmount,
+      refund_method: refundMethod,
+      refund_status: refundMethod === 'STORE_CREDIT' ? 'REFUNDED' : (refundAmount > 0 ? 'REFUND_PENDING' : 'NOT_APPLICABLE'),
+      status: 'COMPLETED',
+      return_reason: returnReason,
+      remarks,
+      processed_by: user.name,
+      idempotency_key: idempotencyKey || null,
+    };
+
+    const row = await tx.crmMasterRecord.create({
+      data: {
+        collection: COLLECTION,
+        code: returnNo,
+        name: returnNo,
+        data: recordData,
+        active: 1,
+      },
+    });
+    return flatten(row);
+  });
+
+  return { duplicate: false, item: saved };
+}
+
 module.exports = {
   RETURN_REASONS,
   INSPECTION_CONDITIONS,
@@ -819,6 +1025,7 @@ module.exports = {
   REFUND_METHODS,
   lookupWalkinInvoices,
   createReturn,
+  createDirectReturn,
   approveReturn,
   rejectReturn,
   inspectReturn,
