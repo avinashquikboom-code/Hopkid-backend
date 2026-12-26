@@ -1,15 +1,23 @@
 const express = require('express');
+const multer = require('multer');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
 const { badRequest } = require('../../../common/http/errors');
 const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const gstinService = require('../contacts/gstin.service');
 const messagingService = require('./messaging.service');
+const s3Service = require('../../../common/storage/s3.service');
+
+const s3UploadSingle = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024, files: 1 },
+}).single('file');
 
 const PROTECTED_KEYS = new Set([
   gstinService.SETTING_KEY,
   messagingService.WHATSAPP_KEY,
   messagingService.MSG91_KEY,
+  s3Service.SETTING_KEY,
 ]);
 
 const router = express.Router();
@@ -108,6 +116,85 @@ router.post('/integrations/msg91/test', can('canEdit'), handle(async (req, res) 
     description: 'Tested MSG91 SMS connection successfully',
   });
   return res.json(result);
+}));
+
+// Dedicated Amazon S3 storage integration endpoints (AWS SDK v3, encrypted credentials)
+router.get('/integrations/s3', can('canView'), handle(async (_req, res) => {
+  const config = await s3Service.getS3ConfigPublic();
+  return res.json({ success: true, config });
+}));
+router.put('/integrations/s3', can('canEdit'), handle(async (req, res) => {
+  const config = await s3Service.saveS3Config(req.body || {});
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: s3Service.SETTING_KEY,
+    description: `Updated Amazon S3 configuration (bucket=${config.bucket || 'unset'}, region=${config.region}, enabled=${config.enabled})`,
+  });
+  return res.json({ success: true, config });
+}));
+router.post('/integrations/s3/test', can('canEdit'), handle(async (req, res) => {
+  const result = await s3Service.testS3Connection({ requestId: req.requestId });
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: s3Service.SETTING_KEY,
+    description: 'Tested Amazon S3 connection (HeadBucket, PutObject, GetObject, DeleteObject) successfully',
+  });
+  return res.json(result);
+}));
+router.post('/integrations/s3/upload', can('canEdit'), (req, res, next) => {
+  s3UploadSingle(req, res, (err) => {
+    if (err?.code === 'LIMIT_FILE_SIZE') return next(badRequest('File can be at most 25 MB.'));
+    if (err) return next(badRequest(err.message || 'Invalid file upload.'));
+    if (!req.file) return next(badRequest('Choose a file to upload.'));
+    return next();
+  });
+}, handle(async (req, res) => {
+  const moduleName = req.body?.module || req.query?.module || 'uploads';
+  const access = req.body?.access || req.query?.access || 'public';
+  const file = await s3Service.uploadFile({
+    buffer: req.file.buffer,
+    fileName: req.file.originalname,
+    contentType: req.file.mimetype,
+    module: moduleName,
+    access,
+    requestId: req.requestId,
+  });
+  await recordCrmAudit({
+    req,
+    action: 'CREATE',
+    module: 'Settings:Integrations',
+    entityType: 'S3Object',
+    entityId: file.key,
+    description: `Uploaded S3 file "${file.fileName}" (${file.isPrivate ? 'private' : 'public'}, ${file.size} bytes)`,
+  });
+  return res.status(201).json({ success: true, file });
+}));
+router.get('/integrations/s3/metadata', can('canView'), handle(async (req, res) => {
+  const metadata = await s3Service.getObjectMetadata(req.query.key, { requestId: req.requestId });
+  return res.json({ success: true, metadata });
+}));
+router.get('/integrations/s3/signed-url', can('canView'), handle(async (req, res) => {
+  const result = await s3Service.getSignedDownloadUrl(req.query.key, req.query.expiresIn);
+  return res.json({ success: true, ...result });
+}));
+router.delete('/integrations/s3/object', can('canEdit'), handle(async (req, res) => {
+  const key = req.query.key || req.body?.key;
+  const result = await s3Service.deleteFile(key, { requestId: req.requestId });
+  await recordCrmAudit({
+    req,
+    action: 'DELETE',
+    module: 'Settings:Integrations',
+    entityType: 'S3Object',
+    entityId: result.key,
+    description: `Deleted S3 object "${result.key}"`,
+  });
+  return res.json({ success: true, ...result });
 }));
 
 router.get('/', can('canView'), handle(async (_req, res) => {
