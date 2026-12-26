@@ -117,14 +117,25 @@ router.patch('/exchanges/:id/refund', can('canEdit'), handle(async (req, res) =>
 
 // Walk-in Sale Returns (physical POS sales only — excludes Ecommerce/online orders) -----------
 
+router.get('/returns/reasons', can('canView'), handle(async (_req, res) =>
+  res.json({ success: true, items: walkinReturns.RETURN_REASONS })));
 router.get('/returns/lookup', can('canView'), handle(async (req, res) =>
   res.json({ success: true, items: await walkinReturns.lookupWalkinInvoices(req.query, req.crmUser) })));
 router.get('/returns', can('canView'), handle(async (req, res) =>
   res.json({ success: true, ...(await walkinReturns.listReturns(req.query, req.crmUser)) })));
 router.get('/returns/:id', can('canView'), handle(async (req, res) =>
   res.json({ success: true, item: await walkinReturns.getReturn(id(req), req.crmUser) })));
+router.post('/returns/direct', can('canCreate'), handle(async (req, res) => {
+  const result = await walkinReturns.createDirectReturn(req.body, req.crmUser);
+  if (!result.duplicate) {
+    await audit(req, 'CREATE', 'CrmMasterRecord', result.item.id, `Processed Direct Product Return ${result.item.return_no} (Refund: ₹${result.item.refund_amount})`);
+  }
+  return res.status(result.duplicate ? 200 : 201).json({ success: true, ...result });
+}));
 router.post('/returns', can('canCreate'), handle(async (req, res) => {
-  const result = await walkinReturns.createReturn(req.body, req.crmUser);
+  const result = req.body?.direct_return
+    ? await walkinReturns.createDirectReturn(req.body, req.crmUser)
+    : await walkinReturns.createReturn(req.body, req.crmUser);
   if (!result.duplicate) {
     await audit(req, 'CREATE', 'CrmMasterRecord', result.item.id, `Created walk-in return ${result.item.return_no} against ${result.item.invoice_no} (${result.item.status})`);
   }

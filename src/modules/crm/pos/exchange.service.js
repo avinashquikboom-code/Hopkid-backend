@@ -26,34 +26,37 @@ const toNum = (v, fallback = 0) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
-/** Sums previously returned quantities per variant_id/item_code and collects prior exchange summaries for a given original invoice. */
+/** Sums previously returned quantities per variant_id/item_code across BOTH exchanges and walk-in sale returns. */
 async function getReturnedQtyMap(tx, invoiceId, invoiceNo) {
   const rows = await tx.crmMasterRecord.findMany({
-    where: { collection: COLLECTION },
-    select: { id: true, data: true },
+    where: { collection: { in: [COLLECTION, 'sale_returns'] } },
+    select: { id: true, collection: true, data: true },
   });
   const byVariant = new Map();
   const byCode = new Map();
   const previousExchanges = [];
   for (const row of rows) {
     const d = row.data || {};
-    if (d.status === 'CANCELLED') continue;
+    const rowStatus = String(d.status || '').toUpperCase();
+    if (rowStatus === 'CANCELLED' || rowStatus === 'REJECTED') continue;
     const sameId = invoiceId && Number(d.invoice_id) === Number(invoiceId);
     const sameNo = invoiceNo && String(d.invoice_no || '').toUpperCase() === String(invoiceNo).toUpperCase();
     if (!sameId && !sameNo) continue;
-    previousExchanges.push({
-      id: row.id,
-      return_id: d.return_id || '',
-      exchange_no: d.exchange_no || '',
-      exchange_date: d.exchange_date || '',
-      status: d.status || 'RETURNED',
-      return_amount: money(d.return_amount),
-      new_amount: money(d.new_amount),
-      net_difference: money(d.net_difference ?? (toNum(d.new_amount) - toNum(d.return_amount))),
-    });
-    const items = Array.isArray(d.returned_items) ? d.returned_items : [];
+    if (row.collection === COLLECTION) {
+      previousExchanges.push({
+        id: row.id,
+        return_id: d.return_id || '',
+        exchange_no: d.exchange_no || '',
+        exchange_date: d.exchange_date || '',
+        status: d.status || 'RETURNED',
+        return_amount: money(d.return_amount),
+        new_amount: money(d.new_amount),
+        net_difference: money(d.net_difference ?? (toNum(d.new_amount) - toNum(d.return_amount))),
+      });
+    }
+    const items = Array.isArray(d.returned_items) ? d.returned_items : Array.isArray(d.items) ? d.items : [];
     for (const it of items) {
-      const qty = Math.max(0, Math.floor(toNum(it.return_qty)));
+      const qty = Math.max(0, Math.floor(toNum(it.return_qty ?? it.qty)));
       if (!qty) continue;
       if (it.variant_id) byVariant.set(Number(it.variant_id), (byVariant.get(Number(it.variant_id)) || 0) + qty);
       if (it.item_code) {
@@ -298,11 +301,18 @@ async function createExchange(body = {}, user) {
       if (qty <= 0 || !vid) continue;
       const v = variantMap.get(vid);
       if (!v) throw notFound(`Replacement variant #${vid} not found.`);
-      if (v.stock_qty < qty) {
-        throw conflict(`Insufficient stock for ${v.product_name} (${v.item_code}). Available: ${v.stock_qty}, requested: ${qty}.`);
+
+      // Validate branch-specific available stock (never silently pull from another branch).
+      const level = await stock.levelOf(tx, v.id, branch.id);
+      const branchAvailable = Math.max(0, level.on_hand - level.reserved);
+      if (branchAvailable < qty) {
+        throw conflict(
+          `Insufficient stock at ${branch.name} for ${v.product_name} (${v.item_code}). Available: ${branchAvailable}, requested: ${qty}.`
+        );
       }
 
-      const unitPrice = toNum(reqNew.unit_price ?? v.selling_price ?? v.mrp);
+      // Server is the single source of truth for replacement prices & tax rates.
+      const unitPrice = toNum(v.selling_price ?? v.mrp);
       const discPct = Math.max(0, Math.min(100, toNum(reqNew.discount_percent)));
       const taxRate = toNum(v.tax_rate);
       const gross = money(unitPrice * qty);
@@ -386,7 +396,8 @@ async function createExchange(body = {}, user) {
     }
 
     if (exchangeItems.length > 0) {
-      await stock.sellStock(tx, {
+      // Strict branch-only deduction: prevents negative stock and never pulls from another branch.
+      await stock.removeStock(tx, {
         lines: exchangeItems.map((it) => ({ variantId: it.variant_id, qty: it.qty })),
         branch,
         info: {
