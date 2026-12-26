@@ -133,6 +133,7 @@ router.get('/customers/search', can('canView'), handle(async (req, res) => {
 
   // Also include legacy invoice-only customer names/mobiles if not already matched
   const seenKeys = new Set(items.map((c) => `${String(c.name).toLowerCase()}|${String(c.mobile).replace(/\D/g, '')}`));
+  const seenNames = new Set(items.map((c) => String(c.name).toLowerCase()));
   const recentInvoices = await crm.crmInvoice.findMany({
     where: { status: 'COMPLETED', customer_name: { contains: raw, mode: 'insensitive' } },
     orderBy: { id: 'desc' },
@@ -144,9 +145,11 @@ router.get('/customers/search', can('canView'), handle(async (req, res) => {
     const invName = String(inv.customer_name || '').trim();
     const invMobile = String(inv.adjustments?.customerMobile || '').trim();
     if (!invName) continue;
-    const key = `${invName.toLowerCase()}|${invMobile.replace(/\D/g, '')}`;
-    if (seenKeys.has(key)) continue;
+    const invDigits = invMobile.replace(/\D/g, '');
+    const key = `${invName.toLowerCase()}|${invDigits}`;
+    if (seenKeys.has(key) || (!invDigits && seenNames.has(invName.toLowerCase()))) continue;
     seenKeys.add(key);
+    seenNames.add(invName.toLowerCase());
     items.push({
       id: null,
       code: '',

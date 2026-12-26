@@ -980,9 +980,11 @@ async function createDirectReturn(body = {}, user) {
       });
     }
 
+    const activeReg = await openRegister(tx, branch);
     const recordData = {
       return_no: returnNo,
       return_type: 'DIRECT',
+      register_id: activeReg?.id ?? null,
       invoice_id: Number(body.invoice_id) || null,
       invoice_no: String(body.invoice_no || 'DIRECT-RETURN'),
       return_date: returnDate,
