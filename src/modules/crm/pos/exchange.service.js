@@ -144,6 +144,9 @@ async function lookupInvoices(query = {}, user = null) {
   const unrestricted = !user || isUnrestrictedAdmin(user);
   const requestedBranchId = Number(query.branch_id ?? query.branchId) || null;
   const branchId = !unrestricted && user?.branchId ? Number(user.branchId) : requestedBranchId;
+  const customerId = Number(query.customer_id ?? query.customerId) || null;
+  const customerMobile = String(query.customer_mobile ?? query.customerMobile ?? '').trim();
+  const walkInOnly = String(query.walk_in ?? query.walkIn ?? '').toLowerCase() === 'true';
   const q = String(query.q ?? query.search ?? query.invoiceNo ?? query.mobile ?? '').trim();
   const date = String(query.date || '').trim();
   const fromDate = String(query.fromDate || '').trim();
@@ -153,6 +156,8 @@ async function lookupInvoices(query = {}, user = null) {
 
   const clauses = [{ status: 'COMPLETED' }];
   if (branchId > 0) clauses.push({ branch_id: branchId });
+  if (customerId > 0) clauses.push({ customer_id: customerId });
+  else if (walkInOnly) clauses.push({ customer_id: null });
   if (date) clauses.push({ invoice_date: { startsWith: date } });
   if (fromDate) clauses.push({ invoice_date: { gte: fromDate } });
   if (toDate) clauses.push({ invoice_date: { lte: `${toDate}T23:59:59.999Z` } });
@@ -164,13 +169,16 @@ async function lookupInvoices(query = {}, user = null) {
   });
 
   const ql = q.toLowerCase();
-  const searched = ql
-    ? baseInvoices.filter((inv) => {
-        const mobile = String(inv.adjustments?.customerMobile || inv.customer_mobile || '');
-        const hay = `${inv.invoice_no || ''} ${inv.ref_no || ''} ${inv.customer_name || ''} ${mobile}`.toLowerCase();
-        return hay.includes(ql);
-      })
-    : baseInvoices;
+  const mobileDigits = customerMobile.replace(/\D/g, '');
+  const searched = baseInvoices.filter((inv) => {
+    const mobile = String(inv.adjustments?.customerMobile || inv.customer_mobile || '');
+    if (mobileDigits && !mobile.replace(/\D/g, '').includes(mobileDigits)) return false;
+    if (ql) {
+      const hay = `${inv.invoice_no || ''} ${inv.ref_no || ''} ${inv.customer_name || ''} ${mobile}`.toLowerCase();
+      if (!hay.includes(ql)) return false;
+    }
+    return true;
+  });
 
   const enrichedAll = await Promise.all(searched.map((inv) => enrichInvoiceForReturn(crm, inv)));
   const withMeta = enrichedAll.map((inv) => {
