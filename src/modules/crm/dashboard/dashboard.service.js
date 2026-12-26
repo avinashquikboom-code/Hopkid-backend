@@ -118,12 +118,107 @@ async function paymentModes(filter) {
   return { totalAmount, modes: rows.map((r) => ({ ...r, percentage: totalAmount > 0 ? money((r.value / totalAmount) * 100) : 0 })) };
 }
 
-async function recentInvoices(filter, { page, limit, skip }) {
-  const [rows, [{ total }]] = await Promise.all([
-    query(`WITH ${BILLS} SELECT * FROM bills ORDER BY id DESC LIMIT $4 OFFSET $5`, filter, [limit, skip]),
-    query(`WITH ${BILLS} SELECT COUNT(*)::int AS total FROM bills`, filter),
+async function recentInvoices(filter, { page, limit, skip }, extraFilters = {}) {
+  const params = [filter.branchId, filter.from, filter.to];
+  const conditions = [];
+
+  const search = String(extraFilters.search || '').trim();
+  if (search) {
+    params.push(`%${search.toLowerCase()}%`);
+    const idx = params.length;
+    conditions.push(`(
+      LOWER(COALESCE(invoice_no, '')) LIKE $${idx}
+      OR LOWER(COALESCE(customer_name, '')) LIKE $${idx}
+      OR LOWER(COALESCE(adjustments->>'customerMobile', '')) LIKE $${idx}
+      OR LOWER(COALESCE(salesman_name, '')) LIKE $${idx}
+    )`);
+  }
+
+  const salesman = String(extraFilters.salesman || '').trim();
+  if (salesman && salesman.toUpperCase() !== 'ALL') {
+    params.push(salesman.toLowerCase());
+    conditions.push(`LOWER(COALESCE(salesman_name, '')) = $${params.length}`);
+  }
+
+  const paymentMode = String(extraFilters.paymentMode || '').trim().toUpperCase();
+  if (paymentMode && paymentMode !== 'ALL') {
+    params.push(paymentMode);
+    conditions.push(`UPPER(COALESCE(payment_mode, '')) = $${params.length}`);
+  }
+
+  // Exact Pending vs Overdue rule: only mark OVERDUE when explicitly flagged OR dueDate is past today.
+  const isOverdueExpr = `(
+    UPPER(COALESCE(payment_status, '')) = 'OVERDUE'
+    OR (
+      COALESCE(due_amount, 0) > 0
+      AND NULLIF(adjustments->>'dueDate', '') IS NOT NULL
+      AND (adjustments->>'dueDate') < to_char(CURRENT_DATE, 'YYYY-MM-DD')
+    )
+  )`;
+  const isPaidExpr = `(UPPER(COALESCE(payment_status, '')) = 'PAID' AND COALESCE(due_amount, 0) <= 0)`;
+  const isPendingExpr = `(NOT ${isPaidExpr} AND NOT ${isOverdueExpr})`;
+
+  const statusFilter = String(extraFilters.status || '').trim().toUpperCase();
+  if (statusFilter && statusFilter !== 'ALL') {
+    if (statusFilter === 'PAID') conditions.push(isPaidExpr);
+    else if (statusFilter === 'OVERDUE') conditions.push(isOverdueExpr);
+    else if (statusFilter === 'PENDING') conditions.push(isPendingExpr);
+    else {
+      params.push(statusFilter);
+      conditions.push(`UPPER(COALESCE(payment_status, '')) = $${params.length}`);
+    }
+  }
+
+  const whereFiltered = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const dataParams = [...params, limit, skip];
+  const limitIdx = params.length + 1;
+  const offsetIdx = params.length + 2;
+
+  const [rows, [summaryRow], salesmanRows] = await Promise.all([
+    crmPool.query(
+      `WITH ${BILLS} SELECT * FROM bills ${whereFiltered} ORDER BY id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+      dataParams
+    ).then((r) => r.rows),
+    crmPool.query(
+      `WITH ${BILLS} SELECT
+         COUNT(*)::int AS total,
+         COUNT(*) FILTER (WHERE ${isPaidExpr})::int AS paid,
+         COUNT(*) FILTER (WHERE ${isPendingExpr})::int AS pending,
+         COUNT(*) FILTER (WHERE ${isOverdueExpr})::int AS overdue
+       FROM bills ${whereFiltered}`,
+      params
+    ).then((r) => r.rows),
+    crmPool.query(
+      `WITH ${BILLS} SELECT DISTINCT salesman_name AS name FROM bills WHERE NULLIF(TRIM(COALESCE(salesman_name, '')), '') IS NOT NULL ORDER BY 1`,
+      [filter.branchId, filter.from, filter.to]
+    ).then((r) => r.rows),
   ]);
-  return { items: rows, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } };
+
+  const total = Number(summaryRow?.total || 0);
+  return {
+    items: rows.map((r) => {
+      const paid = String(r.payment_status || '').toUpperCase() === 'PAID' && Number(r.due_amount || 0) <= 0;
+      const dueDate = r.adjustments?.dueDate || null;
+      const today = new Date().toISOString().slice(0, 10);
+      const overdue =
+        String(r.payment_status || '').toUpperCase() === 'OVERDUE' ||
+        (Number(r.due_amount || 0) > 0 && Boolean(dueDate) && String(dueDate).slice(0, 10) < today);
+      return {
+        ...r,
+        customer_mobile: r.adjustments?.customerMobile || r.customer_mobile || '',
+        due_date: dueDate,
+        computed_status: paid ? 'PAID' : overdue ? 'OVERDUE' : (String(r.payment_status || 'PENDING').toUpperCase() === 'PARTIAL' ? 'PARTIAL' : 'PENDING'),
+      };
+    }),
+    summary: {
+      total,
+      paid: Number(summaryRow?.paid || 0),
+      pending: Number(summaryRow?.pending || 0),
+      overdue: Number(summaryRow?.overdue || 0),
+    },
+    salesmen: salesmanRows.map((s) => s.name),
+    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+  };
 }
 
 async function overview(params) {

@@ -94,6 +94,74 @@ router.get('/orders', can('canView'), handle(async (req, res) =>
     success: true,
     ...(await listCombinedPosOrders({ query: req.query, user: req.crmUser, requestId: req.requestId || req.headers?.['x-request-id'] || null })),
   })));
+// POS Customer search (uses POS permission so cashiers without Contacts access can search) ---
+router.get('/customers/search', can('canView'), handle(async (req, res) => {
+  const { crm } = require('../../../database');
+  const raw = String(req.query.search ?? req.query.q ?? '').trim();
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+  if (raw.length < 2) return res.json({ success: true, items: [] });
+
+  const digits = raw.replace(/\D/g, '');
+  const last10 = digits.length > 10 ? digits.slice(-10) : digits;
+  const orClauses = [
+    { name: { contains: raw, mode: 'insensitive' } },
+    { mobile: { contains: raw, mode: 'insensitive' } },
+    { email: { contains: raw, mode: 'insensitive' } },
+  ];
+  if (digits.length >= 2) orClauses.push({ mobile: { contains: last10 } });
+  if (/^(?:cust-?)?(\d+)$/i.test(raw)) {
+    const matchId = Number(raw.replace(/\D/g, ''));
+    if (Number.isInteger(matchId) && matchId > 0) orClauses.push({ id: matchId });
+  }
+
+  const rows = await crm.crmCustomer.findMany({
+    where: { OR: orClauses },
+    orderBy: { id: 'desc' },
+    take: limit,
+    select: { id: true, name: true, mobile: true, email: true, active: true },
+  });
+
+  const items = rows.map((c) => ({
+    id: c.id,
+    code: `CUST-${c.id}`,
+    name: c.name,
+    mobile: c.mobile || '',
+    email: c.email || '',
+    active: c.active,
+    source: 'CUSTOMER',
+  }));
+
+  // Also include legacy invoice-only customer names/mobiles if not already matched
+  const seenKeys = new Set(items.map((c) => `${String(c.name).toLowerCase()}|${String(c.mobile).replace(/\D/g, '')}`));
+  const recentInvoices = await crm.crmInvoice.findMany({
+    where: { status: 'COMPLETED', customer_name: { contains: raw, mode: 'insensitive' } },
+    orderBy: { id: 'desc' },
+    take: 30,
+    select: { customer_id: true, customer_name: true, adjustments: true },
+  });
+  for (const inv of recentInvoices) {
+    if (inv.customer_id) continue;
+    const invName = String(inv.customer_name || '').trim();
+    const invMobile = String(inv.adjustments?.customerMobile || '').trim();
+    if (!invName) continue;
+    const key = `${invName.toLowerCase()}|${invMobile.replace(/\D/g, '')}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    items.push({
+      id: null,
+      code: '',
+      name: invName,
+      mobile: invMobile,
+      email: '',
+      active: 1,
+      source: 'INVOICE',
+    });
+    if (items.length >= limit) break;
+  }
+
+  return res.json({ success: true, items });
+}));
+
 router.get('/exchanges/eligible-bills', can('canView'), handle(async (req, res) =>
   res.json({ success: true, ...(await exchanges.lookupInvoices(req.query, req.crmUser)) })));
 router.get('/exchanges/invoices/:id', can('canView'), handle(async (req, res) =>
