@@ -3,10 +3,11 @@ const { main } = require('../../../database');
 const { ok, handle } = require('../../../common/http/respond');
 const { badRequest, notFound } = require('../../../common/http/errors');
 const { f, parseFields, isBlank } = require('../../../common/validators/fields');
-const { encrypt, mask } = require('../../../common/security/secretBox');
+const { encrypt, decrypt, mask } = require('../../../common/security/secretBox');
 const { requirePermission } = require('../../auth/authenticate');
 const { recordAdminAudit } = require('../audit/audit.service');
 const { CATEGORIES, PROVIDERS } = require('./integrations.catalog');
+const { verifyS3Connection } = require('./s3Verify.service');
 
 const router = express.Router();
 const view = requirePermission('integrations.view');
@@ -84,8 +85,18 @@ router.patch('/:provider/status', manage, handle(async (req, res) => {
   return ok(res, present(provider, row));
 }));
 
-/** Only ids can be checked here. For the rest the answer says that nothing was verified. */
-function checkConfig({ displayName, idPattern }, row) {
+/** Real verification for Amazon S3; regex form check for public-id providers. */
+async function checkConfig(provider, row) {
+  if (provider.provider === 'aws_s3') {
+    const secretAccessKey = decrypt(row.secretsEnc?.secretAccessKey);
+    return verifyS3Connection({
+      bucket: row.publicConfig?.bucket,
+      region: row.publicConfig?.region,
+      accessKeyId: row.publicConfig?.accessKeyId,
+      secretAccessKey,
+    });
+  }
+  const { displayName, idPattern } = provider;
   if (!idPattern) return { verified: false, message: `The settings of ${displayName} are saved. This server cannot check them automatically yet.` };
   const [key, pattern] = idPattern;
   const valid = pattern.test(row.publicConfig[key] || '');
@@ -96,7 +107,7 @@ router.post('/:provider/test', manage, handle(async (req, res) => {
   const provider = findProvider(req.params.provider);
   const saved = await findRow(provider.provider);
   if (!saved) throw badRequest(`Set up ${provider.displayName} first.`);
-  const result = checkConfig(provider, saved);
+  const result = await checkConfig(provider, saved);
   const now = new Date();
   const row = await main.ecomIntegration.update({
     where: { provider: provider.provider },
@@ -104,8 +115,8 @@ router.post('/:provider/test', manage, handle(async (req, res) => {
       lastCheckedAt: now, lastSuccessAt: result.verified ? now : undefined, lastError: result.error ? result.message : null, status: result.verified ? 'CONNECTED' : result.error ? 'ERROR' : 'DISCONNECTED',
     },
   });
-  await audit(req, provider, 'TEST', 'Tested');
-  return ok(res, { ok: result.verified, message: result.message, integration: present(provider, row) });
+  await audit(req, provider, 'TEST', result.verified ? 'Verified connection for' : 'Failed connection test for');
+  return ok(res, { ok: result.verified, code: result.code || null, message: result.message, integration: present(provider, row) });
 }));
 
 module.exports = router;
