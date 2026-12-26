@@ -1,0 +1,470 @@
+/**
+ * CRM Messaging Integrations service: WhatsApp Business & MSG91 SMS.
+ * Stores encrypted credentials in `CrmSetting` (`integrations.whatsapp`, `integrations.msg91`)
+ * via AES-256-GCM `secretBox`, with environment variable fallback.
+ * Never logs or exposes raw access tokens / auth keys.
+ */
+const { crm } = require('../../../database');
+const { logger } = require('../../../common/logging');
+const { encrypt, decrypt, mask } = require('../../../common/security/secretBox');
+const { ApiError, badRequest } = require('../../../common/http/errors');
+
+const WHATSAPP_KEY = 'integrations.whatsapp';
+const MSG91_KEY = 'integrations.msg91';
+const DEFAULT_WA_BASE_URL = 'https://graph.facebook.com/v20.0';
+const DEFAULT_MSG91_BASE_URL = 'https://control.msg91.com/api/v5';
+const DEFAULT_TIMEOUT = 15000;
+
+function clampTimeout(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_TIMEOUT;
+  return Math.max(3000, Math.min(30000, Math.round(n)));
+}
+
+function cleanBaseUrl(raw, fallback) {
+  const cleaned = String(raw ?? fallback).trim().replace(/\/+$/, '');
+  if (!cleaned || !/^https?:\/\/[^\s/]+/i.test(cleaned)) {
+    throw badRequest(`Please enter a valid API Base URL (e.g. ${fallback}).`);
+  }
+  return cleaned;
+}
+
+function maskPlain(val) {
+  const s = String(val || '').trim();
+  if (!s) return null;
+  return `••••${s.length > 8 ? s.slice(-4) : ''}`;
+}
+
+async function readSetting(key) {
+  try {
+    const row = await crm.crmSetting.findUnique({ where: { key } });
+    return row?.value && typeof row.value === 'object' ? row.value : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeSetting(key, value) {
+  await crm.crmSetting.upsert({
+    where: { key },
+    create: { key, value },
+    update: { value },
+  });
+}
+
+async function recordTelemetry(key, { ok, status = null, errorMessage = null }) {
+  try {
+    const existing = await readSetting(key);
+    const now = new Date().toISOString();
+    const next = {
+      ...existing,
+      lastTestAt: now,
+      ...(ok
+        ? {
+            lastSuccessAt: now,
+            connectionStatus: 'CONNECTED',
+            lastError: null,
+            successCount: Number(existing.successCount || 0) + 1,
+          }
+        : {
+            lastErrorAt: now,
+            connectionStatus: status || 'PROVIDER_UNAVAILABLE',
+            lastError: errorMessage ? String(errorMessage).slice(0, 240) : 'Connection failed.',
+            failureCount: Number(existing.failureCount || 0) + 1,
+          }),
+    };
+    await writeSetting(key, next);
+  } catch {
+    // Telemetry failure must never break the test response
+  }
+}
+
+function deriveStatus({ explicitlyDisabled, hasRequiredSecret, stored }) {
+  if (explicitlyDisabled) return 'DISABLED';
+  if (!hasRequiredSecret) return 'CONFIGURATION_MISSING';
+  if (stored.connectionStatus === 'AUTH_FAILED') return 'AUTH_FAILED';
+  if (stored.connectionStatus === 'PROVIDER_UNAVAILABLE' || stored.connectionStatus === 'ERROR') {
+    return 'PROVIDER_UNAVAILABLE';
+  }
+  if (stored.connectionStatus === 'CONNECTED' || stored.lastSuccessAt) return 'CONNECTED';
+  return 'CONFIGURATION_MISSING';
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp Business Integration
+// ---------------------------------------------------------------------------
+
+async function resolveWhatsAppRuntime() {
+  const stored = await readSetting(WHATSAPP_KEY);
+  const savedToken = stored.accessTokenEncrypted ? decrypt(stored.accessTokenEncrypted) : null;
+  const envToken = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim() || null;
+
+  const savedWebhookToken = stored.webhookVerifyTokenEncrypted ? decrypt(stored.webhookVerifyTokenEncrypted) : null;
+  const envWebhookToken = String(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim() || null;
+
+  const apiBaseUrl = String(
+    stored.apiBaseUrl || process.env.WHATSAPP_API_BASE_URL || DEFAULT_WA_BASE_URL
+  ).trim().replace(/\/+$/, '');
+  const phoneNumberId = String(stored.phoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const businessAccountId = String(stored.businessAccountId || process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
+  const defaultTemplateName = String(stored.defaultTemplateName || '').trim();
+  const defaultLanguageCode = String(stored.defaultLanguageCode || 'en').trim() || 'en';
+  const timeoutMs = clampTimeout(stored.timeoutMs ?? DEFAULT_TIMEOUT);
+  const accessToken = savedToken || envToken || '';
+  const webhookVerifyToken = savedWebhookToken || envWebhookToken || '';
+  const source = savedToken ? 'settings' : envToken ? 'env' : 'none';
+  const explicitlyDisabled = stored.enabled === false;
+  const enabled = !explicitlyDisabled && Boolean(accessToken);
+
+  return {
+    stored,
+    apiBaseUrl,
+    phoneNumberId,
+    businessAccountId,
+    defaultTemplateName,
+    defaultLanguageCode,
+    timeoutMs,
+    accessToken,
+    webhookVerifyToken,
+    source,
+    explicitlyDisabled,
+    enabled,
+  };
+}
+
+function toPublicWhatsApp(stored, runtime) {
+  const tokenMasked =
+    (stored.accessTokenEncrypted ? mask(stored.accessTokenEncrypted) : null) ||
+    maskPlain(process.env.WHATSAPP_ACCESS_TOKEN);
+  const webhookMasked =
+    (stored.webhookVerifyTokenEncrypted ? mask(stored.webhookVerifyTokenEncrypted) : null) ||
+    maskPlain(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN);
+  const hasAccessToken = Boolean(tokenMasked);
+  const hasRequired = hasAccessToken && Boolean(runtime.phoneNumberId);
+
+  return {
+    provider: stored.providerName || 'Meta Cloud API',
+    category: 'WhatsApp Messaging',
+    apiBaseUrl: runtime.apiBaseUrl,
+    phoneNumberId: runtime.phoneNumberId,
+    businessAccountId: runtime.businessAccountId,
+    defaultTemplateName: runtime.defaultTemplateName,
+    defaultLanguageCode: runtime.defaultLanguageCode,
+    timeoutMs: runtime.timeoutMs,
+    enabled: !runtime.explicitlyDisabled && stored.enabled !== undefined ? Boolean(stored.enabled) : hasRequired,
+    hasAccessToken,
+    accessTokenMasked: tokenMasked,
+    hasWebhookVerifyToken: Boolean(webhookMasked),
+    webhookVerifyTokenMasked: webhookMasked,
+    source: runtime.source,
+    connectionStatus: deriveStatus({
+      explicitlyDisabled: runtime.explicitlyDisabled,
+      hasRequiredSecret: hasRequired,
+      stored,
+    }),
+    lastSuccessAt: stored.lastSuccessAt || null,
+    lastTestAt: stored.lastTestAt || null,
+    lastErrorAt: stored.lastErrorAt || null,
+    lastError: stored.lastError || null,
+    successCount: Number(stored.successCount || 0),
+    failureCount: Number(stored.failureCount || 0),
+  };
+}
+
+async function getWhatsAppConfigPublic() {
+  const runtime = await resolveWhatsAppRuntime();
+  return toPublicWhatsApp(runtime.stored, runtime);
+}
+
+async function saveWhatsAppConfig(body = {}) {
+  const existing = await readSetting(WHATSAPP_KEY);
+  const next = { ...existing };
+
+  if (body.providerName !== undefined) {
+    next.providerName = String(body.providerName || 'Meta Cloud API').trim().slice(0, 80) || 'Meta Cloud API';
+  }
+  if (body.apiBaseUrl !== undefined) {
+    next.apiBaseUrl = cleanBaseUrl(body.apiBaseUrl, DEFAULT_WA_BASE_URL);
+  } else if (!next.apiBaseUrl) {
+    next.apiBaseUrl = DEFAULT_WA_BASE_URL;
+  }
+  if (body.phoneNumberId !== undefined) {
+    next.phoneNumberId = String(body.phoneNumberId || '').trim().slice(0, 80);
+  }
+  if (body.businessAccountId !== undefined) {
+    next.businessAccountId = String(body.businessAccountId || '').trim().slice(0, 80);
+  }
+  if (body.defaultTemplateName !== undefined) {
+    next.defaultTemplateName = String(body.defaultTemplateName || '').trim().slice(0, 120);
+  }
+  if (body.defaultLanguageCode !== undefined) {
+    next.defaultLanguageCode = String(body.defaultLanguageCode || 'en').trim().slice(0, 16) || 'en';
+  }
+  if (body.timeoutMs !== undefined) {
+    next.timeoutMs = clampTimeout(body.timeoutMs);
+  } else if (!next.timeoutMs) {
+    next.timeoutMs = DEFAULT_TIMEOUT;
+  }
+
+  const settingNewToken = typeof body.accessToken === 'string' && body.accessToken.trim().length > 0;
+  if (settingNewToken) {
+    next.accessTokenEncrypted = encrypt(body.accessToken.trim());
+    next.connectionStatus = 'NOT_TESTED';
+    next.lastError = null;
+  }
+  if (typeof body.webhookVerifyToken === 'string' && body.webhookVerifyToken.trim().length > 0) {
+    next.webhookVerifyTokenEncrypted = encrypt(body.webhookVerifyToken.trim());
+  }
+
+  if (body.enabled !== undefined) {
+    next.enabled = Boolean(body.enabled);
+  } else if (next.enabled === undefined) {
+    next.enabled = Boolean(settingNewToken || next.accessTokenEncrypted || String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim());
+  }
+
+  next.updatedAt = new Date().toISOString();
+  await writeSetting(WHATSAPP_KEY, next);
+  const runtime = await resolveWhatsAppRuntime();
+  return toPublicWhatsApp(next, runtime);
+}
+
+async function testWhatsAppConnection({ requestId = null } = {}) {
+  const runtime = await resolveWhatsAppRuntime();
+  if (!runtime.accessToken || !runtime.phoneNumberId) {
+    throw badRequest('Configuration missing: Please enter and save both Phone Number ID and Access Token before testing.');
+  }
+
+  const url = `${runtime.apiBaseUrl}/${encodeURIComponent(runtime.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), runtime.timeoutMs);
+
+  logger.info('WhatsApp connection test initiated', { category: 'WHATSAPP_INTEGRATION', requestId });
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${runtime.accessToken}`,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => null);
+
+    if (res.status === 401 || res.status === 403) {
+      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: 'AUTH_FAILED', errorMessage: 'Invalid or expired WhatsApp access token.' });
+      const config = await getWhatsAppConfigPublic();
+      throw new ApiError(502, body?.error?.message || 'Authentication failed: Invalid or expired WhatsApp access token.', { config });
+    }
+    if (!res.ok) {
+      const msg = body?.error?.message || `WhatsApp API returned HTTP ${res.status}.`;
+      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg });
+      const config = await getWhatsAppConfigPublic();
+      throw new ApiError(502, msg, { config });
+    }
+
+    await recordTelemetry(WHATSAPP_KEY, { ok: true });
+    const config = await getWhatsAppConfigPublic();
+    return {
+      success: true,
+      message: `WhatsApp connected${body?.display_phone_number ? ` (${body.display_phone_number})` : ''}.`,
+      details: body || undefined,
+      config,
+    };
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const msg = err?.name === 'AbortError'
+      ? 'WhatsApp connection test timed out.'
+      : 'Unable to reach WhatsApp API. Check API Base URL and network connectivity.';
+    await recordTelemetry(WHATSAPP_KEY, { ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg });
+    const config = await getWhatsAppConfigPublic();
+    throw new ApiError(err?.name === 'AbortError' ? 504 : 502, msg, { config });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MSG91 SMS Integration
+// ---------------------------------------------------------------------------
+
+async function resolveMsg91Runtime() {
+  const stored = await readSetting(MSG91_KEY);
+  const savedKey = stored.authKeyEncrypted ? decrypt(stored.authKeyEncrypted) : null;
+  const envKey = String(process.env.MSG91_AUTH_KEY || '').trim() || null;
+
+  const apiBaseUrl = String(
+    stored.apiBaseUrl || process.env.MSG91_API_BASE_URL || DEFAULT_MSG91_BASE_URL
+  ).trim().replace(/\/+$/, '');
+  const senderId = String(stored.senderId || process.env.MSG91_SENDER_ID || '').trim();
+  const otpTemplateId = String(stored.otpTemplateId || process.env.MSG91_OTP_TEMPLATE_ID || '').trim();
+  const invoiceTemplateId = String(stored.invoiceTemplateId || process.env.MSG91_INVOICE_TEMPLATE_ID || '').trim();
+  const route = String(stored.route || '4').trim() || '4';
+  const timeoutMs = clampTimeout(stored.timeoutMs ?? DEFAULT_TIMEOUT);
+  const authKey = savedKey || envKey || '';
+  const source = savedKey ? 'settings' : envKey ? 'env' : 'none';
+  const explicitlyDisabled = stored.enabled === false;
+  const enabled = !explicitlyDisabled && Boolean(authKey);
+
+  return {
+    stored,
+    apiBaseUrl,
+    senderId,
+    otpTemplateId,
+    invoiceTemplateId,
+    route,
+    timeoutMs,
+    authKey,
+    source,
+    explicitlyDisabled,
+    enabled,
+  };
+}
+
+function toPublicMsg91(stored, runtime) {
+  const keyMasked =
+    (stored.authKeyEncrypted ? mask(stored.authKeyEncrypted) : null) ||
+    maskPlain(process.env.MSG91_AUTH_KEY);
+  const hasAuthKey = Boolean(keyMasked);
+  const hasRequired = hasAuthKey && Boolean(runtime.senderId);
+
+  return {
+    provider: 'MSG91',
+    category: 'SMS & OTP',
+    apiBaseUrl: runtime.apiBaseUrl,
+    senderId: runtime.senderId,
+    otpTemplateId: runtime.otpTemplateId,
+    invoiceTemplateId: runtime.invoiceTemplateId,
+    route: runtime.route,
+    timeoutMs: runtime.timeoutMs,
+    enabled: !runtime.explicitlyDisabled && stored.enabled !== undefined ? Boolean(stored.enabled) : hasRequired,
+    hasAuthKey,
+    authKeyMasked: keyMasked,
+    source: runtime.source,
+    connectionStatus: deriveStatus({
+      explicitlyDisabled: runtime.explicitlyDisabled,
+      hasRequiredSecret: hasRequired,
+      stored,
+    }),
+    lastSuccessAt: stored.lastSuccessAt || null,
+    lastTestAt: stored.lastTestAt || null,
+    lastErrorAt: stored.lastErrorAt || null,
+    lastError: stored.lastError || null,
+    successCount: Number(stored.successCount || 0),
+    failureCount: Number(stored.failureCount || 0),
+  };
+}
+
+async function getMsg91ConfigPublic() {
+  const runtime = await resolveMsg91Runtime();
+  return toPublicMsg91(runtime.stored, runtime);
+}
+
+async function saveMsg91Config(body = {}) {
+  const existing = await readSetting(MSG91_KEY);
+  const next = { ...existing };
+
+  if (body.apiBaseUrl !== undefined) {
+    next.apiBaseUrl = cleanBaseUrl(body.apiBaseUrl, DEFAULT_MSG91_BASE_URL);
+  } else if (!next.apiBaseUrl) {
+    next.apiBaseUrl = DEFAULT_MSG91_BASE_URL;
+  }
+  if (body.senderId !== undefined) {
+    next.senderId = String(body.senderId || '').trim().toUpperCase().slice(0, 20);
+  }
+  if (body.otpTemplateId !== undefined) {
+    next.otpTemplateId = String(body.otpTemplateId || '').trim().slice(0, 80);
+  }
+  if (body.invoiceTemplateId !== undefined) {
+    next.invoiceTemplateId = String(body.invoiceTemplateId || '').trim().slice(0, 80);
+  }
+  if (body.route !== undefined) {
+    const r = String(body.route || '4').trim();
+    next.route = ['1', '4'].includes(r) ? r : '4';
+  }
+  if (body.timeoutMs !== undefined) {
+    next.timeoutMs = clampTimeout(body.timeoutMs);
+  } else if (!next.timeoutMs) {
+    next.timeoutMs = DEFAULT_TIMEOUT;
+  }
+
+  const settingNewKey = typeof body.authKey === 'string' && body.authKey.trim().length > 0;
+  if (settingNewKey) {
+    next.authKeyEncrypted = encrypt(body.authKey.trim());
+    next.connectionStatus = 'NOT_TESTED';
+    next.lastError = null;
+  }
+
+  if (body.enabled !== undefined) {
+    next.enabled = Boolean(body.enabled);
+  } else if (next.enabled === undefined) {
+    next.enabled = Boolean(settingNewKey || next.authKeyEncrypted || String(process.env.MSG91_AUTH_KEY || '').trim());
+  }
+
+  next.updatedAt = new Date().toISOString();
+  await writeSetting(MSG91_KEY, next);
+  const runtime = await resolveMsg91Runtime();
+  return toPublicMsg91(next, runtime);
+}
+
+async function testMsg91Connection({ requestId = null } = {}) {
+  const runtime = await resolveMsg91Runtime();
+  if (!runtime.authKey) {
+    throw badRequest('Configuration missing: Please enter and save a MSG91 Auth Key before testing.');
+  }
+
+  const url = `https://control.msg91.com/api/balance.php?authkey=${encodeURIComponent(runtime.authKey)}&type=${encodeURIComponent(runtime.route)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), runtime.timeoutMs);
+
+  logger.info('MSG91 connection test initiated', { category: 'MSG91_INTEGRATION', requestId });
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json, text/plain' },
+      signal: controller.signal,
+    });
+    const rawText = (await res.text()).trim();
+
+    if (res.status === 401 || res.status === 403 || /invalid.*auth|auth.*key.*invalid|207/i.test(rawText)) {
+      await recordTelemetry(MSG91_KEY, { ok: false, status: 'AUTH_FAILED', errorMessage: 'Authentication failed: Invalid MSG91 Auth Key.' });
+      const config = await getMsg91ConfigPublic();
+      throw new ApiError(502, 'Authentication failed: Invalid MSG91 Auth Key.', { config });
+    }
+    if (!res.ok) {
+      const msg = `MSG91 returned HTTP ${res.status}.`;
+      await recordTelemetry(MSG91_KEY, { ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg });
+      const config = await getMsg91ConfigPublic();
+      throw new ApiError(502, msg, { config });
+    }
+
+    await recordTelemetry(MSG91_KEY, { ok: true });
+    const config = await getMsg91ConfigPublic();
+    return {
+      success: true,
+      message: `MSG91 connection successful.${rawText ? ` Balance: ${rawText}` : ''}`,
+      balance: rawText || undefined,
+      config,
+    };
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const msg = err?.name === 'AbortError'
+      ? 'MSG91 connection test timed out.'
+      : 'Unable to reach MSG91 API. Please check network connectivity.';
+    await recordTelemetry(MSG91_KEY, { ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg });
+    const config = await getMsg91ConfigPublic();
+    throw new ApiError(err?.name === 'AbortError' ? 504 : 502, msg, { config });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+module.exports = {
+  WHATSAPP_KEY,
+  MSG91_KEY,
+  getWhatsAppConfigPublic,
+  saveWhatsAppConfig,
+  testWhatsAppConnection,
+  getMsg91ConfigPublic,
+  saveMsg91Config,
+  testMsg91Connection,
+};
