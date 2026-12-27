@@ -15,6 +15,71 @@ const DEFAULT_WA_BASE_URL = 'https://graph.facebook.com/v20.0';
 const DEFAULT_MSG91_BASE_URL = 'https://control.msg91.com/api/v5';
 const DEFAULT_TIMEOUT = 15000;
 
+function normalizeAccessToken(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .replace(/\s+/g, '');
+}
+
+function classifyMetaError(httpStatus, metaErr) {
+  const code = Number(metaErr?.code);
+  const subcode = Number(metaErr?.error_subcode);
+  const rawMsg = metaErr?.message ? String(metaErr.message).trim() : '';
+  const fbtraceId = metaErr?.fbtrace_id || null;
+
+  if (code === 190 && subcode === 463) {
+    return {
+      status: 'AUTH_FAILED',
+      kind: 'EXPIRED_TOKEN',
+      code,
+      subcode,
+      fbtraceId,
+      message: 'WhatsApp access token has expired. Generate a permanent System User token in Meta Business Settings and update it here.',
+    };
+  }
+  if (code === 190 && [458, 460, 467].includes(subcode)) {
+    return {
+      status: 'AUTH_FAILED',
+      kind: 'REVOKED_TOKEN',
+      code,
+      subcode,
+      fbtraceId,
+      message: 'WhatsApp access token has been revoked or invalidated. Generate a new System User token and save it.',
+    };
+  }
+  if (code === 190 || httpStatus === 401) {
+    return {
+      status: 'AUTH_FAILED',
+      kind: 'INVALID_TOKEN',
+      code: Number.isFinite(code) ? code : null,
+      subcode: Number.isFinite(subcode) ? subcode : null,
+      fbtraceId,
+      message: rawMsg
+        ? `Invalid WhatsApp access token: ${rawMsg}`
+        : 'Invalid WhatsApp access token. Paste a valid Meta System User token (without "Bearer ").',
+    };
+  }
+  if (code === 10 || code === 200 || httpStatus === 403) {
+    return {
+      status: 'AUTH_FAILED',
+      kind: 'MISSING_PERMISSION',
+      code: Number.isFinite(code) ? code : null,
+      subcode: Number.isFinite(subcode) ? subcode : null,
+      fbtraceId,
+      message: `Missing required WhatsApp API permissions (whatsapp_business_messaging / whatsapp_business_management).${rawMsg ? ` (${rawMsg})` : ''}`,
+    };
+  }
+  return {
+    status: 'PROVIDER_UNAVAILABLE',
+    kind: 'META_ERROR',
+    code: Number.isFinite(code) ? code : null,
+    subcode: Number.isFinite(subcode) ? subcode : null,
+    fbtraceId,
+    message: rawMsg || `WhatsApp API returned HTTP ${httpStatus}.`,
+  };
+}
+
 function clampTimeout(raw) {
   const n = Number(raw);
   if (!Number.isFinite(n)) return DEFAULT_TIMEOUT;
@@ -113,7 +178,7 @@ async function resolveWhatsAppRuntime() {
   const defaultTemplateName = String(stored.defaultTemplateName || '').trim();
   const defaultLanguageCode = String(stored.defaultLanguageCode || 'en').trim() || 'en';
   const timeoutMs = clampTimeout(stored.timeoutMs ?? DEFAULT_TIMEOUT);
-  const accessToken = savedToken || envToken || '';
+  const accessToken = normalizeAccessToken(savedToken || envToken || '');
   const webhookVerifyToken = savedWebhookToken || envWebhookToken || '';
   const source = savedToken ? 'settings' : envToken ? 'env' : 'none';
   const explicitlyDisabled = stored.enabled === false;
@@ -147,10 +212,15 @@ function toPublicWhatsApp(stored, runtime) {
   const hasAccessToken = Boolean(tokenMasked);
   const hasRequired = hasAccessToken && Boolean(runtime.phoneNumberId);
 
-  const basePublic = (process.env.PUBLIC_API_BASE_URL || process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
-  const webhookCallbackUrl = basePublic
-    ? `${basePublic}/api/v1/webhooks/whatsapp`
-    : '/api/v1/webhooks/whatsapp';
+  const envBase = (
+    process.env.PUBLIC_API_BASE_URL ||
+    process.env.BACKEND_URL ||
+    process.env.API_BASE_URL ||
+    ''
+  ).trim().replace(/\/+$/, '').replace(/\/api(\/v\d+)?(\/crm)?$/i, '');
+  const webhookCallbackUrl = envBase
+    ? `${envBase}/api/v1/webhooks/whatsapp`
+    : '';
 
   return {
     provider: stored.providerName || 'Meta Cloud API',
@@ -231,7 +301,11 @@ async function saveWhatsAppConfig(body = {}) {
 
   const settingNewToken = typeof body.accessToken === 'string' && body.accessToken.trim().length > 0;
   if (settingNewToken) {
-    next.accessTokenEncrypted = encrypt(body.accessToken.trim());
+    const cleanedToken = normalizeAccessToken(body.accessToken);
+    if (cleanedToken.length < 20) {
+      throw badRequest('Invalid WhatsApp access token format. Please paste the complete Meta System User token.');
+    }
+    next.accessTokenEncrypted = encrypt(cleanedToken);
     next.connectionStatus = 'NOT_TESTED';
     next.lastSuccessAt = null;
     next.lastError = null;
@@ -274,24 +348,60 @@ async function testWhatsAppConnection({ requestId = null } = {}) {
     });
     const body = await res.json().catch(() => null);
 
-    if (res.status === 401 || res.status === 403) {
-      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: 'AUTH_FAILED', errorMessage: 'Invalid or expired WhatsApp access token.' });
-      const config = await getWhatsAppConfigPublic();
-      throw new ApiError(502, body?.error?.message || 'Authentication failed: Invalid or expired WhatsApp access token.', { config });
-    }
     if (!res.ok) {
-      const msg = body?.error?.message || `WhatsApp API returned HTTP ${res.status}.`;
-      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg });
+      const diag = classifyMetaError(res.status, body?.error);
+      logger.warn('WhatsApp connection test failed', {
+        category: 'WHATSAPP_INTEGRATION',
+        requestId,
+        httpStatus: res.status,
+        errorKind: diag.kind,
+        errorCode: diag.code,
+        errorSubcode: diag.subcode,
+        fbtraceId: diag.fbtraceId,
+      });
+      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: diag.status, errorMessage: diag.message });
       const config = await getWhatsAppConfigPublic();
-      throw new ApiError(502, msg, { config });
+      throw new ApiError(502, diag.message, { config, diagnostic: { kind: diag.kind, code: diag.code, subcode: diag.subcode, fbtraceId: diag.fbtraceId } });
+    }
+
+    // Optional Business Account ID verification when configured
+    let wabaDetails = null;
+    if (runtime.businessAccountId) {
+      const wabaUrl = `${runtime.apiBaseUrl}/${encodeURIComponent(runtime.businessAccountId)}?fields=id,name,message_template_namespace`;
+      const wabaRes = await fetch(wabaUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${runtime.accessToken}`,
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
+      const wabaBody = await wabaRes.json().catch(() => null);
+      if (!wabaRes.ok) {
+        const diag = classifyMetaError(wabaRes.status, wabaBody?.error);
+        const wabaMsg = `Phone Number ID verified, but Business Account ID check failed: ${diag.message}`;
+        logger.warn('WhatsApp Business Account check failed', {
+          category: 'WHATSAPP_INTEGRATION',
+          requestId,
+          httpStatus: wabaRes.status,
+          errorKind: diag.kind,
+          errorCode: diag.code,
+          errorSubcode: diag.subcode,
+          fbtraceId: diag.fbtraceId,
+        });
+        await recordTelemetry(WHATSAPP_KEY, { ok: false, status: diag.status, errorMessage: wabaMsg });
+        const config = await getWhatsAppConfigPublic();
+        throw new ApiError(502, wabaMsg, { config });
+      }
+      wabaDetails = wabaBody;
     }
 
     await recordTelemetry(WHATSAPP_KEY, { ok: true });
     const config = await getWhatsAppConfigPublic();
     return {
       success: true,
-      message: `WhatsApp connected${body?.display_phone_number ? ` (${body.display_phone_number})` : ''}.`,
-      details: body || undefined,
+      message: `WhatsApp connected${body?.display_phone_number ? ` (${body.display_phone_number})` : ''}${wabaDetails?.name ? ` · ${wabaDetails.name}` : ''}.`,
+      details: { ...(body || {}), ...(wabaDetails ? { businessAccount: wabaDetails } : {}) },
       config,
     };
   } catch (err) {
@@ -485,6 +595,8 @@ async function testMsg91Connection({ requestId = null } = {}) {
 module.exports = {
   WHATSAPP_KEY,
   MSG91_KEY,
+  normalizeAccessToken,
+  classifyMetaError,
   getWhatsAppConfigPublic,
   saveWhatsAppConfig,
   testWhatsAppConnection,
