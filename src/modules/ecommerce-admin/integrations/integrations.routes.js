@@ -72,7 +72,7 @@ router.post('/whatsapp/test', manage, handle(async (req, res) => {
 router.post('/whatsapp/send-test', manage, handle(async (req, res) => {
   const result = await messagingService.sendTestWhatsAppMessage({
     countryCode: req.body?.countryCode,
-    mobile: req.body?.mobile,
+    mobile: req.body?.mobile ?? req.body?.mobileNumber,
     requestId: req.requestId,
   });
   return ok(res, result);

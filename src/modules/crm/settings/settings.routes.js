@@ -90,7 +90,7 @@ router.post('/integrations/whatsapp/test', can('canEdit'), handle(async (req, re
 router.post('/integrations/whatsapp/send-test', can('canEdit'), handle(async (req, res) => {
   const result = await messagingService.sendTestWhatsAppMessage({
     countryCode: req.body?.countryCode,
-    mobile: req.body?.mobile,
+    mobile: req.body?.mobile ?? req.body?.mobileNumber,
     requestId: req.requestId,
   });
   await recordCrmAudit({
