@@ -6,6 +6,7 @@ const { f, parseFields } = require('../../common/validators/fields');
 const { rateLimit } = require('../../common/middleware/rateLimit');
 const { authenticateCustomer } = require('../auth/authenticate');
 const catalog = require('../catalog/catalog.service');
+const sizeGuides = require('../catalog/sizeGuides.service');
 const reviews = require('../reviews/review.service');
 const { listPublic: listBanners } = require('../marketing/banner.service');
 const { shippingOptions } = require('../settings/shipping.service');
@@ -20,6 +21,8 @@ router.get('/home', handle(async (req, res) => {
 }));
 router.get('/products', handle(async (req, res) => okPage(res, await catalog.listProducts(req.query))));
 router.get('/products/:idOrSlug', handle(async (req, res) => ok(res, await catalog.getProduct(req.params.idOrSlug, req.query.channel))));
+router.get('/products/:idOrSlug/size-guide', handle(async (req, res) => ok(res, await sizeGuides.getForProduct(req.params.idOrSlug))));
+router.get('/size-guides/product/:productId', handle(async (req, res) => ok(res, await sizeGuides.getForProduct(req.params.productId))));
 router.get('/products/:idOrSlug/reviews', handle(async (req, res) => {
   const product = await catalog.findVisibleProduct(req.params.idOrSlug, req.query.channel);
   const { data, meta } = await reviews.listApproved(product.id, req.query);
