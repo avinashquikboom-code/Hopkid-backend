@@ -138,11 +138,40 @@ async function fetchExtrasMap(ids) {
     [ids]
   );
 
-  // Batch-resolve branch names for any row with branch_id but missing branch_name (no N+1).
+  // Batch-resolve historical creator & branch from CrmAuditLog CREATE event for rows missing them.
+  const idsNeedingAudit = r.rows
+    .filter((row) => !row.created_by_name || !row.branch_id)
+    .map((row) => String(row.id));
+  const auditMetaMap = new Map();
+  if (idsNeedingAudit.length) {
+    try {
+      const ar = await crmPool.query(
+        `SELECT DISTINCT ON ("entityId") "entityId", "actorId", "actorName", "branchId"
+         FROM "CrmAuditLog"
+         WHERE "entityType" = 'CrmCustomer' AND action = 'CREATE' AND "entityId" = ANY($1::text[])
+         ORDER BY "entityId", "createdAt" ASC`,
+        [idsNeedingAudit]
+      );
+      for (const a of ar.rows) {
+        auditMetaMap.set(String(a.entityId), {
+          created_by_id: a.actorId ? Number(a.actorId) || null : null,
+          created_by_name: a.actorName || null,
+          branch_id: a.branchId ? Number(a.branchId) || null : null,
+        });
+      }
+    } catch {
+      // Ignore audit log fallback errors safely
+    }
+  }
+
+  // Batch-resolve branch names from CrmBranch for every effective branch_id (no N+1).
   const branchIdsToResolve = [...new Set(
     r.rows
-      .filter((row) => Number(row.branch_id) > 0 && !row.branch_name)
-      .map((row) => Number(row.branch_id))
+      .map((row) => {
+        const effectiveId = Number(row.branch_id) > 0 ? Number(row.branch_id) : auditMetaMap.get(String(row.id))?.branch_id || 0;
+        return effectiveId;
+      })
+      .filter((bid) => bid > 0)
   )];
   const branchNameMap = new Map();
   if (branchIdsToResolve.length) {
@@ -153,50 +182,28 @@ async function fetchExtrasMap(ids) {
     for (const b of br.rows) branchNameMap.set(Number(b.id), b.name);
   }
 
-  // Batch-resolve historical creator names from CrmAuditLog for rows missing created_by_name.
-  const idsNeedingCreator = r.rows
-    .filter((row) => !row.created_by_name)
-    .map((row) => String(row.id));
-  const auditCreatorMap = new Map();
-  if (idsNeedingCreator.length) {
-    try {
-      const ar = await crmPool.query(
-        `SELECT DISTINCT ON ("entityId") "entityId", "actorId", "actorName"
-         FROM "CrmAuditLog"
-         WHERE "entityType" = 'CrmCustomer' AND action = 'CREATE' AND "entityId" = ANY($1::text[])
-         ORDER BY "entityId", "createdAt" ASC`,
-        [idsNeedingCreator]
-      );
-      for (const a of ar.rows) {
-        auditCreatorMap.set(String(a.entityId), {
-          created_by_id: a.actorId ? Number(a.actorId) || null : null,
-          created_by_name: a.actorName || null,
-        });
-      }
-    } catch {
-      // Ignore audit log fallback errors safely
-    }
-  }
-
   return new Map(
     r.rows.map((row) => {
-      const auditCreator = auditCreatorMap.get(String(row.id));
+      const auditMeta = auditMetaMap.get(String(row.id));
+      const effectiveBranchId =
+        Number(row.branch_id) > 0 ? Number(row.branch_id) : auditMeta?.branch_id ?? null;
       const resolvedBranchName =
-        row.branch_name || (Number(row.branch_id) > 0 ? branchNameMap.get(Number(row.branch_id)) || null : null);
+        row.branch_name || (effectiveBranchId ? branchNameMap.get(effectiveBranchId) || null : null);
       return [
         row.id,
         {
           gstin: row.gstin || null,
           dob: row.dob || null,
           company_name: row.company_name || null,
-          branch_id: row.branch_id ?? null,
+          branch_id: effectiveBranchId,
           branch_name: resolvedBranchName,
+          branch: effectiveBranchId && resolvedBranchName ? { id: effectiveBranchId, name: resolvedBranchName } : null,
           country: row.country || null,
           state: row.state || null,
           pincode: row.pincode || null,
           branch_access: row.branch_access || null,
-          created_by_id: row.created_by_id ?? auditCreator?.created_by_id ?? null,
-          created_by_name: row.created_by_name || auditCreator?.created_by_name || null,
+          created_by_id: row.created_by_id ?? auditMeta?.created_by_id ?? null,
+          created_by_name: row.created_by_name || auditMeta?.created_by_name || null,
         },
       ];
     })
@@ -242,6 +249,9 @@ const toCustomer = ({ password_hash, is_active, last_login_at, ...customer }, ex
   company_name: extras?.company_name ?? customer.company_name ?? null,
   branch_id: extras?.branch_id ?? customer.branch_id ?? null,
   branch_name: extras?.branch_name ?? customer.branch_name ?? null,
+  branch:
+    extras?.branch ??
+    (extras?.branch_id && extras?.branch_name ? { id: extras.branch_id, name: extras.branch_name } : null),
   country: extras?.country ?? customer.country ?? null,
   state: extras?.state ?? customer.state ?? null,
   pincode: extras?.pincode ?? customer.pincode ?? null,
@@ -416,12 +426,14 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     if (path === 'customers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     const row = await type.model.create({ data });
     if (path === 'customers') {
-      const resolvedBranchName = await resolveCustomerBranchName(req.body?.branch_id, req.body?.branch_name);
+      const rawBranchId = req.body?.branch_id ?? req.crmUser?.branchId ?? null;
+      const numericBranchId = Number(rawBranchId) > 0 ? Number(rawBranchId) : null;
+      const resolvedBranchName = await resolveCustomerBranchName(numericBranchId, req.body?.branch_name);
       await saveCustomerExtras(row.id, {
         gstin,
         dob,
         company_name: req.body?.company_name,
-        branch_id: req.body?.branch_id,
+        branch_id: numericBranchId,
         branch_name: resolvedBranchName,
         country: req.body?.country,
         state: req.body?.state,
