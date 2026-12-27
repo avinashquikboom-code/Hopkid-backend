@@ -7,7 +7,7 @@ const { f, parseFields, idOf } = require('../../common/validators/fields');
 const STATUSES = ['DRAFT', 'PUBLISHED', 'SCHEDULED', 'EXPIRED', 'ARCHIVED'];
 const url = f.string({ max: 1000, nullable: true });
 const FIELDS = {
-  title: f.string({ required: true, max: 200 }),
+  title: f.string({ max: 200, nullable: true }),
   subtitle: f.string({ max: 300, nullable: true }),
   description: f.string({ max: 2000, nullable: true }),
   internalName: f.string({ max: 200, nullable: true }),
@@ -188,6 +188,7 @@ function validate(banner) {
 
 async function create(body) {
   const data = parseFields(body, FIELDS);
+  data.title = typeof data.title === 'string' ? data.title : '';
   validate(data);
   const created = await main.ecomBanner.create({ data: stripCta(data) });
   await saveCtaFields(created.id, data);
@@ -198,6 +199,9 @@ async function create(body) {
 async function update(id, body) {
   const current = await getBanner(id);
   const data = parseFields(body, FIELDS, { partial: true });
+  if ('title' in data && (data.title === null || data.title === undefined)) {
+    data.title = '';
+  }
   validate({ ...current, ...data });
   const prismaData = stripCta(data);
   const updated = Object.keys(prismaData).length
