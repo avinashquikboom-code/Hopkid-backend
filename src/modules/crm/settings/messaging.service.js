@@ -107,6 +107,9 @@ async function resolveWhatsAppRuntime() {
   ).trim().replace(/\/+$/, '');
   const phoneNumberId = String(stored.phoneNumberId || process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
   const businessAccountId = String(stored.businessAccountId || process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
+  const metaAppId = String(stored.metaAppId || process.env.WHATSAPP_META_APP_ID || '').trim();
+  const versionMatch = apiBaseUrl.match(/\/(v\d+\.\d+)$/i);
+  const apiVersion = String(stored.apiVersion || (versionMatch ? versionMatch[1] : 'v20.0')).trim() || 'v20.0';
   const defaultTemplateName = String(stored.defaultTemplateName || '').trim();
   const defaultLanguageCode = String(stored.defaultLanguageCode || 'en').trim() || 'en';
   const timeoutMs = clampTimeout(stored.timeoutMs ?? DEFAULT_TIMEOUT);
@@ -119,8 +122,10 @@ async function resolveWhatsAppRuntime() {
   return {
     stored,
     apiBaseUrl,
+    apiVersion,
     phoneNumberId,
     businessAccountId,
+    metaAppId,
     defaultTemplateName,
     defaultLanguageCode,
     timeoutMs,
@@ -142,12 +147,20 @@ function toPublicWhatsApp(stored, runtime) {
   const hasAccessToken = Boolean(tokenMasked);
   const hasRequired = hasAccessToken && Boolean(runtime.phoneNumberId);
 
+  const basePublic = (process.env.PUBLIC_API_BASE_URL || process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
+  const webhookCallbackUrl = basePublic
+    ? `${basePublic}/api/v1/webhooks/whatsapp`
+    : '/api/v1/webhooks/whatsapp';
+
   return {
     provider: stored.providerName || 'Meta Cloud API',
     category: 'WhatsApp Messaging',
     apiBaseUrl: runtime.apiBaseUrl,
+    apiVersion: runtime.apiVersion,
     phoneNumberId: runtime.phoneNumberId,
     businessAccountId: runtime.businessAccountId,
+    metaAppId: runtime.metaAppId,
+    webhookCallbackUrl,
     defaultTemplateName: runtime.defaultTemplateName,
     defaultLanguageCode: runtime.defaultLanguageCode,
     timeoutMs: runtime.timeoutMs,
@@ -183,7 +196,14 @@ async function saveWhatsAppConfig(body = {}) {
   if (body.providerName !== undefined) {
     next.providerName = String(body.providerName || 'Meta Cloud API').trim().slice(0, 80) || 'Meta Cloud API';
   }
-  if (body.apiBaseUrl !== undefined) {
+  if (body.apiVersion !== undefined) {
+    const cleanedVer = String(body.apiVersion || 'v20.0').trim();
+    if (!/^v\d+\.\d+$/i.test(cleanedVer)) {
+      throw badRequest('API Version must match format v20.0.');
+    }
+    next.apiVersion = cleanedVer;
+    next.apiBaseUrl = `https://graph.facebook.com/${cleanedVer}`;
+  } else if (body.apiBaseUrl !== undefined) {
     next.apiBaseUrl = cleanBaseUrl(body.apiBaseUrl, DEFAULT_WA_BASE_URL);
   } else if (!next.apiBaseUrl) {
     next.apiBaseUrl = DEFAULT_WA_BASE_URL;
@@ -193,6 +213,9 @@ async function saveWhatsAppConfig(body = {}) {
   }
   if (body.businessAccountId !== undefined) {
     next.businessAccountId = String(body.businessAccountId || '').trim().slice(0, 80);
+  }
+  if (body.metaAppId !== undefined) {
+    next.metaAppId = String(body.metaAppId || '').trim().slice(0, 80);
   }
   if (body.defaultTemplateName !== undefined) {
     next.defaultTemplateName = String(body.defaultTemplateName || '').trim().slice(0, 120);
@@ -210,6 +233,7 @@ async function saveWhatsAppConfig(body = {}) {
   if (settingNewToken) {
     next.accessTokenEncrypted = encrypt(body.accessToken.trim());
     next.connectionStatus = 'NOT_TESTED';
+    next.lastSuccessAt = null;
     next.lastError = null;
   }
   if (typeof body.webhookVerifyToken === 'string' && body.webhookVerifyToken.trim().length > 0) {

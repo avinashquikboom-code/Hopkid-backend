@@ -8,6 +8,7 @@ const { requirePermission } = require('../../auth/authenticate');
 const { recordAdminAudit } = require('../audit/audit.service');
 const { CATEGORIES, PROVIDERS } = require('./integrations.catalog');
 const { verifyS3Connection } = require('./s3Verify.service');
+const messagingService = require('../../crm/settings/messaging.service');
 
 const router = express.Router();
 const view = requirePermission('integrations.view');
@@ -42,6 +43,30 @@ const audit = (req, { provider, displayName }, action, description) =>
 router.get('/', view, handle(async (_req, res) => {
   const rows = new Map((await main.ecomIntegration.findMany()).map((row) => [row.provider, row]));
   return ok(res, { categories: CATEGORIES, items: PROVIDERS.map((p) => present(p, rows.get(p.provider))) });
+}));
+
+// Shared WhatsApp Business configuration (single source of truth with CRM Admin)
+router.get('/whatsapp', view, handle(async (_req, res) => {
+  const config = await messagingService.getWhatsAppConfigPublic();
+  return ok(res, { config });
+}));
+
+router.put('/whatsapp', manage, handle(async (req, res) => {
+  const config = await messagingService.saveWhatsAppConfig(req.body || {});
+  await recordAdminAudit({
+    req,
+    action: 'UPDATE',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: 'whatsapp',
+    description: 'Updated shared WhatsApp Business configuration',
+  });
+  return ok(res, { config });
+}));
+
+router.post('/whatsapp/test', manage, handle(async (req, res) => {
+  const result = await messagingService.testWhatsAppConnection({ requestId: req.requestId });
+  return ok(res, result);
 }));
 
 router.get('/:provider', view, handle(async (req, res) => {
