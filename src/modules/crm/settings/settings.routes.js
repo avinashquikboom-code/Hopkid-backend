@@ -87,6 +87,22 @@ router.post('/integrations/whatsapp/test', can('canEdit'), handle(async (req, re
   });
   return res.json(result);
 }));
+router.post('/integrations/whatsapp/send-test', can('canEdit'), handle(async (req, res) => {
+  const result = await messagingService.sendTestWhatsAppMessage({
+    countryCode: req.body?.countryCode,
+    mobile: req.body?.mobile,
+    requestId: req.requestId,
+  });
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: messagingService.WHATSAPP_KEY,
+    description: `Sent test WhatsApp message to ${result.to}`,
+  });
+  return res.json(result);
+}));
 
 // Dedicated MSG91 SMS integration endpoints
 router.get('/integrations/msg91', can('canView'), handle(async (_req, res) => {
