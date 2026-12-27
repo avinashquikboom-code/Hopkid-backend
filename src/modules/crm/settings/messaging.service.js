@@ -212,10 +212,15 @@ function toPublicWhatsApp(stored, runtime) {
   const hasAccessToken = Boolean(tokenMasked);
   const hasRequired = hasAccessToken && Boolean(runtime.phoneNumberId);
 
-  const basePublic = (process.env.PUBLIC_API_BASE_URL || process.env.BACKEND_URL || '').trim().replace(/\/+$/, '');
-  const webhookCallbackUrl = basePublic
-    ? `${basePublic}/api/v1/webhooks/whatsapp`
-    : '/api/v1/webhooks/whatsapp';
+  const envBase = (
+    process.env.PUBLIC_API_BASE_URL ||
+    process.env.BACKEND_URL ||
+    process.env.API_BASE_URL ||
+    ''
+  ).trim().replace(/\/+$/, '');
+  const webhookCallbackUrl = envBase
+    ? `${envBase}/api/v1/webhooks/whatsapp`
+    : 'https://api.yourdomain.com/api/v1/webhooks/whatsapp';
 
   return {
     provider: stored.providerName || 'Meta Cloud API',
