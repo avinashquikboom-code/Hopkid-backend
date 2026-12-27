@@ -594,6 +594,20 @@ const close = (id, body, user) =>
       },
     });
 
+    // Archive active held bills belonging to this closed register session so they
+    // never leak into the next day's fresh session (historical rows are preserved).
+    await tx.crmInvoice.updateMany({
+      where: {
+        status: 'HOLD',
+        ...(register.branch_id ? { branch_id: register.branch_id } : {}),
+        createdAt: { gte: register.opened_at },
+      },
+      data: {
+        status: 'EXPIRED_HOLD',
+        notes: `Archived on register close #${register.id} at ${closedAt.toISOString()}`,
+      },
+    });
+
     await tx.crmCashControlLog.create({
       data: {
         register_id: register.id,
