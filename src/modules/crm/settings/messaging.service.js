@@ -70,6 +70,17 @@ function classifyMetaError(httpStatus, metaErr) {
       message: `Missing required WhatsApp API permissions (whatsapp_business_messaging / whatsapp_business_management).${rawMsg ? ` (${rawMsg})` : ''}`,
     };
   }
+  if (code === 100 && /nonexisting field.*display_phone_number/i.test(rawMsg)) {
+    return {
+      status: 'CONFIGURATION_ERROR',
+      kind: 'INVALID_PHONE_NUMBER_ID',
+      code,
+      subcode: Number.isFinite(subcode) ? subcode : null,
+      fbtraceId,
+      message:
+        'The ID entered in "Phone Number ID" is not a WhatsApp Business Phone Number ID (it appears to be a Business Account ID or App ID). Copy the numeric "Phone number ID" from Meta Developer App → WhatsApp → API Setup.',
+    };
+  }
   return {
     status: 'PROVIDER_UNAVAILABLE',
     kind: 'META_ERROR',
@@ -251,6 +262,9 @@ function toPublicWhatsApp(stored, runtime) {
     lastError: stored.lastError || null,
     successCount: Number(stored.successCount || 0),
     failureCount: Number(stored.failureCount || 0),
+    displayPhoneNumber: stored.displayPhoneNumber || null,
+    verifiedName: stored.verifiedName || null,
+    qualityRating: stored.qualityRating || null,
   };
 }
 
@@ -279,7 +293,15 @@ async function saveWhatsAppConfig(body = {}) {
     next.apiBaseUrl = DEFAULT_WA_BASE_URL;
   }
   if (body.phoneNumberId !== undefined) {
-    next.phoneNumberId = String(body.phoneNumberId || '').trim().slice(0, 80);
+    const cleanedPhoneId = String(body.phoneNumberId || '').trim().slice(0, 80);
+    if (cleanedPhoneId !== String(existing.phoneNumberId || '').trim()) {
+      next.displayPhoneNumber = null;
+      next.verifiedName = null;
+      next.qualityRating = null;
+      next.connectionStatus = 'NOT_TESTED';
+      next.lastSuccessAt = null;
+    }
+    next.phoneNumberId = cleanedPhoneId;
   }
   if (body.businessAccountId !== undefined) {
     next.businessAccountId = String(body.businessAccountId || '').trim().slice(0, 80);
@@ -330,6 +352,12 @@ async function testWhatsAppConnection({ requestId = null } = {}) {
   const runtime = await resolveWhatsAppRuntime();
   if (!runtime.accessToken || !runtime.phoneNumberId) {
     throw badRequest('Configuration missing: Please enter and save both Phone Number ID and Access Token before testing.');
+  }
+  if (!/^\d+$/.test(runtime.phoneNumberId)) {
+    throw badRequest('Invalid Phone Number ID: It must be the numeric WhatsApp Phone Number ID from Meta → WhatsApp → API Setup.');
+  }
+  if (runtime.businessAccountId && runtime.phoneNumberId === runtime.businessAccountId) {
+    throw badRequest('Phone Number ID and Business Account ID cannot be the same. Use the Phone number ID (not the WhatsApp Business Account ID) in the Phone Number ID field.');
   }
 
   const url = `${runtime.apiBaseUrl}/${encodeURIComponent(runtime.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating`;
@@ -397,6 +425,13 @@ async function testWhatsAppConnection({ requestId = null } = {}) {
     }
 
     await recordTelemetry(WHATSAPP_KEY, { ok: true });
+    const latest = await readSetting(WHATSAPP_KEY);
+    await writeSetting(WHATSAPP_KEY, {
+      ...latest,
+      displayPhoneNumber: body?.display_phone_number ? String(body.display_phone_number) : null,
+      verifiedName: body?.verified_name ? String(body.verified_name) : null,
+      qualityRating: body?.quality_rating ? String(body.quality_rating) : null,
+    });
     const config = await getWhatsAppConfigPublic();
     return {
       success: true,
@@ -485,6 +520,9 @@ function toPublicMsg91(stored, runtime) {
     lastError: stored.lastError || null,
     successCount: Number(stored.successCount || 0),
     failureCount: Number(stored.failureCount || 0),
+    displayPhoneNumber: stored.displayPhoneNumber || null,
+    verifiedName: stored.verifiedName || null,
+    qualityRating: stored.qualityRating || null,
   };
 }
 
@@ -592,6 +630,92 @@ async function testMsg91Connection({ requestId = null } = {}) {
   }
 }
 
+async function sendTestWhatsAppMessage({ countryCode = '+91', mobile = '', requestId = null } = {}) {
+  const runtime = await resolveWhatsAppRuntime();
+  if (!runtime.accessToken || !runtime.phoneNumberId) {
+    throw badRequest('Configuration missing: Please enter and save both Phone Number ID and Access Token before sending a test message.');
+  }
+  if (!/^\d+$/.test(runtime.phoneNumberId)) {
+    throw badRequest('Invalid Phone Number ID: It must be the numeric WhatsApp Phone Number ID from Meta → WhatsApp → API Setup.');
+  }
+
+  const ccDigits = String(countryCode || '+91').replace(/\D/g, '') || '91';
+  const mobDigits = String(mobile || '').replace(/\D/g, '');
+  if (!mobDigits || mobDigits.length < 7 || mobDigits.length > 12) {
+    throw badRequest('Please enter a valid mobile number (7–12 digits).');
+  }
+  // If user already typed the country code prefix, avoid doubling it.
+  const to = mobDigits.startsWith(ccDigits) && mobDigits.length > 10 ? mobDigits : `${ccDigits}${mobDigits}`;
+  if (to.length < 8 || to.length > 15) {
+    throw badRequest('Invalid recipient mobile number format.');
+  }
+
+  const messageText = 'Hello! This is a test message from Hopkid WhatsApp Business Integration.';
+  const url = `${runtime.apiBaseUrl}/${encodeURIComponent(runtime.phoneNumberId)}/messages`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), runtime.timeoutMs);
+
+  logger.info('WhatsApp test message initiated', { category: 'WHATSAPP_INTEGRATION', requestId });
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${runtime.accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        to,
+        type: 'text',
+        text: { body: messageText },
+      }),
+      signal: controller.signal,
+    });
+    const body = await res.json().catch(() => null);
+
+    if (!res.ok) {
+      const diag = classifyMetaError(res.status, body?.error);
+      logger.warn('WhatsApp test message failed', {
+        category: 'WHATSAPP_INTEGRATION',
+        requestId,
+        httpStatus: res.status,
+        errorKind: diag.kind,
+        errorCode: diag.code,
+        errorSubcode: diag.subcode,
+        fbtraceId: diag.fbtraceId,
+      });
+      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: diag.status, errorMessage: diag.message });
+      const config = await getWhatsAppConfigPublic();
+      throw new ApiError(502, diag.message, {
+        config,
+        diagnostic: { kind: diag.kind, code: diag.code, subcode: diag.subcode, fbtraceId: diag.fbtraceId },
+      });
+    }
+
+    const messageId = body?.messages?.[0]?.id || null;
+    await recordTelemetry(WHATSAPP_KEY, { ok: true });
+    const config = await getWhatsAppConfigPublic();
+    return {
+      success: true,
+      message: 'Test WhatsApp message sent successfully.',
+      messageId,
+      to: `+${to}`,
+      config,
+    };
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const msg = err?.name === 'AbortError'
+      ? 'WhatsApp test message request timed out.'
+      : 'Unable to reach Meta WhatsApp Cloud API. Check network connectivity and API version.';
+    await recordTelemetry(WHATSAPP_KEY, { ok: false, status: 'PROVIDER_UNAVAILABLE', errorMessage: msg });
+    const config = await getWhatsAppConfigPublic();
+    throw new ApiError(err?.name === 'AbortError' ? 504 : 502, msg, { config });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 module.exports = {
   WHATSAPP_KEY,
   MSG91_KEY,
@@ -600,6 +724,7 @@ module.exports = {
   getWhatsAppConfigPublic,
   saveWhatsAppConfig,
   testWhatsAppConnection,
+  sendTestWhatsAppMessage,
   getMsg91ConfigPublic,
   saveMsg91Config,
   testMsg91Connection,

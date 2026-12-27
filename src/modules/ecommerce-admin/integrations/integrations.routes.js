@@ -69,6 +69,15 @@ router.post('/whatsapp/test', manage, handle(async (req, res) => {
   return ok(res, result);
 }));
 
+router.post('/whatsapp/send-test', manage, handle(async (req, res) => {
+  const result = await messagingService.sendTestWhatsAppMessage({
+    countryCode: req.body?.countryCode,
+    mobile: req.body?.mobile,
+    requestId: req.requestId,
+  });
+  return ok(res, result);
+}));
+
 router.get('/:provider', view, handle(async (req, res) => {
   const provider = findProvider(req.params.provider);
   const auditLogs = await main.ecomAuditLog.findMany({
