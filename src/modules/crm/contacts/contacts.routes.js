@@ -238,7 +238,18 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     recordCrmAudit({ req, action, module: `${type.name}s`, entityType: `Crm${type.name}`, entityId: row.id, description });
   const find = (req) => findOr404(type.model, { id: id(req) }, type.name);
   const assertFree = async (value, exceptId = 0) => {
-    if (value && (await type.model.findFirst({ where: { [type.unique]: value, id: { not: exceptId } } }))) {
+    if (!value) return;
+    if (path === 'customers') {
+      const digits = String(value).replace(/\D/g, '').slice(-10);
+      if (digits.length === 10) {
+        const dup = await crm.crmCustomer.findFirst({
+          where: { mobile: { endsWith: digits }, id: { not: exceptId } },
+        });
+        if (dup) throw conflict('Another customer already has this mobile number.', { code: 'DUPLICATE' });
+        return;
+      }
+    }
+    if (await type.model.findFirst({ where: { [type.unique]: value, id: { not: exceptId } } })) {
       throw conflict(`Another ${type.name.toLowerCase()} already has this ${type.unique} number.`, { code: 'DUPLICATE' });
     }
   };
@@ -257,9 +268,12 @@ for (const [path, type] of Object.entries(CONTACTS)) {
       if (digits.length >= 2) {
         orClauses.push({ mobile: { contains: last10 } });
       }
-      if (/^(?:cust-?)?(\d+)$/i.test(rawSearch)) {
-        const matchId = Number(rawSearch.replace(/\D/g, ''));
-        if (Number.isInteger(matchId) && matchId > 0) orClauses.push({ id: matchId });
+      // Only search by numeric Customer ID when within PostgreSQL INT4 range (never for 10-digit mobile numbers).
+      if (/^(?:cust-?)?(\d+)$/i.test(rawSearch) && digits.length > 0 && digits.length <= 9) {
+        const matchId = Number(digits);
+        if (Number.isInteger(matchId) && matchId > 0 && matchId <= 2147483647) {
+          orClauses.push({ id: matchId });
+        }
       }
       try {
         await ensureCustomerExtraColumns();
@@ -425,18 +439,67 @@ for (const [path, type] of Object.entries(CONTACTS)) {
   }));
 }
 
+async function enrichCustomerSummary(row, extras) {
+  const base = toCustomer(row, extras);
+  try {
+    const invoices = await crm.crmInvoice.findMany({
+      where: {
+        customer_id: row.id,
+        status: { notIn: ['HOLD', 'EXPIRED_HOLD', 'CANCELLED', 'VOID'] },
+      },
+      orderBy: { id: 'desc' },
+      take: 200,
+    });
+    const latest = invoices[0] || null;
+    const totalPurchase = invoices.reduce((s, inv) => s + (Number(inv.total_amount) || 0), 0);
+    const duePayment = invoices.reduce((s, inv) => s + Math.max(0, Number(inv.due_amount) || 0), 0);
+    const itemCounts = new Map();
+    for (const inv of invoices) {
+      const items = Array.isArray(inv.items) ? inv.items : [];
+      for (const it of items) {
+        const name = String(it?.product_name || it?.name || '').trim();
+        if (!name) continue;
+        const qty = Math.max(1, Number(it?.qty ?? it?.quantity ?? 1) || 1);
+        itemCounts.set(name, (itemCounts.get(name) || 0) + qty);
+      }
+    }
+    let mostPurchasedItem = null;
+    let bestQty = 0;
+    for (const [name, qty] of itemCounts.entries()) {
+      if (qty > bestQty) {
+        bestQty = qty;
+        mostPurchasedItem = name;
+      }
+    }
+    return {
+      ...base,
+      last_visited: latest?.invoice_date || (latest?.createdAt ? new Date(latest.createdAt).toISOString().slice(0, 10) : null),
+      last_bill_no: latest?.invoice_no || null,
+      last_bill_amount: latest ? Number(latest.total_amount || 0) : 0,
+      preferred_payment_mode: latest?.payment_mode || null,
+      most_purchased_item: mostPurchasedItem,
+      due_payment: Number(duePayment.toFixed(2)),
+      total_purchase: Number(totalPurchase.toFixed(2)),
+      total_bills: invoices.length,
+    };
+  } catch {
+    return base;
+  }
+}
+
 router.get('/customers/by-mobile/:mobile', authenticateCrm, can('canView'), handle(async (req, res) => {
   const digits = req.params.mobile.replace(/\D/g, '').slice(-10);
   if (digits.length < 10) throw badRequest('Enter a 10-digit mobile number.');
   const row = await findOr404(crm.crmCustomer, { mobile: { endsWith: digits } }, 'Customer');
   const extras = (await fetchExtrasMap([row.id])).get(row.id);
-  return res.json({ item: toCustomer(row, extras) });
+  return res.json({ item: await enrichCustomerSummary(row, extras) });
 }));
 
 router.get('/customers/:id/history', authenticateCrm, can('canView'), handle(async (req, res) => {
   const customer = await findOr404(crm.crmCustomer, { id: id(req) }, 'Customer');
+  const extras = (await fetchExtrasMap([customer.id])).get(customer.id);
   const invoices = await crm.crmInvoice.findMany({ where: { customer_id: customer.id, status: { not: 'HOLD' } }, orderBy: { id: 'desc' }, take: 200 });
-  return res.json({ item: toCustomer(customer), invoices });
+  return res.json({ item: await enrichCustomerSummary(customer, extras), invoices });
 }));
 
 router.get('/suppliers/:id/ledger', authenticateCrm, can('canView'), handle(async (req, res) => {

@@ -2,7 +2,7 @@
  * Till bills. The server works the total out again from the items, so the saved bill, the
  * customer's balances, the voucher and the stock always agree with each other.
  */
-const { crmTransaction } = require('../../../database');
+const { crm, crmTransaction } = require('../../../database');
 const { badRequest, conflict, notFound } = require('../../../common/http/errors');
 const { documentNumber, todayIso, money } = require('../../../common/utils/documentNumber');
 const { f, parseFields } = require('../../../common/validators/fields');
@@ -35,6 +35,9 @@ const FIELDS = {
   salesman_id: f.int({ min: 1, nullable: true }),
   ref_no: text(100),
   notes: text(2000),
+  due_date: text(20),
+  due_notes: text(250),
+  idempotency_key: text(120),
   payment_mode: f.string({ max: 30, default: 'CASH' }),
   flat_discount: amount,
   additional_charges: amount,
@@ -79,7 +82,17 @@ function priceLines(items, variants) {
 
 /** How the money came in, as [{ payment_mode, amount }]. Change given back is taken off the cash. */
 function readPayments({ payment_mode: mode, payments }, split, total) {
-  if (PAY_LATER.includes(mode)) return [];
+  if (PAY_LATER.includes(mode)) {
+    const partialRows = (Array.isArray(payments) ? payments : [])
+      .filter((p) => Number(p?.amount) > 0)
+      .map((p) => ({ payment_mode: String(p.payment_mode || 'CASH').toUpperCase(), amount: money(Number(p.amount)) }))
+      .filter((p) => p.amount > 0);
+    const partialTotal = money(partialRows.reduce((sum, p) => sum + p.amount, 0));
+    if (partialTotal > total) {
+      throw badRequest(`Paid amount (₹${partialTotal}) cannot exceed the bill amount (₹${total}).`);
+    }
+    return partialRows;
+  }
   if (mode !== 'MULTIPLE') return total > 0 ? [{ payment_mode: mode, amount: total }] : [];
   const given = payments?.length ? payments : Object.entries(split || {}).map(([key, value]) => ({ payment_mode: key, amount: Number(value) || 0 }));
   const rows = given.filter((p) => p.amount > 0).map((p) => ({ payment_mode: p.payment_mode.toUpperCase(), amount: money(p.amount) }));
@@ -165,6 +178,13 @@ async function completeBill(tx, { input, body, lines, customer, branch, invoiceN
     });
   }
 
+  const isPayLater = PAY_LATER.includes(input.payment_mode) || due > 0;
+  const dueDate = input.due_date ? String(input.due_date).trim() : null;
+  if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+    throw badRequest('Due date must be in YYYY-MM-DD format.');
+  }
+  const dueNotes = input.due_notes ? String(input.due_notes).trim().slice(0, 250) : null;
+
   const gross = lines.reduce((sum, l) => sum + l.gross_amount, 0);
   return {
     total_amount: total,
@@ -185,6 +205,8 @@ async function completeBill(tx, { input, body, lines, customer, branch, invoiceN
       payments,
       loyaltyEarned: earned,
       stockTaken: [...taken].filter(([, qty]) => qty > 0).map(([variantId, qty]) => ({ variantId, qty })),
+      ...(isPayLater ? { isPayLater: true, dueDate: dueDate || body.adjustments?.dueDate || null, dueNotes: dueNotes || body.adjustments?.dueNotes || null } : {}),
+      ...(input.idempotency_key ? { idempotencyKey: input.idempotency_key } : {}),
     },
   };
 }
@@ -238,11 +260,26 @@ async function checkout(body, user) {
 
   return crmTransaction(async (tx) => {
     const branch = await stock.resolveBranch(tx, input.branch_id || user.branchId);
+    if (input.idempotency_key) {
+      const existing = await tx.crmInvoice.findFirst({
+        where: {
+          branch_id: branch.id,
+          adjustments: { path: ['idempotencyKey'], equals: input.idempotency_key },
+        },
+      });
+      if (existing) return existing;
+    }
     const variants = await stock.lockVariants(tx, items.filter((i) => i.variant_id).map((i) => i.variant_id));
     const lines = priceLines(items, variants);
     const customer = await findCustomer(tx, input.customer_id);
+    if (!isHold && PAY_LATER.includes(input.payment_mode)) {
+      if (!customer && (!input.customer_name || !input.customer_mobile)) {
+        throw badRequest('Please select a customer with name and mobile number for Pay Later bills.');
+      }
+    }
     const invoiceNo = documentNumber(isHold ? 'HOLD' : 'INV');
     const bill = isHold ? holdBill({ input, body, lines }) : await completeBill(tx, { input, body, lines, customer, branch, invoiceNo, user });
+    const mergedNotes = [input.notes, input.due_notes].filter((s) => s && String(s).trim()).map((s) => String(s).trim()).join(' | ') || null;
     return tx.crmInvoice.create({
       data: {
         ...bill,
@@ -259,7 +296,7 @@ async function checkout(body, user) {
         created_by_id: user.id,
         created_by_name: user.name || user.username,
         ref_no: input.ref_no,
-        notes: input.notes,
+        notes: mergedNotes,
         payment_mode: isHold ? 'HOLD' : input.payment_mode,
         items: lines,
       },
