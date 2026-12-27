@@ -24,6 +24,8 @@ const CUSTOMER_EXTRA_KEYS = [
   'state',
   'pincode',
   'branch_access',
+  'created_by_id',
+  'created_by_name',
 ];
 
 let extraColsReady = false;
@@ -39,7 +41,9 @@ async function ensureCustomerExtraColumns() {
       ADD COLUMN IF NOT EXISTS country text,
       ADD COLUMN IF NOT EXISTS state text,
       ADD COLUMN IF NOT EXISTS pincode text,
-      ADD COLUMN IF NOT EXISTS branch_access text;
+      ADD COLUMN IF NOT EXISTS branch_access text,
+      ADD COLUMN IF NOT EXISTS created_by_id integer,
+      ADD COLUMN IF NOT EXISTS created_by_name text;
   `);
   extraColsReady = true;
 }
@@ -133,21 +137,69 @@ async function fetchExtrasMap(ids) {
     `SELECT id, ${CUSTOMER_EXTRA_KEYS.join(', ')} FROM "CrmCustomer" WHERE id = ANY($1::int[])`,
     [ids]
   );
+
+  // Batch-resolve branch names for any row with branch_id but missing branch_name (no N+1).
+  const branchIdsToResolve = [...new Set(
+    r.rows
+      .filter((row) => Number(row.branch_id) > 0 && !row.branch_name)
+      .map((row) => Number(row.branch_id))
+  )];
+  const branchNameMap = new Map();
+  if (branchIdsToResolve.length) {
+    const br = await crmPool.query(
+      `SELECT id, name FROM "CrmBranch" WHERE id = ANY($1::int[])`,
+      [branchIdsToResolve]
+    );
+    for (const b of br.rows) branchNameMap.set(Number(b.id), b.name);
+  }
+
+  // Batch-resolve historical creator names from CrmAuditLog for rows missing created_by_name.
+  const idsNeedingCreator = r.rows
+    .filter((row) => !row.created_by_name)
+    .map((row) => String(row.id));
+  const auditCreatorMap = new Map();
+  if (idsNeedingCreator.length) {
+    try {
+      const ar = await crmPool.query(
+        `SELECT DISTINCT ON ("entityId") "entityId", "actorId", "actorName"
+         FROM "CrmAuditLog"
+         WHERE "entityType" = 'CrmCustomer' AND action = 'CREATE' AND "entityId" = ANY($1::text[])
+         ORDER BY "entityId", "createdAt" ASC`,
+        [idsNeedingCreator]
+      );
+      for (const a of ar.rows) {
+        auditCreatorMap.set(String(a.entityId), {
+          created_by_id: a.actorId ? Number(a.actorId) || null : null,
+          created_by_name: a.actorName || null,
+        });
+      }
+    } catch {
+      // Ignore audit log fallback errors safely
+    }
+  }
+
   return new Map(
-    r.rows.map((row) => [
-      row.id,
-      {
-        gstin: row.gstin || null,
-        dob: row.dob || null,
-        company_name: row.company_name || null,
-        branch_id: row.branch_id ?? null,
-        branch_name: row.branch_name || null,
-        country: row.country || null,
-        state: row.state || null,
-        pincode: row.pincode || null,
-        branch_access: row.branch_access || null,
-      },
-    ])
+    r.rows.map((row) => {
+      const auditCreator = auditCreatorMap.get(String(row.id));
+      const resolvedBranchName =
+        row.branch_name || (Number(row.branch_id) > 0 ? branchNameMap.get(Number(row.branch_id)) || null : null);
+      return [
+        row.id,
+        {
+          gstin: row.gstin || null,
+          dob: row.dob || null,
+          company_name: row.company_name || null,
+          branch_id: row.branch_id ?? null,
+          branch_name: resolvedBranchName,
+          country: row.country || null,
+          state: row.state || null,
+          pincode: row.pincode || null,
+          branch_access: row.branch_access || null,
+          created_by_id: row.created_by_id ?? auditCreator?.created_by_id ?? null,
+          created_by_name: row.created_by_name || auditCreator?.created_by_name || null,
+        },
+      ];
+    })
   );
 }
 
@@ -157,7 +209,7 @@ async function saveCustomerExtras(id, extras = {}) {
   const params = [];
   for (const key of CUSTOMER_EXTRA_KEYS) {
     if (extras[key] !== undefined) {
-      if (key === 'branch_id') {
+      if (key === 'branch_id' || key === 'created_by_id') {
         const n = Number(extras[key]);
         params.push(Number.isInteger(n) && n > 0 ? n : null);
       } else {
@@ -169,6 +221,16 @@ async function saveCustomerExtras(id, extras = {}) {
   if (!sets.length) return;
   params.push(id);
   await crmPool.query(`UPDATE "CrmCustomer" SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
+}
+
+/** Resolves actual CrmBranch name from branch_id without fabricating a default branch. */
+async function resolveCustomerBranchName(branchId, explicitName) {
+  const numId = Number(branchId);
+  if (Number.isInteger(numId) && numId > 0) {
+    const branch = await crm.crmBranch.findUnique({ where: { id: numId }, select: { name: true } }).catch(() => null);
+    if (branch?.name) return branch.name;
+  }
+  return explicitName ? String(explicitName).trim() || null : null;
 }
 
 /** Online customers have login data that staff must never receive. */
@@ -184,6 +246,8 @@ const toCustomer = ({ password_hash, is_active, last_login_at, ...customer }, ex
   state: extras?.state ?? customer.state ?? null,
   pincode: extras?.pincode ?? customer.pincode ?? null,
   branch_access: extras?.branch_access ?? customer.branch_access ?? null,
+  created_by_id: extras?.created_by_id ?? customer.created_by_id ?? null,
+  created_by_name: extras?.created_by_name ?? customer.created_by_name ?? null,
 });
 
 /** What differs between the two lists. `linked` counts the records that forbid deleting a contact. */
@@ -352,16 +416,19 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     if (path === 'customers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     const row = await type.model.create({ data });
     if (path === 'customers') {
+      const resolvedBranchName = await resolveCustomerBranchName(req.body?.branch_id, req.body?.branch_name);
       await saveCustomerExtras(row.id, {
         gstin,
         dob,
         company_name: req.body?.company_name,
         branch_id: req.body?.branch_id,
-        branch_name: req.body?.branch_name,
+        branch_name: resolvedBranchName,
         country: req.body?.country,
         state: req.body?.state,
         pincode: req.body?.pincode,
         branch_access: req.body?.branch_access,
+        created_by_id: req.crmUser?.id ?? null,
+        created_by_name: req.crmUser?.name || req.crmUser?.username || null,
       });
     }
     if (path === 'suppliers') await saveSupplierExtras(row.id, req.body);
@@ -399,12 +466,17 @@ for (const [path, type] of Object.entries(CONTACTS)) {
     if (path === 'customers' && req.body?.active !== undefined) data.active = req.body.active ? 1 : 0;
     const row = await type.model.update({ where: { id: current.id }, data });
     if (path === 'customers') {
+      const branchTouched = req.body?.branch_id !== undefined || req.body?.branch_name !== undefined;
+      const resolvedBranchName = branchTouched
+        ? await resolveCustomerBranchName(req.body?.branch_id, req.body?.branch_name)
+        : undefined;
+      // Intentionally do NOT overwrite created_by_id or created_by_name on edit.
       await saveCustomerExtras(row.id, {
         gstin,
         dob,
         company_name: req.body?.company_name,
         branch_id: req.body?.branch_id,
-        branch_name: req.body?.branch_name,
+        branch_name: resolvedBranchName,
         country: req.body?.country,
         state: req.body?.state,
         pincode: req.body?.pincode,
@@ -500,6 +572,146 @@ router.get('/customers/:id/history', authenticateCrm, can('canView'), handle(asy
   const extras = (await fetchExtrasMap([customer.id])).get(customer.id);
   const invoices = await crm.crmInvoice.findMany({ where: { customer_id: customer.id, status: { not: 'HOLD' } }, orderBy: { id: 'desc' }, take: 200 });
   return res.json({ item: await enrichCustomerSummary(customer, extras), invoices });
+}));
+
+router.get('/customers/:id/details', authenticateCrm, can('canView'), handle(async (req, res) => {
+  const customerId = id(req);
+  const customer = await findOr404(crm.crmCustomer, { id: customerId }, 'Customer');
+  const extras = (await fetchExtrasMap([customer.id])).get(customer.id);
+  const summary = await enrichCustomerSummary(customer, extras);
+
+  const custDigits = String(customer.mobile || '').replace(/\D/g, '').slice(-10);
+  const matchesCustomerData = (d = {}) => {
+    const cid = Number(d.customer_id ?? d.customerId);
+    if (Number.isInteger(cid) && cid > 0) return cid === customer.id;
+    const dMob = String(d.customer_mobile || d.mobile || '').replace(/\D/g, '').slice(-10);
+    return Boolean(custDigits && dMob && dMob === custDigits);
+  };
+
+  const [invoices, loyaltyTransactions, masterRecords] = await Promise.all([
+    crm.crmInvoice.findMany({
+      where: { customer_id: customer.id, status: { notIn: ['HOLD', 'EXPIRED_HOLD'] } },
+      orderBy: { id: 'desc' },
+      take: 300,
+    }),
+    crm.customerLoyaltyTransaction.findMany({
+      where: { customer_id: customer.id },
+      orderBy: { id: 'desc' },
+      take: 300,
+    }),
+    crm.crmMasterRecord.findMany({
+      where: { collection: { in: ['sale_returns', 'exchanges', 'wallet_transactions'] } },
+      orderBy: { id: 'desc' },
+      take: 500,
+    }),
+  ]);
+
+  const invoiceIds = invoices.map((inv) => inv.id);
+  const invoiceNos = invoices.map((inv) => inv.invoice_no).filter(Boolean);
+
+  const paymentOr = [];
+  if (invoiceIds.length) paymentOr.push({ invoice_id: { in: invoiceIds } });
+  if (invoiceNos.length) paymentOr.push({ reference_no: { in: invoiceNos } });
+
+  const payments = paymentOr.length
+    ? await crm.crmPayment.findMany({
+        where: { OR: paymentOr },
+        orderBy: { id: 'desc' },
+        take: 300,
+      })
+    : [];
+
+  const exchanges = [];
+  const creditNotes = [];
+  const creditsHistory = [];
+
+  for (const row of masterRecords) {
+    const d = row?.data && typeof row.data === 'object' ? row.data : {};
+    if (!matchesCustomerData(d)) continue;
+    if (row.collection === 'exchanges') {
+      exchanges.push({
+        id: row.id,
+        code: row.code || d.exchange_no || `EXC-${row.id}`,
+        date: d.exchange_date || d.date || row.createdAt,
+        old_invoice_no: d.old_invoice_no || d.original_invoice_no || null,
+        return_total: Number(d.return_total || 0),
+        new_total: Number(d.new_total || 0),
+        payable_amount: Number(d.payable_amount ?? d.difference_amount ?? 0),
+        status: d.status || 'COMPLETED',
+        branch_name: d.branch_name || null,
+      });
+    } else if (row.collection === 'wallet_transactions') {
+      const amount = Number(d.amount ?? d.credit_amount ?? 0);
+      const txnType = String(d.type || d.txn_type || 'CREDIT').toUpperCase();
+      creditsHistory.push({
+        id: row.id,
+        code: row.code || d.reference_no || `CRD-${row.id}`,
+        date: d.date || row.createdAt,
+        type: txnType,
+        amount,
+        balance_after: d.balance_after ?? null,
+        reference_no: d.reference_no || d.invoice_no || null,
+        description: d.description || d.notes || d.remarks || '',
+      });
+      if (txnType.includes('CREDIT') || txnType.includes('NOTE') || txnType.includes('REFUND')) {
+        creditNotes.push({
+          id: row.id,
+          credit_note_no: row.code || d.credit_note_no || d.reference_no || `CN-${row.id}`,
+          date: d.date || row.createdAt,
+          amount: Math.abs(amount),
+          reference_no: d.reference_no || d.invoice_no || null,
+          remarks: d.description || d.notes || d.remarks || '',
+          status: d.status || 'ISSUED',
+        });
+      }
+    } else if (row.collection === 'sale_returns') {
+      const refundMethod = String(d.refund_method || d.refund_mode || '').toUpperCase();
+      const refundAmt = Number(d.refund_amount ?? d.return_total ?? d.total_amount ?? 0);
+      if (refundAmt > 0 && (refundMethod.includes('CREDIT') || refundMethod.includes('WALLET'))) {
+        creditNotes.push({
+          id: row.id,
+          credit_note_no: row.code || d.return_no || `CN-${row.id}`,
+          date: d.return_date || d.date || row.createdAt,
+          amount: refundAmt,
+          reference_no: d.invoice_no || d.original_invoice_no || null,
+          remarks: d.reason || d.remarks || 'Return Store Credit',
+          status: d.status || 'COMPLETED',
+        });
+      }
+    }
+  }
+
+  const currentLoyaltyPoints = Number(customer.loyalty_points || 0);
+  const oldestLoyalty = loyaltyTransactions.length ? loyaltyTransactions[loyaltyTransactions.length - 1] : null;
+  const openingLoyaltyPoints = oldestLoyalty
+    ? Math.max(0, Number(oldestLoyalty.balance_after || 0) - Number(oldestLoyalty.points || 0))
+    : currentLoyaltyPoints;
+
+  const currentCreditPoints = Number(customer.credit_balance || 0);
+  const totalCreditDelta = creditsHistory.reduce((acc, t) => {
+    const isDebit = String(t.type || '').includes('DEBIT') || String(t.type || '').includes('REDEEM') || String(t.type || '').includes('USED');
+    return acc + (isDebit ? -Math.abs(Number(t.amount || 0)) : Math.abs(Number(t.amount || 0)));
+  }, 0);
+  const openingCreditPoints = creditsHistory.length
+    ? Math.max(0, Number((currentCreditPoints - totalCreditDelta).toFixed(2)))
+    : currentCreditPoints;
+
+  return res.json({
+    success: true,
+    item: summary,
+    accountSummary: {
+      opening_loyalty_points: openingLoyaltyPoints,
+      current_loyalty_points: currentLoyaltyPoints,
+      opening_credit_points: openingCreditPoints,
+      current_credit_points: currentCreditPoints,
+    },
+    invoices,
+    creditNotes,
+    exchanges,
+    loyaltyTransactions,
+    creditsHistory,
+    payments,
+  });
 }));
 
 router.get('/suppliers/:id/ledger', authenticateCrm, can('canView'), handle(async (req, res) => {
