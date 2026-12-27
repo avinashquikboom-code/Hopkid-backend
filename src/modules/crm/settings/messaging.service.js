@@ -217,10 +217,10 @@ function toPublicWhatsApp(stored, runtime) {
     process.env.BACKEND_URL ||
     process.env.API_BASE_URL ||
     ''
-  ).trim().replace(/\/+$/, '');
+  ).trim().replace(/\/+$/, '').replace(/\/api(\/v\d+)?(\/crm)?$/i, '');
   const webhookCallbackUrl = envBase
     ? `${envBase}/api/v1/webhooks/whatsapp`
-    : 'https://api.yourdomain.com/api/v1/webhooks/whatsapp';
+    : '';
 
   return {
     provider: stored.providerName || 'Meta Cloud API',
