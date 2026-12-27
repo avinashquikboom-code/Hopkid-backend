@@ -5,6 +5,7 @@ const { parsePage } = require('../../../common/http/pagination');
 const { authenticateCrm, requireCrmPermission } = require('../middleware/crmAuth');
 const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 const dashboard = require('./dashboard.service');
+const customerInsight = require('./customerInsight.service');
 
 const router = express.Router();
 router.use(authenticateCrm, requireCrmPermission('dashboard', 'canView'));
@@ -34,5 +35,7 @@ router.get('/analytics', send((query) => dashboard.analytics(query)));
 router.get('/sales-trend', send(async (query, filter) => ({ period: dashboard.periodOf(query.period), points: await dashboard.salesTrend(filter, query.period) })));
 router.get('/payment-modes', send((_query, filter) => dashboard.paymentModes(filter)));
 router.get('/recent-invoices', send((query, filter) => dashboard.recentInvoices(filter, parsePage(query, 10, 100), query)));
+router.get('/customer-insight', send((query) => customerInsight.getCustomerInsightSummary(query)));
+router.get('/customer-insight/customers', send((query) => customerInsight.getCustomerInsightCustomers(query)));
 
 module.exports = router;
