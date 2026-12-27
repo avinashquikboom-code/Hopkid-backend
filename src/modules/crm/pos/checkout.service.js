@@ -251,6 +251,9 @@ async function checkout(body, user) {
   const input = parseFields({ ...body, salesman_id: body.salesman_id ?? body.salesmanId }, FIELDS);
   input.payment_mode = input.payment_mode.toUpperCase();
 
+  if (!isHold && !input.salesman_id) {
+    throw badRequest('Please select a salesman first.');
+  }
   let salesman = null;
   if (input.salesman_id) {
     const checked = await validateEligibleSalesman(input.salesman_id, input.branch_id);
@@ -270,7 +273,10 @@ async function checkout(body, user) {
       if (existing) return existing;
     }
     const variants = await stock.lockVariants(tx, items.filter((i) => i.variant_id).map((i) => i.variant_id));
-    const lines = priceLines(items, variants);
+    const lines = priceLines(items, variants).map((l) => ({
+      ...l,
+      salesman_id: salesman?.id ?? l.salesman_id ?? null,
+    }));
     const customer = await findCustomer(tx, input.customer_id);
     if (!isHold && PAY_LATER.includes(input.payment_mode)) {
       if (!customer && (!input.customer_name || !input.customer_mobile)) {
