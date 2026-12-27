@@ -27,6 +27,20 @@ function classifyMetaError(httpStatus, metaErr) {
   const subcode = Number(metaErr?.error_subcode);
   const rawMsg = metaErr?.message ? String(metaErr.message).trim() : '';
   const fbtraceId = metaErr?.fbtrace_id || null;
+  const errorData = metaErr?.error_data || null;
+
+  if (code === 131070) {
+    return {
+      status: 'THREAD_CONTROL_CONFLICT',
+      kind: 'THREAD_CONTROLLED_BY_OTHER_APP',
+      code,
+      subcode: Number.isFinite(subcode) ? subcode : null,
+      errorData,
+      fbtraceId,
+      message:
+        'Another connected WhatsApp app/BSP or the WhatsApp Business App currently controls this recipient thread (#131070). Check Meta Business Suite → WhatsApp Manager / Connected Apps (Handover Protocol) or release thread control for this conversation before retrying.',
+    };
+  }
 
   if (code === 190 && subcode === 463) {
     return {
@@ -683,13 +697,32 @@ async function sendTestWhatsAppMessage({ countryCode = '+91', mobile = '', reque
         errorKind: diag.kind,
         errorCode: diag.code,
         errorSubcode: diag.subcode,
+        errorData: diag.errorData || undefined,
         fbtraceId: diag.fbtraceId,
       });
-      await recordTelemetry(WHATSAPP_KEY, { ok: false, status: diag.status, errorMessage: diag.message });
+      // Do not mark valid credentials as disconnected on a per-recipient thread control conflict (#131070).
+      if (diag.kind === 'THREAD_CONTROLLED_BY_OTHER_APP') {
+        const existing = await readSetting(WHATSAPP_KEY);
+        await writeSetting(WHATSAPP_KEY, {
+          ...existing,
+          lastTestAt: new Date().toISOString(),
+          lastErrorAt: new Date().toISOString(),
+          lastError: diag.message.slice(0, 240),
+          failureCount: Number(existing.failureCount || 0) + 1,
+        });
+      } else {
+        await recordTelemetry(WHATSAPP_KEY, { ok: false, status: diag.status, errorMessage: diag.message });
+      }
       const config = await getWhatsAppConfigPublic();
-      throw new ApiError(502, diag.message, {
+      throw new ApiError(diag.kind === 'THREAD_CONTROLLED_BY_OTHER_APP' ? 409 : 502, diag.message, {
         config,
-        diagnostic: { kind: diag.kind, code: diag.code, subcode: diag.subcode, fbtraceId: diag.fbtraceId },
+        diagnostic: {
+          kind: diag.kind,
+          code: diag.code,
+          subcode: diag.subcode,
+          errorData: diag.errorData || null,
+          fbtraceId: diag.fbtraceId,
+        },
       });
     }
 
