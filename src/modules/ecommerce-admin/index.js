@@ -14,6 +14,7 @@ router.use(authenticateAdmin);
 router.use('/products', require('./catalog/products.routes'));
 router.use('/categories', categoriesRouter);
 router.use('/brands', brandsRouter);
+router.use('/size-guides', require('./catalog/sizeGuides.routes'));
 router.use('/inventory', require('./inventory/inventory.routes'));
 router.use('/customers', require('./customers/customers.routes'));
 router.use('/returns', returnsRouter);
