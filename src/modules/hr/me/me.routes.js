@@ -236,10 +236,10 @@ router.post('/devices/remove', changes, handle(async (req, res) => {
 router.get('/notifications', handle(async (req, res) => {
   const where = { employee_id: req.employee.id };
   const [{ rows, meta }, unread] = await Promise.all([
-    findPage(crm.hrNotification, req.query, { where: { ...where, ...(req.query.unread === 'true' ? { read_at: null } : {}) }, orderBy: { id: 'desc' }, defaultLimit: 30, maxLimit: 100 }),
+    findPage(crm.hrNotification, req.query, { where: { ...where, ...(req.query.unread === 'true' ? { read_at: null } : {}) }, include: { campaign: { select: { image_file_id: true } } }, orderBy: { id: 'desc' }, defaultLimit: 30, maxLimit: 100 }),
     crm.hrNotification.count({ where: { ...where, read_at: null } }),
   ]);
-  return res.json({ items: rows, ...meta, unread });
+  return res.json({ items: rows.map(({ campaign, ...row }) => ({ ...row, image_file_id: campaign?.image_file_id ?? null })), ...meta, unread });
 }));
 router.post('/notifications/read', handle(async (req, res) => {
   const { ids } = parseFields(req.body, { ids: f.list({ of: f.int({ min: 1 }), max: 200 }) });
