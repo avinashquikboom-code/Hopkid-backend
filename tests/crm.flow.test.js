@@ -10,11 +10,13 @@ let crm;
 let branches;
 let variant;
 let customer;
+let salesman_id;
 
 const as = (body) => ({ ...crm, body });
 const get = (path) => api.must('GET', `/crm${path}`, crm);
 const post = (path, body) => api.must('POST', `/crm${path}`, as(body));
-const findVariant = async () => (await get(`/inventory/variants?search=${stamp}`)).items.find((v) => v.id === variant.id);
+/** With the stock of all branches: the list of variants shows only that of the user's branch. */
+const findVariant = async () => (await get(`/inventory/products/${variant.product_id}`)).variants.find((v) => v.id === variant.id);
 const findCustomer = async () => (await get(`/contacts/customers?search=${mobile}`)).items.find((c) => c.id === customer.id);
 
 test.before(async () => {
@@ -28,6 +30,9 @@ test('goods that are bought come into stock and can move to another branch', { s
   const { item: second } = await post('/branches', { code: `HK-${stamp}`, name: `Shop ${stamp}`, type: 'Retail Store', city: 'Pune', state: 'Maharashtra' }).then((r) => ({ item: r.item ?? r.branch ?? r.data }));
   const [first] = (await get('/branches')).items.filter((b) => b.id !== second.id && b.is_default);
   branches = [first, second];
+  // Without a branch of their own, so that they can sell in both.
+  const { employee, item: person } = await post('/employees', { firstName: 'Seller', lastName: stamp, designation: 'Sales Executive', phone: `7${mobile.slice(1)}` });
+  salesman_id = (employee ?? person).id;
   const made = await post('/inventory/products', { name: `Kid shoe ${stamp}`, sku: `KS-${stamp}`, barcode: `89${stamp}`, selling_price: 500, mrp: 600, purchase_price: 200, tax_rate: 5, stock_qty: 0 });
   [variant] = (await get(`/inventory/products/${made.item.id}`)).variants;
 
@@ -56,14 +61,14 @@ test('a bill uses the coupon, voucher, credit and points once, and cancelling gi
   assert.equal((await api.call('POST', '/crm/pos/checkout', as({ items: [] }))).status, 400);
 
   const { invoice } = await post('/pos/checkout', {
-    branch_id: branches[0].id, customer_id: customer.id, payment_mode: 'CASH', items: [{ variant_id: variant.id, qty: 2, unit_cost: 500, discount_percent: 10, tax_rate: 5 }],
+    branch_id: branches[0].id, salesman_id, customer_id: customer.id, payment_mode: 'CASH', items: [{ variant_id: variant.id, qty: 2, unit_cost: 500, discount_percent: 10, tax_rate: 5 }],
     coupon_code: `C${stamp}`, coupon_discount: 50, voucher_code: `V${stamp}`, voucher_amount: 100, redeemed_credits: 60, redeemed_loyalty: 40, status: 'COMPLETED',
   });
   assert.equal(invoice.total_amount, 650);
   assert.equal(invoice.payment_status, 'PAID');
   assert.equal((await findVariant()).stock_qty, 16);
   assert.equal((await findCustomer()).credit_balance, 0);
-  const reused = await api.call('POST', '/crm/pos/checkout', as({ branch_id: branches[0].id, items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], voucher_code: `V${stamp}`, voucher_amount: 100 }));
+  const reused = await api.call('POST', '/crm/pos/checkout', as({ branch_id: branches[0].id, salesman_id, items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], voucher_code: `V${stamp}`, voucher_amount: 100 }));
   assert.ok(reused.status >= 400 && reused.status < 500, 'a used voucher is refused');
 
   const pdf = await api.call('GET', `/crm/pos/invoices/${invoice.id}/pdf`, crm);
@@ -82,7 +87,7 @@ test('a bill uses the coupon, voucher, credit and points once, and cancelling gi
 });
 
 test('a bill on credit is paid off later and never more than is due', { skip }, async () => {
-  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, customer_id: customer.id, payment_mode: 'CREDIT', items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }] });
+  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, salesman_id, customer_id: customer.id, payment_mode: 'CREDIT', items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }] });
   assert.equal(invoice.due_amount, 500);
   assert.equal((await findCustomer()).due_payment, 500);
   assert.equal((await api.call('POST', `/crm/pos/invoices/${invoice.id}/receive-payment`, as({ amount: 900, payment_mode: 'CASH' }))).status, 400);
@@ -96,13 +101,13 @@ test('empty form fields are accepted for payments and bills', { skip }, async ()
   const { item } = await post('/payments', { txn_type: 'ADD_MONEY', party_name: '', payment_mode: 'CASH', amount: 50, reference_no: '', branch_id: branches[0].id, notes: '' });
   assert.equal(item.party_name, '');
   const line = { variant_id: variant.id, qty: 1, unit_cost: 500, discount_percent: '', additional_discount_percent: '', tax_rate: '' };
-  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, items: [line], payment_mode: '', flat_discount: '', additional_charges: '', coupon_discount: '', voucher_amount: '', redeemed_credits: '', redeemed_loyalty: '' });
+  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, salesman_id, items: [line], payment_mode: '', flat_discount: '', additional_charges: '', coupon_discount: '', voucher_amount: '', redeemed_credits: '', redeemed_loyalty: '' });
   assert.equal(invoice.total_amount, 500);
 });
 
 test('a held bill sells nothing', { skip }, async () => {
   const before = (await findVariant()).stock_qty;
-  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], status: 'HOLD' });
+  const { invoice } = await post('/pos/checkout', { branch_id: branches[0].id, salesman_id, items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], status: 'HOLD' });
   assert.ok((await get('/pos/holds')).items.some((h) => h.id === invoice.id));
   await api.must('DELETE', `/crm/pos/holds/${invoice.id}`, crm);
   assert.equal((await findVariant()).stock_qty, before);
@@ -112,7 +117,7 @@ test('the register counts the cash of its own branch', { skip }, async () => {
   const branch_id = branches[1].id;
   const { item: register } = await post('/pos/sales-register/open', { branch_id, opening_cash: 1000 });
   assert.equal((await api.call('POST', '/crm/pos/sales-register/open', as({ branch_id, opening_cash: 1 }))).status, 409);
-  await post('/pos/checkout', { branch_id, payment_mode: 'MULTIPLE', items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], payments: [{ payment_mode: 'CASH', amount: 300 }, { payment_mode: 'UPI', amount: 200 }] });
+  await post('/pos/checkout', { branch_id, salesman_id, payment_mode: 'MULTIPLE', items: [{ variant_id: variant.id, qty: 1, unit_cost: 500 }], payments: [{ payment_mode: 'CASH', amount: 300 }, { payment_mode: 'UPI', amount: 200 }] });
   await post(`/pos/sales-register/${register.id}/cash-control`, { type: 'CASH_OUT', amount: 50, notes: 'Tea' });
   const { item: closed } = await post(`/pos/sales-register/${register.id}/close`, { actual_cash: 1250 });
   assert.equal(closed.expected_cash, 1250);
@@ -124,7 +129,9 @@ test('an online order goes to a store, is packed and handed over', { skip }, asy
   assert.equal((await findVariant()).stock_qty, before - 2);
   await api.must('PATCH', `/crm/online-orders/${order.id}/assign-store`, as({ branchId: branches[1].id }));
   for (const status of ['ACCEPTED_BY_STORE', 'PREPARING', 'PACKED', 'READY_FOR_DISPATCH']) await api.must('PATCH', `/crm/online-orders/${order.id}/status`, as({ status }));
-  await post(`/pos/online-orders/${order.id}/handover`, { agentName: 'Ravi' });
+  // The store packs. Sending out is done by the office.
+  assert.equal((await api.call('POST', `/crm/pos/online-orders/${order.id}/handover`, as({ agentName: 'Ravi' }))).status, 403);
+  await api.must('PATCH', `/admin/ecommerce/orders/${order.id}/status`, { token: api.tokens.admin, body: { status: 'SHIPPED', note: 'Ravi' } });
   assert.equal((await findVariant()).stock_qty, before - 2);
 });
 
