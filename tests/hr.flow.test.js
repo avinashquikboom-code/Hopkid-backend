@@ -239,6 +239,7 @@ test('a month is calculated, approved once, reopened and paid', { skip }, async 
   assert.equal(before.status, 'OPEN');
   assert.equal(before.overtime.amount, 0, 'overtime counts when it is approved');
   await admin.post(`/overtime/${overtime[0].id}/review`, { decision: 'APPROVED' });
+  assert.equal((await admin.get(`/overtime?employee_id=${asha.id}&from=${days[0]}&to=${days.at(-1)}`)).minutes.APPROVED, overtime[0].total_minutes);
 
   const { item: slip } = await admin.get(`/payroll/employees/${asha.id}?year=${last.year}&month=${last.month}`);
   const pay = Object.fromEntries([...slip.earnings, ...slip.deductions, ...slip.additions].map((l) => [l.code, l.amount]));
@@ -321,7 +322,9 @@ test('bank details are kept encrypted and shown masked', { skip }, async () => {
 });
 
 test('a campaign reaches its audience once and a partner form is saved once', { skip }, async () => {
-  const { item } = await hr.post('/campaigns', { title: `Party ${stamp}`, message: 'On Friday', audience: { type: 'ALL' }, send_now: true });
+  const { item } = await hr.post('/campaigns', { title: `Party ${stamp}`, message: 'On Friday', link: 'https://example.com/party', audience: { type: 'ALL' }, send_now: true });
+  assert.equal((await asha.get('/me/notifications')).items.find((n) => n.target_id === item.id && n.target_type === 'campaign').link, 'https://example.com/party');
+  await refused(hr.try('POST', '/campaigns', { title: 'Bad', message: 'Link', link: 'javascript:alert(1)', audience: { type: 'ALL' } }), 400, /https/);
   assert.equal(item.recipient_count, 1, 'a store HR reaches the own store');
   await refused(hr.try('POST', `/campaigns/${item.id}/send`), 409);
   assert.ok((await asha.get('/me/notifications')).items.some((n) => n.title === `Party ${stamp}`));
@@ -357,6 +360,10 @@ test('HR enters leave, and a forgotten password only tells HR', { skip }, async 
   const { item } = await hr.post('/leave', { employee_id: asha.id, type: 'SICK', from_day: from, reason: 'Called in the morning' });
   assert.equal(item.status, 'APPROVED');
   assert.equal((await asha.get(`/me/leave-balance?year=${from.slice(0, 4)}`)).items.find((b) => b.type === 'SICK').used, 1);
+  const overview = await hr.get(`/leave/overview?year=${from.slice(0, 4)}`);
+  assert.equal(overview.months[Number(from.slice(5, 7)) - 1].days >= 1, true);
+  assert.equal(overview.types.find((t) => t.type === 'SICK').days, 1);
+  assert.equal((await ravi.try('GET', '/leave/overview')).status, 403);
   await refused(hr.try('POST', '/leave', { employee_id: ravi.id, type: 'SICK', from_day: from, reason: 'Other store' }), 404);
 
   const visitor = as(undefined);
@@ -365,6 +372,25 @@ test('HR enters leave, and a forgotten password only tells HR', { skip }, async 
   const notes = await crm.crmNotification.findMany({ where: { title: { startsWith: `Asha ${stamp}` } } });
   assert.equal(new Set(notes.map((n) => n.userId)).size, notes.length, 'asking twice writes one message');
   await asha.get('/me');
+});
+
+test('two people can sell on one bill, and each earns on their own lines', { skip }, async () => {
+  const today = day.dayOf(Date.now());
+  const meera = await hire('Meera', branches[0].id);
+  const salesOf = async (person) => (await admin.get(`/commission?employee_id=${person.id}&from=${today}&to=${today}`)).totals.sales;
+  const before = await salesOf(asha);
+  const sell = (items) => api.call('POST', '/crm/pos/checkout', { token: api.tokens.crm, body: { branch_id: branches[0].id, salesman_id: asha.id, payment_mode: 'CASH', items } });
+  // The second line has no product behind it, as for something without a code.
+  const { status, body } = await sell([{ variant_id: variant.id, qty: 1, unit_cost: 500 }, { product_name: 'Gift wrapping', item_code: 'OPEN-1', qty: 2, unit_cost: 100, sold_by_id: meera.id }]);
+  assert.equal(status, 201);
+  assert.deepEqual([await salesOf(asha) - before, await salesOf(meera)], [500, 200]);
+  assert.equal(body.invoice.items[1].salesman_name.includes('Meera'), true);
+  // Correcting the salesperson of the bill leaves a line alone that names its own.
+  await api.must('PATCH', `/crm/pos/invoices/${body.invoice.id}`, { token: api.tokens.crm, body: { salesman_id: meera.id } });
+  assert.deepEqual([await salesOf(asha) - before, await salesOf(meera)], [0, 700]);
+  await api.must('PATCH', `/crm/pos/invoices/${body.invoice.id}`, { token: api.tokens.crm, body: { salesman_id: asha.id } });
+  assert.equal(await salesOf(meera), 200);
+  assert.equal((await sell([{ variant_id: variant.id, qty: 1, unit_cost: 500, sold_by_id: ravi.id }])).status, 400, 'somebody of another store');
 });
 
 test('who leaves is signed out at once', { skip }, async () => {

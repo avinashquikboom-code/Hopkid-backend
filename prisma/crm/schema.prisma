@@ -1492,6 +1492,8 @@ model HrCampaign {
   scheduled_at    DateTime?
   sent_at         DateTime?
   image_file_id   String?
+  /// A web page to open from the message. Only https.
+  link            String?
   /// Set for greetings, so that a birthday is wished once a year.
   dedupe_key      String?          @unique
   recipient_count Int              @default(0)

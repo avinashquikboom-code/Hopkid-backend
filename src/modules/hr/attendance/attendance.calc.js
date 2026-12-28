@@ -60,6 +60,8 @@ function overtimeOf({ day, checkIn, checkOut, breaks, shift }) {
 
 const WORKED = new Set(['PRESENT', 'HALF_DAY']);
 const UNPAID_TYPES = new Set(['UNPAID']);
+/** Paid on every day, whatever the limit of paid days in a month is. */
+const FULLY_PAID_TYPES = new Set(['MATERNITY', 'PATERNITY']);
 
 /**
  * Puts every day of a month into exactly one group, so that nothing is paid or deducted twice.
@@ -102,8 +104,9 @@ function classifyMonth({ year, month, today, joiningDay, records = [], leaves = 
     totals.working_days += 1;
     if (worked && record.is_late) totals.late += 1;
     const takeLeave = (size) => {
-      const paid = UNPAID_TYPES.has(leave.type) ? 0 : Math.min(size, paidLeft);
-      paidLeft -= paid;
+      const isFull = FULLY_PAID_TYPES.has(leave.type);
+      const paid = UNPAID_TYPES.has(leave.type) ? 0 : isFull ? size : Math.min(size, paidLeft);
+      if (!isFull) paidLeft -= paid;
       totals.paid_leave += paid;
       totals.unpaid_leave += size - paid;
       totals.unpaid_days += size - paid;

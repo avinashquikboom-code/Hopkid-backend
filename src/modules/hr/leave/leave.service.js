@@ -9,8 +9,9 @@ const { getSettings, defaultShiftOf } = require('../shared/settings');
 const { shiftOn } = require('../attendance/attendance.calc');
 const { assertMonthOpen } = require('../attendance/attendance.service');
 
-const TYPES = ['CASUAL', 'SICK', 'EARNED', 'UNPAID'];
-const BALANCE_TYPES = ['CASUAL', 'SICK', 'EARNED'];
+const TYPES = ['CASUAL', 'SICK', 'EARNED', 'MATERNITY', 'PATERNITY', 'UNPAID'];
+const BALANCE_TYPES = TYPES.filter((type) => type !== 'UNPAID');
+const LONG_TYPES = ['MATERNITY'];
 const REQUEST = {
   type: f.oneOf(TYPES, { required: true }), from_day: dayField({ required: true }), to_day: dayField(), half_day: f.bool({ default: false }), reason: f.string({ required: true, min: 5, max: 500, message: 'Please say why you need leave.' }),
 };
@@ -44,7 +45,7 @@ async function workingDays(tx, employeeId, { from_day: from, to_day: to, half_da
 async function apply(employee, body) {
   const input = parseFields(body, REQUEST);
   input.to_day = input.half_day ? input.from_day : input.to_day || input.from_day;
-  assertPeriod(input.from_day, input.to_day, { max: 90 });
+  assertPeriod(input.from_day, input.to_day, { max: LONG_TYPES.includes(input.type) ? 200 : 90 });
   if (input.from_day < addDays(dayOf(Date.now()), -30)) throw badRequest('Leave can be entered at most 30 days later.');
   if (input.from_day > addDays(dayOf(Date.now()), 365)) throw badRequest('Leave can be planned at most one year ahead.');
   return crmTransaction(async (tx) => {
@@ -146,7 +147,7 @@ async function listBalances(user, query) {
 
 async function saveBalances(user, employeeId, body) {
   const employee = await findStaff(user, employeeId);
-  const { year, ...totals } = parseFields(body, { year: f.int({ required: true, min: 2000, max: 2100 }), casual: f.number({ min: 0, max: 365 }), sick: f.number({ min: 0, max: 365 }), earned: f.number({ min: 0, max: 365 }) });
+  const { year, ...totals } = parseFields(body, { year: f.int({ required: true, min: 2000, max: 2100 }), casual: f.number({ min: 0, max: 365 }), sick: f.number({ min: 0, max: 365 }), earned: f.number({ min: 0, max: 365 }), maternity: f.number({ min: 0, max: 365 }), paternity: f.number({ min: 0, max: 365 }) });
   await crm.$transaction(Object.entries(totals).map(([type, total]) => {
     const key = { employee_id: employee.id, year, type: type.toUpperCase() };
     return crm.hrLeaveBalance.upsert({ where: { employee_id_year_type: key }, create: { ...key, total }, update: { total } });
@@ -164,6 +165,21 @@ async function calendar(user, query, { year, month }) {
   return { year, month, holidays, items: leaves.map(({ employee, id, type, from_day, to_day, half_day, status }) => ({ id, type, from_day, to_day, half_day, status, employee: toPerson(employee) })) };
 }
 
+/** Approved days by month and type, and how the requests of a year were answered. A leave counts in the month in which it begins. */
+async function overview(user, query, year) {
+  const rows = await crm.hrLeaveRequest.groupBy({ by: ['from_day', 'type', 'status'], where: { from_day: { gte: `${year}-01-01`, lte: `${year}-12-31` }, employee: staffWhere(user, query) }, _sum: { days: true }, _count: { _all: true } });
+  const months = Array.from({ length: 12 }, (_, i) => ({ month: i + 1, days: 0 }));
+  const types = Object.fromEntries(TYPES.map((type) => [type, 0]));
+  const requests = { PENDING: 0, APPROVED: 0, REJECTED: 0, CANCELLED: 0 };
+  for (const { from_day: day, type, status, _sum: sum, _count: count } of rows) {
+    requests[status] += count._all;
+    if (status !== 'APPROVED') continue;
+    months[Number(day.slice(5, 7)) - 1].days += sum.days;
+    types[type] += sum.days;
+  }
+  return { year, months, types: TYPES.map((type) => ({ type, days: types[type] })), requests };
+}
+
 // Holidays --------------------------------------------------------------------------------------
 
 const HOLIDAY = { day: dayField({ required: true }), name: f.string({ required: true, max: 120 }), type: f.oneOf(['MANDATORY', 'OPTIONAL'], { default: 'MANDATORY' }), description: f.string({ max: 300, nullable: true }) };
@@ -175,4 +191,4 @@ async function saveHoliday(id, body) {
 }
 const deleteHoliday = (id) => orMissing(crm.hrHoliday.delete({ where: { id: idOf(id) } }), 'Holiday');
 
-module.exports = { TYPES, balancesOf, apply, enter, onApprove, cancelMine, cancelByHr, listBalances, saveBalances, calendar, listHolidays, saveHoliday, deleteHoliday, workingDays };
+module.exports = { TYPES, balancesOf, apply, enter, onApprove, cancelMine, cancelByHr, listBalances, saveBalances, calendar, overview, listHolidays, saveHoliday, deleteHoliday, workingDays };

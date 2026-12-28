@@ -7,7 +7,7 @@ const { timeField } = require('./day');
 const KEY = 'hr';
 const DEFAULTS = {
   attendance: { geofence: true, punch_radius_m: 50, store_radius: {}, full_day_hours: 8, half_day_hours: 4, start_time: '10:00', end_time: '19:00', grace_minutes: 15, working_days: [1, 2, 3, 4, 5, 6] },
-  leave: { casual: 12, sick: 10, earned: 15, paid_days_per_month: 4 },
+  leave: { casual: 12, sick: 10, earned: 15, maternity: 182, paternity: 10, paid_days_per_month: 4 },
   payroll: { default_commission_percent: 0, extra_day_pay: true, extra_day_method: 'DAILY_RATE', extra_day_value: 1, extra_day_min_present: 0 },
   notifications: {
     birthday: { enabled: true, title: 'Happy birthday, {name}!', message: 'All of us at HopKid wish you a wonderful day.' },
@@ -35,7 +35,7 @@ const FIELDS = {
     grace_minutes: f.int({ min: 0, max: 240 }),
     working_days: f.list({ of: f.int({ min: 1, max: 7 }), max: 7 }),
   },
-  leave: { casual: f.number({ min: 0, max: 365 }), sick: f.number({ min: 0, max: 365 }), earned: f.number({ min: 0, max: 365 }), paid_days_per_month: f.number({ min: 0, max: 31 }) },
+  leave: { casual: f.number({ min: 0, max: 365 }), sick: f.number({ min: 0, max: 365 }), earned: f.number({ min: 0, max: 365 }), maternity: f.number({ min: 0, max: 365 }), paternity: f.number({ min: 0, max: 365 }), paid_days_per_month: f.number({ min: 0, max: 31 }) },
   payroll: {
     default_commission_percent: f.number({ min: 0, max: 100 }),
     // Pay for coming on a holiday or a weekly off: a part of the daily salary, or a fixed amount.

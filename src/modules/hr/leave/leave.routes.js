@@ -34,6 +34,7 @@ router.post('/leave/:id/cancel', can('leave', 'canEdit'), handle(async (req, res
   return res.json({ item: row });
 }));
 router.get('/leave/calendar', can('leave'), handle(async (req, res) => res.json(await leave.calendar(req.crmUser, req.query, readMonth(req.query)))));
+router.get('/leave/overview', can('leave'), handle(async (req, res) => res.json(await leave.overview(req.crmUser, req.query, yearOf(req.query)))));
 router.get('/leave/balances', can('leave'), handle(async (req, res) => res.json(await leave.listBalances(req.crmUser, req.query))));
 router.put('/leave/balances/:employeeId', can('leave', 'canEdit'), handle(async (req, res) => {
   const item = await leave.saveBalances(req.crmUser, req.params.employeeId, req.body);

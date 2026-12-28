@@ -130,3 +130,11 @@ test('amounts in words', () => {
   assert.equal(rupeesInWords(0), 'Zero Rupees Only');
   assert.equal(rupeesInWords(10000019), 'One Crore Nineteen Rupees Only');
 });
+
+test('maternity leave is paid on every day and leaves the monthly limit to the other types', () => {
+  const leaves = [{ status: 'APPROVED', type: 'MATERNITY', from_day: '2026-12-01', to_day: '2026-12-19' }, { status: 'APPROVED', type: 'CASUAL', from_day: '2026-12-21', to_day: '2026-12-26' }];
+  const off = Object.fromEntries(eachDay('2026-12-01', '2026-12-26').map((day) => [day, false]));
+  const { totals } = month(2026, 12, off, { leaves, paidLeaveCap: 4 });
+  assert.equal(totals.paid_leave, 17 + 4);
+  assert.equal(totals.unpaid_leave, 2);
+});

@@ -39,6 +39,10 @@ const PRIVATE_FIELDS = {
   aadhaar: f.string({ max: 14, nullable: true, pattern: /^\d{4}[ -]?\d{4}[ -]?\d{4}$/, message: 'The Aadhaar number has 12 digits.' }),
   pf_number: f.string({ max: 40, nullable: true }),
   esic_number: f.string({ max: 40, nullable: true }),
+  uan: f.string({ max: 14, nullable: true, pattern: /^\d{12}$/, message: 'The UAN has 12 digits.' }),
+  voter_id: f.string({ max: 20, nullable: true }),
+  passport: f.string({ max: 20, nullable: true }),
+  disability: f.string({ max: 200, nullable: true }),
 };
 const BANK_KEYS = ['bank_name', 'account_holder', 'account_number', 'ifsc', 'account_type', 'bank_branch'];
 const BANK_FIELDS = Object.fromEntries(BANK_KEYS.map((key) => [key, PRIVATE_FIELDS[key]]));
@@ -51,7 +55,7 @@ const readBox = (box) => {
   }
 };
 const last4 = (value) => (value ? `•••• ${String(value).slice(-4)}` : null);
-const maskPrivate = (values) => ({ ...values, account_number: last4(values.account_number), pan: last4(values.pan), aadhaar: last4(values.aadhaar), pf_number: last4(values.pf_number), esic_number: last4(values.esic_number) });
+const maskPrivate = (values) => ({ ...values, account_number: last4(values.account_number), pan: last4(values.pan), aadhaar: last4(values.aadhaar), pf_number: last4(values.pf_number), esic_number: last4(values.esic_number), uan: last4(values.uan), voter_id: last4(values.voter_id), passport: last4(values.passport), disability: values.disability ? 'Noted' : null });
 const upper = (values) => ({ ...values, ...(values.ifsc ? { ifsc: values.ifsc.toUpperCase() } : {}), ...(values.pan ? { pan: values.pan.toUpperCase() } : {}) });
 
 const PROFILE_FIELDS = {

@@ -8,7 +8,7 @@ const { ACTIVE, STAFF, PERSON, staffWhere, branchOf, withPerson } = require('../
 
 const TYPES = ['ANNOUNCEMENT', 'EVENT', 'REMINDER', 'CELEBRATION', 'POLICY'];
 const AUDIENCES = ['ALL', 'BRANCH', 'DEPARTMENT', 'EMPLOYEES'];
-const FIELDS = { title: f.string({ required: true, max: 150 }), message: f.string({ required: true, max: 2000 }), type: f.oneOf(TYPES), audience: f.object(), scheduled_at: f.date({ nullable: true }), image_file_id: f.string({ max: 40, nullable: true }) };
+const FIELDS = { title: f.string({ required: true, max: 150 }), message: f.string({ required: true, max: 2000 }), type: f.oneOf(TYPES), audience: f.object(), scheduled_at: f.date({ nullable: true }), image_file_id: f.string({ max: 40, nullable: true }), link: f.string({ max: 500, nullable: true, pattern: /^https:\/\/[^\s]+$/, message: 'A link starts with https://' }) };
 
 /** The audience is kept as it was chosen, so that a campaign for a store also reaches who joins until then. */
 function readAudience(user, audience = {}) {

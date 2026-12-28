@@ -2,7 +2,7 @@ const express = require('express');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
 const { sendCsv } = require('../../../common/http/csv');
-const { can, audit, findStaff } = require('../shared/access');
+const { can, audit, findStaff, staffWhere } = require('../shared/access');
 const { listRequests, review } = require('../shared/review');
 const { notifyEmployee, decided } = require('../shared/notify');
 const { readMonth, readPeriod, dayField, dayOf } = require('../shared/day');
@@ -46,7 +46,11 @@ router.get('/overtime', can('attendance'), handle(async (req, res) => {
   const { from, to } = readPeriod(req.query);
   const where = { day: { gte: from, lte: to } };
   const include = { attendance: { select: { check_in: true, check_out: true } } };
-  return res.json(await listRequests({ model: 'hrOvertime', user: req.crmUser, query: req.query, where, include, orderBy: [{ day: 'desc' }, { id: 'desc' }] }));
+  const [page, sums] = await Promise.all([
+    listRequests({ model: 'hrOvertime', user: req.crmUser, query: req.query, where, include, orderBy: [{ day: 'desc' }, { id: 'desc' }] }),
+    crm.hrOvertime.groupBy({ by: ['status'], where: { AND: [where, { employee: staffWhere(req.crmUser, req.query) }] }, _sum: { total_minutes: true } }),
+  ]);
+  return res.json({ ...page, minutes: Object.fromEntries(sums.map((row) => [row.status, row._sum.total_minutes])) });
 }));
 router.post('/overtime/:id/review', can('attendance', 'canEdit'), handle(async (req, res) => {
   const row = await review({ model: 'hrOvertime', id: req.params.id, user: req.crmUser, body: req.body, name: 'Overtime', onApprove: (tx, request) => attendance.assertMonthOpen(tx, request.employee_id, request.day) });
