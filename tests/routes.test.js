@@ -14,7 +14,12 @@ test.after(() => api?.stop());
 test('every route the front ends call exists and never fails with a server error', { skip }, async () => {
   const { call, tokens, must } = api;
   const { data } = await must('POST', '/auth/register', { body: { fullName: 'Route Check', email: `routes-${Date.now()}@test.local`, password: 'secret-123' } });
-  const tokenOf = (path) => (/^\/(crm|pos|delivery-agent)/.test(path) ? tokens.crm : /^\/(admin|ecommerce|reports)/.test(path) ? tokens.admin : data.accessToken);
+  // The pages of an employee need an account that belongs to one.
+  const { item: person } = await must('POST', '/crm/hr/employees', { token: tokens.crm, body: { firstName: 'Route', lastName: 'Check', phone: '9876500001', designation: 'Sales Executive', email: `staff-${Date.now()}@test.local` } });
+  const { item: account } = await must('POST', `/crm/hr/employees/${person.id}/account`, { token: tokens.crm, body: { username: `routes-${Date.now()}`, password: 'secret-123' } });
+  const employee = (await must('POST', '/crm/auth/login', { body: { username: account.username, password: 'secret-123' } })).token;
+
+  const tokenOf = (path) => (path.startsWith('/crm/hr/me') ? employee : /^\/(crm|pos|delivery-agent)/.test(path) ? tokens.crm : /^\/(admin|ecommerce|reports)/.test(path) ? tokens.admin : data.accessToken);
 
   const problems = [];
   for (const [method, path] of routes()) {
