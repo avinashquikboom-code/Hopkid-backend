@@ -130,7 +130,7 @@ async function enrichInvoiceForReturn(tx, invoice) {
     branch_id: invoice.branch_id ?? null,
     branch_name: invoice.branch_name || '',
     payment_mode: invoice.payment_mode || 'CASH',
-    grand_total: money(invoice.grand_total),
+    grand_total: money(invoice.total_amount),
     status: invoice.status,
     ref_no: invoice.ref_no || '',
     eligible: String(invoice.status).toUpperCase() === 'COMPLETED',
