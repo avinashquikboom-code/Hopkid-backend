@@ -33,12 +33,8 @@ async function returnsOfInvoices(tx, invoices) {
 
 /** The record that was saved with this idempotency key, or null. */
 async function findByKey(collection, key) {
-  const [row] = await crm.$queryRawUnsafe(
-    `SELECT id FROM "CrmMasterRecord" WHERE ${COLLECTIONS} AND data->>'idempotency_key' = $1 AND collection = $2 ORDER BY id LIMIT 1`,
-    key,
-    collection
-  );
-  return row ? crm.crmMasterRecord.findUnique({ where: { id: row.id } }) : null;
+  const rows = await crm.$queryRawUnsafe(`SELECT id FROM "CrmMasterRecord" WHERE ${COLLECTIONS} AND data->>'idempotency_key' = $1 AND collection = $2`, key, collection);
+  return rows.length ? crm.crmMasterRecord.findUnique({ where: { id: Math.min(...rows.map((r) => r.id)) } }) : null;
 }
 
 /**

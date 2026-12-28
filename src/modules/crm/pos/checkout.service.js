@@ -278,10 +278,9 @@ async function checkout(body, user) {
   return crmTransaction(async (tx) => {
     const branch = await stock.resolveBranch(tx, input.branch_id || user.branchId);
     if (input.idempotency_key) {
-      // Written so that the index of migration 0012 is used.
-      const [saved] = await tx.$queryRaw`
-        SELECT id FROM "CrmInvoice" WHERE branch_id = ${branch.id} AND adjustments->>'idempotencyKey' = ${input.idempotency_key} ORDER BY id LIMIT 1`;
-      if (saved) return tx.crmInvoice.findUnique({ where: { id: saved.id } });
+      // Written so that the index of migration 0012 is used. With ORDER BY and LIMIT the database would walk through all bills.
+      const saved = await tx.$queryRaw`SELECT id FROM "CrmInvoice" WHERE branch_id = ${branch.id} AND adjustments->>'idempotencyKey' = ${input.idempotency_key}`;
+      if (saved.length) return tx.crmInvoice.findUnique({ where: { id: Math.min(...saved.map((s) => s.id)) } });
     }
     const variants = await stock.lockVariants(tx, items.filter((i) => i.variant_id).map((i) => i.variant_id));
     const lines = priceLines(items, variants).map(({ sold_by_id: soldBy, ...l }) => ({

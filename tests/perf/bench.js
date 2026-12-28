@@ -138,7 +138,7 @@ async function main() {
       if (process.env.KEEP) fs.mkdirSync(process.env.KEEP, { recursive: true }), fs.writeFileSync(path.join(process.env.KEEP, `${url.replace(/\W+/g, '_')}.json`), last.text);
     }
     const memory = await (await fetch(`${BASE}/__memory`)).json();
-    if (!process.env.ONLY && !process.env.READ_ONLY) Object.assign(results, await measureWrites({ crm }, ids));
+    if (process.env.WRITES || (!process.env.ONLY && !process.env.READ_ONLY)) Object.assign(results, await measureWrites({ crm }, ids));
     fs.writeFileSync(output, JSON.stringify({ at: new Date().toISOString(), node: process.version, memory, results }, null, 1));
     print(results, memory);
   } finally {
