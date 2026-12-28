@@ -337,6 +337,36 @@ test('a campaign reaches its audience once and a partner form is saved once', { 
   await refused(visitor.try('GET', `/public/surveys/${survey.token}`), 404);
 });
 
+test('greetings are sent once a year and a phone belongs to one person', { skip }, async () => {
+  const { sendGreetings } = require('../src/modules/hr/engagement/greetings');
+  const today = day.dayOf(Date.now());
+  await admin.put(`/employees/${asha.id}`, { dateOfBirth: `1998-${today.slice(5)}` });
+  assert.equal(await sendGreetings(day.momentOf(today, '08:59').getTime()), 0, 'nobody is woken up');
+  await sendGreetings(day.momentOf(today, '09:30').getTime());
+  await sendGreetings(day.momentOf(today, '10:00').getTime());
+  const wishes = (await asha.get('/me/notifications?limit=100')).items.filter((n) => n.title.startsWith('Happy birthday, Asha'));
+  assert.equal(wishes.length, 1);
+  assert.equal((await admin.get('/campaigns/birthdays')).items.find((b) => b.employee.id === asha.id).wished, true);
+  for (const who of [asha, ravi]) await who.post('/me/devices', { token: `phone-${stamp}`, platform: 'android' });
+  assert.deepEqual((await crm.hrDevice.findMany({ where: { token: `phone-${stamp}` } })).map((d) => d.user_id), [ravi.userId]);
+});
+
+test('HR enters leave, and a forgotten password only tells HR', { skip }, async () => {
+  let from = day.addDays(day.dayOf(Date.now()), 40);
+  while (day.weekdayOf(from) !== 2) from = day.addDays(from, 1);
+  const { item } = await hr.post('/leave', { employee_id: asha.id, type: 'SICK', from_day: from, reason: 'Called in the morning' });
+  assert.equal(item.status, 'APPROVED');
+  assert.equal((await asha.get(`/me/leave-balance?year=${from.slice(0, 4)}`)).items.find((b) => b.type === 'SICK').used, 1);
+  await refused(hr.try('POST', '/leave', { employee_id: ravi.id, type: 'SICK', from_day: from, reason: 'Other store' }), 404);
+
+  const visitor = as(undefined);
+  assert.deepEqual(await visitor.post('/public/password-help', { identifier: asha.username }), await visitor.post('/public/password-help', { identifier: 'nobody-here' }));
+  await visitor.post('/public/password-help', { identifier: asha.username });
+  const notes = await crm.crmNotification.findMany({ where: { title: { startsWith: `Asha ${stamp}` } } });
+  assert.equal(new Set(notes.map((n) => n.userId)).size, notes.length, 'asking twice writes one message');
+  await asha.get('/me');
+});
+
 test('who leaves is signed out at once', { skip }, async () => {
   await admin.put(`/employees/${ravi.id}`, { status: 'inactive' });
   await refused(ravi.try('GET', '/me'), 401);

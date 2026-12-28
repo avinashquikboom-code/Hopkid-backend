@@ -36,15 +36,17 @@ const instalmentOf = (advance) => money(Math.min(n(advance.monthly_emi) || n(adv
 /**
  * @param structure  salary parts and statutory settings
  * @param attendance totals of classifyMonth
+ * @param rules      how a worked holiday or weekly off is paid (HR settings)
  * @param extras     { overtimeMinutes, commission, commissionAdjustment, targetBonus, claims, rkd, advances, policies }
  */
-function calculatePayslip({ structure, attendance, extras = {} }) {
+function calculatePayslip({ structure, attendance, extras = {}, rules = {} }) {
   const gross = grossOf(structure);
   const daily = gross / SALARY_DAYS;
   const days = payableDays(attendance);
 
+  const { extra_day_pay: isPaid = true, extra_day_method: method = 'DAILY_RATE', extra_day_value: value = 1, extra_day_min_present: atLeast = 0 } = rules;
   const extraDays = attendance.holidays_worked + attendance.weekly_offs_worked;
-  const extraDayPay = money(extraDays * daily);
+  const extraDayPay = isPaid && attendance.present >= atLeast ? money(extraDays * (method === 'FIXED' ? value : daily * value)) : 0;
   const overtimeRate = money(n(structure.overtime_rate) > 0 ? structure.overtime_rate : (daily / SHIFT_HOURS) * (n(structure.overtime_multiplier) || 1));
   const overtimeHours = Math.round((n(extras.overtimeMinutes) / 60) * 100) / 100;
   const overtime = money(overtimeHours * overtimeRate);

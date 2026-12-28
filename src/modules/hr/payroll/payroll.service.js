@@ -11,6 +11,7 @@ const { money } = require('../../../common/utils/documentNumber');
 const { ACTIVE, PERSON, nameOf, staffWhere, toPerson, findStaff, orMissing } = require('../shared/access');
 const { dayOf, monthRange, addDays } = require('../shared/day');
 const { notifyEmployee } = require('../shared/notify');
+const { getSettings } = require('../shared/settings');
 const attendance = require('../attendance/attendance.service');
 const commission = require('../commission/commission.service');
 const { structureOf, readBox, maskPrivate } = require('../staff/staff.service');
@@ -61,7 +62,8 @@ async function calculate(tx, employees, period) {
   const ids = employees.map((e) => e.id);
   const { from, to } = monthRange(period.year, period.month);
   const mine = { employee_id: { in: ids } };
-  const [months, sold, adjustments, overtime, claims, rkd, advances, policies, targets] = await Promise.all([
+  const [{ payroll: rules }, months, sold, adjustments, overtime, claims, rkd, advances, policies, targets] = await Promise.all([
+    getSettings(tx),
     attendance.loadMonths(tx, employees, period),
     commission.totalsOf({ from, to, employeeIds: ids }),
     adjustmentsOf(tx, ids, period),
@@ -87,7 +89,7 @@ async function calculate(tx, employees, period) {
     const target = targetOf.get(employee.id);
     const bonus = target && sales.sales >= target.target_amount ? target.bonus_amount : 0;
     const result = calculatePayslip({
-      structure: structureOf(employee), attendance: month.totals,
+      structure: structureOf(employee), attendance: month.totals, rules,
       extras: {
         overtimeMinutes: minutes.get(employee.id), commission: sales.commission, commissionAdjustment: changes.reduce((sum, c) => sum + c.amount, 0), targetBonus: bonus,
         claims: claimSum.get(employee.id), rkd: rkdSum.get(employee.id), advances: advancesOf.get(employee.id), policies,
@@ -106,7 +108,8 @@ async function calculate(tx, employees, period) {
  */
 function dayWise(detail) {
   const daily = detail.gross / 30;
-  const days = detail.days.map(({ day, status, label, leave_type, check_in, check_out, is_late, units }) => ({ day, status, label: label || null, leave_type: leave_type || null, check_in, check_out, is_late, units, amount: money(daily * (units + (status.endsWith('_WORKED') ? 1 : 0))) }));
+  const extra = detail.extra_days.count ? detail.extra_days.amount / detail.extra_days.count : 0;
+  const days = detail.days.map(({ day, status, label, leave_type, check_in, check_out, is_late, units }) => ({ day, status, label: label || null, leave_type: leave_type || null, check_in, check_out, is_late, units, amount: money(daily * units + (status.endsWith('_WORKED') ? extra : 0)) }));
   const total = money((detail.gross * detail.payable_days) / 30 + detail.extra_days.amount);
   return { daily_salary: money(daily), days, adjustment: money(total - days.reduce((sum, d) => sum + d.amount, 0)), total };
 }

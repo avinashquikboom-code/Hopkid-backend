@@ -1,6 +1,6 @@
 generator client {
-  provider = "prisma-client-js"
-  output   = "../../generated/crm"
+  provider      = "prisma-client-js"
+  output        = "../../generated/crm"
   // Needs about 40 MB less memory than the default build. The API container has only 256 MB.
   compilerBuild = "small"
 }
@@ -194,28 +194,28 @@ model CrmEmployee {
   userId               Int?       @unique
   user                 CrmUser?   @relation(fields: [userId], references: [id], onDelete: SetNull)
 
-  hrProfile            HrProfile?
-  hrSalary             HrSalaryStructure?
-  hrLocation           HrLiveLocation?
-  hrAttendance         HrAttendance[]
-  hrShiftAssignments   HrShiftAssignment[]
-  hrShiftRequests      HrShiftRequest[]
-  hrCorrections        HrAttendanceCorrection[]
-  hrOvertime           HrOvertime[]
-  hrLeaveBalances      HrLeaveBalance[]
-  hrLeaveRequests      HrLeaveRequest[]
-  hrRemoteWork         HrRemoteWorkRequest[]
-  hrTasks              HrTask[]
-  hrExpenses           HrExpense[]
-  hrAdvances           HrAdvance[]
-  hrRkdRequests        HrRkdRequest[]
-  hrTargets            HrCommissionTarget[]
-  hrPayslips           HrPayslip[]
-  hrDocuments          HrDocument[]
-  hrBankRequests       HrBankChangeRequest[]
-  hrFeatureAccess      HrFeatureAccess[]
-  hrAccessRequests     HrAccessRequest[]
-  hrNotifications      HrNotification[]
+  hrProfile          HrProfile?
+  hrSalary           HrSalaryStructure?
+  hrLocation         HrLiveLocation?
+  hrAttendance       HrAttendance[]
+  hrShiftAssignments HrShiftAssignment[]
+  hrShiftRequests    HrShiftRequest[]
+  hrCorrections      HrAttendanceCorrection[]
+  hrOvertime         HrOvertime[]
+  hrLeaveBalances    HrLeaveBalance[]
+  hrLeaveRequests    HrLeaveRequest[]
+  hrRemoteWork       HrRemoteWorkRequest[]
+  hrTasks            HrTask[]
+  hrExpenses         HrExpense[]
+  hrAdvances         HrAdvance[]
+  hrRkdRequests      HrRkdRequest[]
+  hrTargets          HrCommissionTarget[]
+  hrPayslips         HrPayslip[]
+  hrDocuments        HrDocument[]
+  hrBankRequests     HrBankChangeRequest[]
+  hrFeatureAccess    HrFeatureAccess[]
+  hrAccessRequests   HrAccessRequest[]
+  hrNotifications    HrNotification[]
 
   @@index([branchId], map: "idx_crm_employee_branch")
   @@index([source, status], map: "idx_crm_employee_source_status")
@@ -377,19 +377,19 @@ model CrmProduct {
   is_woocommerce       Boolean         @default(false)
   is_gift              Boolean         @default(false)
   allow_backorders     Boolean         @default(false)
-  website_visible    Boolean         @default(true)
-  app_visible        Boolean         @default(true)
-  is_featured        Boolean         @default(false)
-  is_best_seller     Boolean         @default(false)
-  is_new_arrival     Boolean         @default(false)
-  hsn_code           String?
-  department_id      Int?
-  tax_group_id       Int?
-  seo_title          String?
-  seo_description    String?
-  tags               Json            @default("[]")
-  images             ProductImage[]
-  reviews            ProductReview[]
+  website_visible      Boolean         @default(true)
+  app_visible          Boolean         @default(true)
+  is_featured          Boolean         @default(false)
+  is_best_seller       Boolean         @default(false)
+  is_new_arrival       Boolean         @default(false)
+  hsn_code             String?
+  department_id        Int?
+  tax_group_id         Int?
+  seo_title            String?
+  seo_description      String?
+  tags                 Json            @default("[]")
+  images               ProductImage[]
+  reviews              ProductReview[]
 
   @@index([active, status])
   @@index([category_id])
@@ -535,6 +535,7 @@ model CrmUser {
   sessions        CrmSession[]
   branch          CrmBranch?        @relation(fields: [branchId], references: [id])
   role            CrmRole           @relation(fields: [roleId], references: [id])
+  hrDevices       HrDevice[]
   employee        CrmEmployee?
 }
 
@@ -930,6 +931,7 @@ model HrProfile {
   work_mode         String      @default("OFFICE")
   punch_radius_m    Int?
   avatar_file_id    String?
+  permanent_address String?
   bio               String?
   emergency_name    String?
   emergency_phone   String?
@@ -1305,30 +1307,30 @@ model HrDeductionPolicy {
 }
 
 model HrPayslip {
-  id           Int                  @id @default(autoincrement())
-  employee_id  Int
-  month        Int
-  year         Int
+  id          Int                  @id @default(autoincrement())
+  employee_id Int
+  month       Int
+  year        Int
   /// APPROVED or PAID. An open month has no row: it is worked out from the attendance each time.
-  status       String               @default("APPROVED")
-  gross        Float                @default(0)
-  deductions   Float                @default(0)
-  net          Float                @default(0)
-  commission   Float                @default(0)
-  take_home    Float                @default(0)
+  status      String               @default("APPROVED")
+  gross       Float                @default(0)
+  deductions  Float                @default(0)
+  net         Float                @default(0)
+  commission  Float                @default(0)
+  take_home   Float                @default(0)
   /// The whole calculation, so that a slip never changes after it is approved.
-  detail       Json                 @default("{}")
-  approved_by  String?
-  approved_at  DateTime?
-  paid_by      String?
-  paid_at      DateTime?
-  payment_ref  String?
-  createdAt    DateTime             @default(now())
-  updatedAt    DateTime             @default(now()) @updatedAt
-  employee     CrmEmployee          @relation(fields: [employee_id], references: [id], onDelete: Restrict)
-  expenses     HrExpense[]
-  rkdRequests  HrRkdRequest[]
-  repayments   HrAdvanceRepayment[]
+  detail      Json                 @default("{}")
+  approved_by String?
+  approved_at DateTime?
+  paid_by     String?
+  paid_at     DateTime?
+  payment_ref String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @default(now()) @updatedAt
+  employee    CrmEmployee          @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  expenses    HrExpense[]
+  rkdRequests HrRkdRequest[]
+  repayments  HrAdvanceRepayment[]
 
   @@unique([employee_id, year, month])
   @@index([year, month, status])
@@ -1489,6 +1491,9 @@ model HrCampaign {
   status          String           @default("DRAFT")
   scheduled_at    DateTime?
   sent_at         DateTime?
+  image_file_id   String?
+  /// Set for greetings, so that a birthday is wished once a year.
+  dedupe_key      String?          @unique
   recipient_count Int              @default(0)
   created_by      String?
   createdAt       DateTime         @default(now())
@@ -1496,6 +1501,18 @@ model HrCampaign {
   notifications   HrNotification[]
 
   @@index([status, scheduled_at])
+}
+
+/// A phone that gets push messages. The token belongs to the last person who signed in on it.
+model HrDevice {
+  id        Int      @id @default(autoincrement())
+  token     String   @unique
+  user_id   Int
+  platform  String   @default("android")
+  updatedAt DateTime @default(now()) @updatedAt
+  user      CrmUser  @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([user_id])
 }
 
 model HrNotification {
@@ -1508,6 +1525,8 @@ model HrNotification {
   target_type String?
   target_id   Int?
   read_at     DateTime?
+  /// When it was handed to the push service. Empty while it waits.
+  pushed_at   DateTime?
   createdAt   DateTime    @default(now())
   employee    CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
   campaign    HrCampaign? @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
@@ -1530,22 +1549,22 @@ model HrSurvey {
 }
 
 model HrSurveySubmission {
-  id              Int      @id @default(autoincrement())
-  survey_id       Int
-  code            String   @unique
-  organization    String
-  contact_name    String
-  mobile          String
-  email           String
-  city            String
-  answers         Json     @default("{}")
-  status          String   @default("PENDING")
-  internal_notes  String?
-  history         Json     @default("[]")
-  submission_key  String?  @unique
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @default(now()) @updatedAt
-  survey          HrSurvey @relation(fields: [survey_id], references: [id], onDelete: Restrict)
+  id             Int      @id @default(autoincrement())
+  survey_id      Int
+  code           String   @unique
+  organization   String
+  contact_name   String
+  mobile         String
+  email          String
+  city           String
+  answers        Json     @default("{}")
+  status         String   @default("PENDING")
+  internal_notes String?
+  history        Json     @default("[]")
+  submission_key String?  @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @default(now()) @updatedAt
+  survey         HrSurvey @relation(fields: [survey_id], references: [id], onDelete: Restrict)
 
   @@index([survey_id, createdAt])
   @@index([status])

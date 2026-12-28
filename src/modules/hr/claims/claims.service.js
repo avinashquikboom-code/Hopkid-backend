@@ -105,6 +105,14 @@ async function addRkd(employee, body) {
   }
 }
 
+/** HR may move RKD to the salary of another month when it approves. */
+async function approveRkd(tx, row, body) {
+  if (!body?.salary_month && !body?.salary_year) return;
+  const { year, month } = readMonth({ year: body.salary_year, month: body.salary_month });
+  if (await tx.hrPayslip.findUnique({ where: { employee_id_year_month: { employee_id: row.employee_id, year, month } }, select: { id: true } })) throw conflict('The salary of this month is already approved. Choose the next month.');
+  await tx.hrRkdRequest.update({ where: { id: row.id }, data: { salary_year: year, salary_month: month } });
+}
+
 /** The wallet is worked out from the claims and advances. There is no balance that could drift. */
 async function walletOf(employee) {
   const mine = { employee_id: employee.id };
@@ -122,4 +130,4 @@ async function walletOf(employee) {
   return { advance: { ...room, owed, next_instalment: money(advances.reduce((total, a) => total + Math.min(a.monthly_emi, a.amount - a.paid_amount), 0)) }, claims: { pending: pendingClaims, approved: approvedClaims, paid: paidClaims }, rkd: { pending: pendingRkd, approved: approvedRkd } };
 }
 
-module.exports = { CATEGORIES, addExpense, advanceRoom, askAdvance, approveAdvance, repayAdvance, addRkd, walletOf };
+module.exports = { CATEGORIES, addExpense, advanceRoom, askAdvance, approveAdvance, repayAdvance, addRkd, approveRkd, walletOf };

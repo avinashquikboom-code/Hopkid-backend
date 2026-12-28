@@ -14,7 +14,7 @@ const period = ({ from, to }) => (from || to ? { day: { ...(from ? { gte: dayFie
 const LISTS = [
   { path: 'expenses', model: 'hrExpense', name: 'Expense claim', type: 'expense', include: PAYSLIP, where: (query) => ({ ...period(query), ...(query.category ? { category: String(query.category).toUpperCase() } : {}) }) },
   { path: 'advances', model: 'hrAdvance', name: 'Salary advance', type: 'advance', include: { repayments: { orderBy: { id: 'desc' } } }, where: () => ({}), onApprove: claims.approveAdvance },
-  { path: 'rkd', model: 'hrRkdRequest', name: 'RKD commission', type: 'rkd', include: PAYSLIP, where: ({ month, year }) => ({ ...(month ? { salary_month: Number(month) || 0 } : {}), ...(year ? { salary_year: Number(year) || 0 } : {}) }) },
+  { path: 'rkd', model: 'hrRkdRequest', name: 'RKD commission', type: 'rkd', include: PAYSLIP, where: ({ month, year }) => ({ ...(month ? { salary_month: Number(month) || 0 } : {}), ...(year ? { salary_year: Number(year) || 0 } : {}) }), onApprove: claims.approveRkd },
 ];
 
 for (const { path, model, name, type, include, where, onApprove } of LISTS) {

@@ -58,6 +58,21 @@ async function apply(employee, body) {
   });
 }
 
+/** HR enters leave for somebody, for example after a phone call. It is approved at once. */
+async function enter(user, body) {
+  const employee = await findStaff(user, body?.employee_id);
+  if (employee.userId === user.id) throw badRequest('Ask for your own leave in the app.');
+  const row = await apply(employee, body);
+  await crmTransaction(async (tx) => {
+    await onApprove(tx, row);
+    await tx.hrLeaveRequest.update({ where: { id: row.id }, data: { status: 'APPROVED', reviewed_by_id: user.id, reviewed_by_name: user.name, reviewed_at: new Date() } });
+  }).catch(async (err) => {
+    await crm.hrLeaveRequest.delete({ where: { id: row.id } });
+    throw err;
+  });
+  return { employee, item: { ...row, status: 'APPROVED' } };
+}
+
 async function assertEnough(tx, employeeId, type, byYear) {
   if (type === 'UNPAID') return;
   for (const [year, days] of Object.entries(byYear)) {
@@ -160,4 +175,4 @@ async function saveHoliday(id, body) {
 }
 const deleteHoliday = (id) => orMissing(crm.hrHoliday.delete({ where: { id: idOf(id) } }), 'Holiday');
 
-module.exports = { TYPES, balancesOf, apply, onApprove, cancelMine, cancelByHr, listBalances, saveBalances, calendar, listHolidays, saveHoliday, deleteHoliday, workingDays };
+module.exports = { TYPES, balancesOf, apply, enter, onApprove, cancelMine, cancelByHr, listBalances, saveBalances, calendar, listHolidays, saveHoliday, deleteHoliday, workingDays };

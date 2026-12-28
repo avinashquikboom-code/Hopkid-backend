@@ -27,7 +27,7 @@ async function shiftFor(tx, employeeId, day, settings) {
 function fenceOf(employee, settings) {
   const [lat, lng] = [Number(employee.branch?.latitude), Number(employee.branch?.longitude)];
   if (!employee.branch?.latitude || !employee.branch?.longitude || !Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return null;
-  return { lat, lng, name: employee.branch.name, radius: employee.hrProfile?.punch_radius_m || settings.attendance.punch_radius_m };
+  return { lat, lng, name: employee.branch.name, radius: employee.hrProfile?.punch_radius_m || settings.attendance.store_radius?.[employee.branchId] || settings.attendance.punch_radius_m };
 }
 
 const remoteOn = (tx, employeeId, day) => tx.hrRemoteWorkRequest.findFirst({ where: { employee_id: employeeId, status: 'APPROVED', from_day: { lte: day }, to_day: { gte: day } }, select: { id: true } });
@@ -252,12 +252,15 @@ async function daily(user, query) {
     }).days.filter((d) => d.day === day);
     return { employee: toPerson(person), status: result.status, leave_type: result.leave_type || null, shift: { name: shift.name, start_time: shift.start_time, end_time: shift.end_time }, overtime: record?.overtime || null, attendance: presentAttendance(record) };
   });
-  const is = { present: (r) => ['PRESENT', 'HALF_DAY', 'HOLIDAY_WORKED', 'WEEKLY_OFF_WORKED', 'HALF_DAY_LEAVE'].includes(r.status) && r.attendance, late: (r) => r.attendance?.is_late, leave: (r) => /LEAVE/.test(r.status), absent: (r) => ['ABSENT', 'UPCOMING'].includes(r.status), working: (r) => r.attendance?.check_in && !r.attendance.check_out, off: (r) => ['HOLIDAY', 'WEEKLY_OFF'].includes(r.status), remote: (r) => r.attendance?.is_remote };
+  const breakOf = (r) => (r.attendance && !r.attendance.check_out ? r.attendance.breaks.find((b) => !b.end_at) : null);
+  const is = { present: (r) => ['PRESENT', 'HALF_DAY', 'HOLIDAY_WORKED', 'WEEKLY_OFF_WORKED', 'HALF_DAY_LEAVE'].includes(r.status) && r.attendance, late: (r) => r.attendance?.is_late, leave: (r) => /LEAVE/.test(r.status), absent: (r) => ['ABSENT', 'UPCOMING'].includes(r.status), working: (r) => r.attendance?.check_in && !r.attendance.check_out, off: (r) => ['HOLIDAY', 'WEEKLY_OFF'].includes(r.status), remote: (r) => r.attendance?.is_remote, on_break: (r) => Boolean(breakOf(r)) };
+  const breaks = Object.fromEntries(BREAK_TYPES.map((type) => [type, all.filter((r) => breakOf(r)?.type === type).length]));
   const counts = { total: all.length, ...Object.fromEntries(Object.entries(is).map(([key, test]) => [key, all.filter(test).length])) };
   const wanted = is[String(query.status || '').toLowerCase()];
   const rows = wanted ? all.filter(wanted) : all;
   const paging = parsePage(query);
-  return { day, holiday: holiday?.name || null, counts, items: rows.slice(paging.skip, paging.skip + paging.take), ...pageMeta(paging, rows.length) };
+  const stores = [...Map.groupBy(all, (r) => r.employee.branch_name || 'No store')].map(([name, group]) => ({ name, total: group.length, ...Object.fromEntries(['present', 'absent', 'late', 'leave', 'on_break'].map((key) => [key, group.filter(is[key]).length])) }));
+  return { day, holiday: holiday?.name || null, counts, breaks, stores, items: rows.slice(paging.skip, paging.skip + paging.take), ...pageMeta(paging, rows.length) };
 }
 
 /**

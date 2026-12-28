@@ -2,10 +2,14 @@
 const { logger } = require('../../common/logging');
 const attendance = require('./attendance/attendance.service');
 const campaigns = require('./engagement/campaigns');
+const { sendGreetings } = require('./engagement/greetings');
+const { pushWaiting } = require('./shared/push');
 
 const EVERY_MS = 60_000;
 const JOBS = [
   { name: 'campaigns', every: 1, run: campaigns.sendDue },
+  { name: 'push messages', every: 1, run: pushWaiting },
+  { name: 'greetings', every: 30, run: () => sendGreetings() },
   { name: 'forgotten punches', every: 15, run: attendance.closeForgotten },
   { name: 'old ways', every: 24 * 60, run: attendance.forgetOldWays },
 ];

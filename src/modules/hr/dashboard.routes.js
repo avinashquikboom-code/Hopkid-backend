@@ -3,7 +3,7 @@ const express = require('express');
 const { crm } = require('../../database');
 const { handle } = require('../../common/http/respond');
 const { hasCrmPermission } = require('../crm/middleware/crmAuth');
-const { ACTIVE, PERSON, staffWhere, toPerson, can, audit } = require('./shared/access');
+const { ACTIVE, PERSON, staffWhere, toPerson, withPerson, can, audit } = require('./shared/access');
 const { dayOf, addDays, monthRange } = require('./shared/day');
 const { getSettings, saveSettings } = require('./shared/settings');
 const attendance = require('./attendance/attendance.service');
@@ -54,7 +54,7 @@ router.get('/dashboard', handle(async (req, res) => {
   const sees = (area) => hasCrmPermission(user, `hr_${area}`, 'canView');
   const today = dayOf(Date.now());
   const period = monthRange(Number(today.slice(0, 4)), Number(today.slice(5, 7)));
-  const [day, counts, days, tasks, sales, holidays, newcomers, anniversaries] = await Promise.all([
+  const [day, counts, days, tasks, sales, holidays, newcomers, anniversaries, away] = await Promise.all([
     sees('attendance') ? attendance.daily(user, { branch_id: query.branch_id, limit: 100 }) : null,
     waiting(user),
     sees('attendance') ? trend(user, { branch_id: query.branch_id }, 14) : [],
@@ -63,10 +63,13 @@ router.get('/dashboard', handle(async (req, res) => {
     crm.hrHoliday.findMany({ where: { day: { gte: today } }, orderBy: { day: 'asc' }, take: 5 }),
     sees('staff') ? crm.crmEmployee.count({ where: { AND: [staffWhere(user, { branch_id: query.branch_id }), { status: ACTIVE }, { joiningDate: { gte: new Date(period.from) } }] } }) : null,
     sees('staff') ? celebrations(user, { branch_id: query.branch_id }) : [],
+    sees('leave')
+      ? crm.hrLeaveRequest.findMany({ where: { status: 'APPROVED', to_day: { gte: today }, from_day: { lte: addDays(today, 14) }, employee: staffWhere(user, { branch_id: query.branch_id }) }, select: { id: true, type: true, from_day: true, to_day: true, days: true, employee: { select: PERSON } }, orderBy: { from_day: 'asc' }, take: 10 }).then((rows) => rows.map(withPerson))
+      : [],
   ]);
   return res.json({
     item: {
-      day: today, holiday: day?.holiday ?? null, attendance: day?.counts ?? null, recent: day ? day.items.filter((r) => r.attendance?.check_in).sort((a, b) => b.attendance.check_in - a.attendance.check_in).slice(0, 8) : [],
+      day: today, holiday: day?.holiday ?? null, attendance: day?.counts ?? null, breaks: day?.breaks ?? null, stores: day?.stores ?? [], away, recent: day ? day.items.filter((r) => r.attendance?.check_in).sort((a, b) => b.attendance.check_in - a.attendance.check_in).slice(0, 8) : [],
       waiting: counts, trend: days, tasks: Object.fromEntries(tasks.map((t) => [t.status, t._count._all])), commission: sales ? { ...sales.totals, from: period.from, to: today, top: sales.items } : null, holidays, newcomers, anniversaries,
     },
   });

@@ -1,8 +1,12 @@
 /** Messages to employees (their app) and to HR (the bell of the panel). */
 const { crm } = require('../../../database');
+const { pushSoon } = require('./push');
 
-const notifyEmployee = (tx, employeeId, { title, body, category = 'GENERAL', type = null, id = null }) =>
-  tx.hrNotification.create({ data: { employee_id: employeeId, category, title, body, target_type: type, target_id: id } });
+const notifyEmployee = async (tx, employeeId, { title, body, category = 'GENERAL', type = null, id = null }) => {
+  const row = await tx.hrNotification.create({ data: { employee_id: employeeId, category, title, body, target_type: type, target_id: id } });
+  pushSoon();
+  return row;
+};
 
 /** Reaches every active user who may see an area of HR for the branch of the employee. */
 async function notifyHr(area, { title, message, branchId }) {

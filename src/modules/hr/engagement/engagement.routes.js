@@ -6,7 +6,10 @@ const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { notFound } = require('../../../common/http/errors');
 const { can, audit, branchOf, readBranch } = require('../shared/access');
 const { dayField } = require('../shared/day');
+const { readUpload, storeFile } = require('../shared/files.service');
+const { testPush } = require('../shared/push');
 const campaigns = require('./campaigns');
+const { upcomingBirthdays, wishNow } = require('./greetings');
 const surveys = require('./surveys');
 
 const router = express.Router();
@@ -64,6 +67,15 @@ router.post('/campaigns', can('engagement', 'canCreate'), handle(async (req, res
   await audit(req, item.status === 'SENT' ? 'SEND' : 'CREATE', 'HrCampaign', item.id, `${item.status === 'SENT' ? `Sent to ${item.recipient_count} people` : 'Wrote'}: ${item.title}`);
   return res.status(201).json({ item });
 }));
+router.post('/campaigns/images', can('engagement', 'canCreate'), readUpload, handle(async (req, res) => res.status(201).json({ item: await storeFile({ file: req.file, userId: req.crmUser.id, imagesOnly: true }) })));
+router.get('/campaigns/birthdays', can('engagement'), handle(async (req, res) => res.json({ items: await upcomingBirthdays(req.crmUser) })));
+router.post('/campaigns/birthdays', can('engagement', 'canCreate'), handle(async (req, res) => {
+  const result = await wishNow(req.crmUser, parseFields(req.body, { title: f.string({ max: 150 }), message: f.string({ max: 1000 }) }));
+  await audit(req, 'SEND', 'HrCampaign', null, `Sent ${result.sent} birthday wishes`);
+  return res.json(result);
+}));
+router.post('/campaigns/test-push', can('engagement', 'canCreate'), handle(async (req, res) => res.json(await testPush(req.crmUser))));
+router.get('/campaigns/:id/recipients', can('engagement'), handle(async (req, res) => res.json(await campaigns.recipients(req.crmUser, req.params.id, req.query))));
 router.put('/campaigns/:id', can('engagement', 'canEdit'), handle(async (req, res) => {
   const item = await campaigns.update(req.crmUser, req.params.id, req.body);
   await audit(req, 'UPDATE', 'HrCampaign', item.id, `Changed ${item.title}`);

@@ -7,13 +7,25 @@ const { parsePage, pageMeta } = require('../../../common/http/pagination');
 const { encrypt, decrypt } = require('../../../common/security/secretBox');
 const { SUPER_ADMIN } = require('../../crm/middleware/crmAuth');
 const employees = require('../../crm/employees/employees.service');
-const { ACTIVE, nameOf, staffWhere, findStaff, readBranch, toPerson, branchOf } = require('../shared/access');
+const { ACTIVE, PERSON, STAFF, nameOf, staffWhere, findStaff, readBranch, toPerson, branchOf } = require('../shared/access');
 const { dayField, dayOf } = require('../shared/day');
+const { notifyHr } = require('../shared/notify');
 const { grossOf } = require('../payroll/payroll.calc');
 
 const FEATURES = ['attendance', 'leave', 'shifts', 'tasks', 'overtime', 'remote_work', 'payroll', 'wallet', 'expenses', 'commission', 'rkd', 'documents'];
 const WORK_MODES = ['OFFICE', 'REMOTE', 'HYBRID'];
 const SORTS = { name: 'firstName', code: 'employeeCode', designation: 'designation', department: 'department', joining: 'joiningDate', created: 'createdAt' };
+
+/** Everybody's access at once, for the rights page. */
+async function listFeatures(user, query) {
+  const where = { AND: [staffWhere(user, query), { status: ACTIVE }] };
+  const paging = parsePage(query);
+  const [rows, total] = await Promise.all([
+    crm.crmEmployee.findMany({ where, select: { ...PERSON, hrFeatureAccess: true }, orderBy: [{ firstName: 'asc' }, { id: 'asc' }], skip: paging.skip, take: paging.take }),
+    crm.crmEmployee.count({ where }),
+  ]);
+  return { items: rows.map(({ hrFeatureAccess, ...person }) => ({ employee: toPerson(person), features: featuresOf(hrFeatureAccess) })), features: FEATURES, ...pageMeta(paging, total) };
+}
 
 /** Account numbers and the like. HR sees them in full, everybody else only the last digits. */
 const PRIVATE_FIELDS = {
@@ -24,6 +36,7 @@ const PRIVATE_FIELDS = {
   account_type: f.oneOf(['Savings', 'Current'], { nullable: true }),
   bank_branch: f.string({ max: 100, nullable: true }),
   pan: f.string({ max: 10, nullable: true, pattern: /^[A-Za-z]{5}\d{4}[A-Za-z]$/, message: 'The PAN looks like ABCDE1234F.' }),
+  aadhaar: f.string({ max: 14, nullable: true, pattern: /^\d{4}[ -]?\d{4}[ -]?\d{4}$/, message: 'The Aadhaar number has 12 digits.' }),
   pf_number: f.string({ max: 40, nullable: true }),
   esic_number: f.string({ max: 40, nullable: true }),
 };
@@ -38,13 +51,14 @@ const readBox = (box) => {
   }
 };
 const last4 = (value) => (value ? `•••• ${String(value).slice(-4)}` : null);
-const maskPrivate = (values) => ({ ...values, account_number: last4(values.account_number), pan: last4(values.pan), pf_number: last4(values.pf_number), esic_number: last4(values.esic_number) });
+const maskPrivate = (values) => ({ ...values, account_number: last4(values.account_number), pan: last4(values.pan), aadhaar: last4(values.aadhaar), pf_number: last4(values.pf_number), esic_number: last4(values.esic_number) });
 const upper = (values) => ({ ...values, ...(values.ifsc ? { ifsc: values.ifsc.toUpperCase() } : {}), ...(values.pan ? { pan: values.pan.toUpperCase() } : {}) });
 
 const PROFILE_FIELDS = {
   manager_id: f.int({ min: 1, nullable: true }),
   work_mode: f.oneOf(WORK_MODES),
   punch_radius_m: f.int({ min: 10, max: 5000, nullable: true }),
+  permanent_address: f.string({ max: 500, nullable: true }),
   bio: f.string({ max: 500, nullable: true }),
   emergency_name: f.string({ max: 120, nullable: true }),
   emergency_phone: f.string({ max: 20, nullable: true, pattern: /^[0-9+\-\s()]{7,20}$/, message: 'Please enter a valid emergency number' }),
@@ -91,6 +105,7 @@ async function detail(user, id, { withPay }) {
     ...present(employee),
     manager: toPerson(manager),
     punch_radius_m: profile?.punch_radius_m ?? null,
+    permanent_address: profile?.permanent_address || '',
     bio: profile?.bio || '',
     emergency_name: profile?.emergency_name || '',
     emergency_phone: profile?.emergency_phone || '',
@@ -215,6 +230,16 @@ async function changeAccountStatus(user, id, body) {
   return { employee, active };
 }
 
+/** Tells HR that somebody cannot sign in, at most once in six hours. */
+async function askForPassword(identifier) {
+  const same = { equals: identifier, mode: 'insensitive' };
+  const employee = await crm.crmEmployee.findFirst({ where: { ...STAFF, status: ACTIVE, userId: { not: null }, OR: [{ employeeCode: same }, { email: same }, { mobileNumber: identifier }, { user: { username: same } }] } });
+  if (!employee) return;
+  const title = `${nameOf(employee)} (${employee.employeeCode}) needs a new password`;
+  if (await crm.crmNotification.findFirst({ where: { title, createdAt: { gte: new Date(Date.now() - 6 * 3600000) } }, select: { id: true } })) return;
+  await notifyHr('staff', { title, message: 'Please check that it is really them, then set a new password on their page.', branchId: employee.branchId });
+}
+
 // Feature access ------------------------------------------------------------------------------
 
 /** Everything is open unless HR closed it. A period limits when a closed feature is open again. */
@@ -301,5 +326,5 @@ async function lookup(user, query) {
 
 module.exports = {
   FEATURES, BANK_FIELDS, BANK_KEYS, PROFILE_FIELDS, readBox, maskPrivate, upper, structureOf, featuresOf, present,
-  list, detail, create, update, saveProfile, createAccount, linkAccount, resetPassword, changeAccountStatus, saveFeatures, listMasters, saveMaster, deleteMaster, options, lookup,
+  askForPassword, list, detail, create, update, saveProfile, createAccount, linkAccount, resetPassword, changeAccountStatus, saveFeatures, listFeatures, listMasters, saveMaster, deleteMaster, options, lookup,
 };

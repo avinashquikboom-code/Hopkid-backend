@@ -24,6 +24,7 @@ router.post('/employees', can('staff', 'canCreate'), handle(async (req, res) => 
   await audit(req, 'CREATE', 'Employee', item.id, `Added ${item.name} (${item.employeeCode})`);
   return res.status(201).json({ item });
 }));
+router.get('/employees/features', can('staff'), handle(async (req, res) => res.json(await staff.listFeatures(req.crmUser, req.query))));
 router.get('/employees/:id', can('staff'), handle(async (req, res) => res.json({ item: await staff.detail(req.crmUser, req.params.id, { withPay: payRights(req, 'canView') }) })));
 router.put('/employees/:id', can('staff', 'canEdit'), handle(async (req, res) => {
   const item = await staff.update(req.crmUser, req.params.id, req.body);

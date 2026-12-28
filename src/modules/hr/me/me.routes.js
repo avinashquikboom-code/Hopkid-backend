@@ -95,7 +95,7 @@ router.get('/home', handle(async (req, res) => {
     attendance.todayOf(employee),
     attendance.monthOf(employee, { year, month }),
     crm.hrNotification.count({ where: { ...mine, read_at: null } }),
-    crm.hrTask.findMany({ where: { ...mine, status: { not: 'DONE' } }, orderBy: [{ due_day: { sort: 'asc', nulls: 'last' } }, { id: 'desc' }], take: 3, select: { id: true, title: true, priority: true, status: true, due_day: true } }),
+    crm.hrTask.findMany({ where: { ...mine, status: { notIn: ['DONE', 'CANCELLED'] } }, orderBy: [{ due_day: { sort: 'asc', nulls: 'last' } }, { id: 'desc' }], take: 3, select: { id: true, title: true, priority: true, status: true, due_day: true } }),
     crm.hrLeaveRequest.count({ where: { ...mine, status: 'PENDING' } }),
     crm.hrHoliday.findMany({ where: { day: { gte: today } }, orderBy: { day: 'asc' }, take: 3 }),
     enabled.has('commission') ? commission.totalsOf({ ...monthRange(year, month), employeeIds: [employee.id] }) : null,
@@ -219,6 +219,18 @@ router.get('/policies', handle(async (req, res) => res.json({ items: await crm.h
 router.get('/team', handle(async (req, res) => {
   const rows = await crm.crmEmployee.findMany({ where: { ...STAFF, status: ACTIVE, branchId: req.employee.branchId ?? -1 }, select: { ...PERSON, hrProfile: { select: { avatar_file_id: true } } }, orderBy: { firstName: 'asc' }, take: 200 });
   return res.json({ items: rows.map((row) => toPerson(row)) });
+}));
+
+/** The phone this person is signed in on. It moves along when somebody else signs in there. */
+router.post('/devices', changes, handle(async (req, res) => {
+  const { token, platform } = parseFields(req.body, { token: f.string({ required: true, max: 500 }), platform: f.oneOf(['android', 'ios', 'web'], { default: 'android' }) });
+  await crm.hrDevice.upsert({ where: { token }, create: { token, platform, user_id: req.crmUser.id }, update: { platform, user_id: req.crmUser.id } });
+  return res.json({ success: true });
+}));
+router.post('/devices/remove', changes, handle(async (req, res) => {
+  const { token } = parseFields(req.body, { token: f.string({ required: true, max: 500 }) });
+  await crm.hrDevice.deleteMany({ where: { token, user_id: req.crmUser.id } });
+  return res.json({ success: true });
 }));
 
 router.get('/notifications', handle(async (req, res) => {

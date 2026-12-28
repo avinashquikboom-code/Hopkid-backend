@@ -612,3 +612,13 @@ GET /crm/hr/tasks/:id
 PUT /crm/hr/tasks/:id
 POST /crm/hr/tasks/:id/updates
 GET /crm/hr/waiting
+POST /crm/hr/public/password-help
+POST /crm/hr/leave
+GET /crm/hr/employees/features
+POST /crm/hr/campaigns/images
+GET /crm/hr/campaigns/birthdays
+POST /crm/hr/campaigns/birthdays
+POST /crm/hr/campaigns/test-push
+GET /crm/hr/campaigns/:id/recipients
+POST /crm/hr/me/devices
+POST /crm/hr/me/devices/remove

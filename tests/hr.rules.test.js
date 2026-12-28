@@ -51,6 +51,15 @@ test('a worked weekly off pays one extra day', () => {
   assert.equal(slip.net, 31000);
 });
 
+test('HR decides how an extra day is paid', () => {
+  const { totals } = month(2026, 12, { '2026-12-06': {} });
+  const extra = (rules) => calculatePayslip({ structure: { basic: 30000 }, attendance: totals, rules }).extra_days.amount;
+  assert.equal(extra({ extra_day_value: 1.5 }), 1500);
+  assert.equal(extra({ extra_day_method: 'FIXED', extra_day_value: 700 }), 700);
+  assert.equal(extra({ extra_day_min_present: 28 }), 0);
+  assert.equal(extra({ extra_day_pay: false }), 0);
+});
+
 test('paid leave stops at the monthly limit', () => {
   const off = Object.fromEntries(eachDay('2026-12-07', '2026-12-12').map((day) => [day, false]));
   const { totals } = month(2026, 12, off, { leaves: [{ status: 'APPROVED', type: 'EARNED', from_day: '2026-12-07', to_day: '2026-12-12' }], paidLeaveCap: 4 });

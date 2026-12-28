@@ -15,6 +15,12 @@ router.get('/leave', can('leave'), handle(async (req, res) => {
   const where = { ...(type ? { type: String(type).toUpperCase() } : {}), ...(from ? { to_day: { gte: dayField().convert(from) } } : {}), ...(to ? { from_day: { lte: dayField().convert(to) } } : {}) };
   return res.json(await listRequests({ model: 'hrLeaveRequest', user: req.crmUser, query: req.query, where }));
 }));
+router.post('/leave', can('leave', 'canCreate'), handle(async (req, res) => {
+  const { employee, item } = await leave.enter(req.crmUser, req.body);
+  await notifyEmployee(crm, employee.id, { title: 'Leave entered', body: `HR entered ${item.days} days of leave from ${item.from_day}.`, category: 'LEAVE', type: 'leave', id: item.id });
+  await audit(req, 'CREATE', 'HrLeaveRequest', item.id, `Entered ${item.days} days of ${item.type.toLowerCase()} leave for ${employee.firstName} ${employee.lastName}`);
+  return res.status(201).json({ item });
+}));
 router.post('/leave/:id/review', can('leave', 'canEdit'), handle(async (req, res) => {
   const row = await review({ model: 'hrLeaveRequest', id: req.params.id, user: req.crmUser, body: req.body, name: 'Leave request', onApprove: leave.onApprove });
   await notifyEmployee(crm, row.employee_id, { ...decided(row, 'Leave'), category: 'LEAVE', type: 'leave', id: row.id });

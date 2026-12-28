@@ -5,6 +5,8 @@ const { forbidden } = require('../../common/http/errors');
 const { rateLimit } = require('../../common/middleware/rateLimit');
 const { SUPER_ADMIN, authenticateCrm } = require('../crm/middleware/crmAuth');
 const { readFile, sendFile } = require('./shared/files.service');
+const { f, parseFields } = require('../../common/validators/fields');
+const { askForPassword } = require('./staff/staff.service');
 const surveys = require('./engagement/surveys');
 
 const router = express.Router();
@@ -12,6 +14,16 @@ const router = express.Router();
 // The only pages here without a sign-in: the partner form behind its link.
 router.get('/public/surveys/:token', rateLimit({ max: 60 }), handle(async (req, res) => res.json({ item: await surveys.publicForm(req.params.token) })));
 router.post('/public/surveys/:token', rateLimit({ max: 10 }), handle(async (req, res) => res.status(201).json({ item: await surveys.submit(req.params.token, req.body) })));
+
+/**
+ * Somebody forgot the password. HR gets a message and sets a new one. The answer never says whether
+ * the account exists, and a password can never be changed without a sign-in.
+ */
+router.post('/public/password-help', rateLimit({ max: 5 }), handle(async (req, res) => {
+  const { identifier } = parseFields(req.body, { identifier: f.string({ required: true, max: 120, message: 'Enter your employee code, phone number or email.' }) });
+  await askForPassword(identifier);
+  return res.json({ success: true });
+}));
 
 router.use(authenticateCrm);
 router.get('/files/:id', handle(async (req, res) => sendFile(res, await readFile(req.params.id, req.crmUser))));

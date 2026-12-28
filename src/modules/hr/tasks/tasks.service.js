@@ -8,20 +8,21 @@ const { dayField, dayOf } = require('../shared/day');
 const { assertOwnFile } = require('../shared/files.service');
 const { notifyEmployee } = require('../shared/notify');
 
-const STATUSES = ['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE'];
+const STATUSES = ['TODO', 'IN_PROGRESS', 'IN_REVIEW', 'DONE', 'CANCELLED'];
+const CLOSED = ['DONE', 'CANCELLED'];
 const PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
 const FIELDS = {
   title: f.string({ required: true, max: 200 }), description: f.string({ max: 3000, nullable: true }), project: f.string({ max: 120, nullable: true }), employee_id: f.int({ required: true, min: 1, message: 'Choose who does the task.' }),
   priority: f.oneOf(PRIORITIES), due_day: dayField({ nullable: true }), requires_photo: f.bool(),
 };
 const WITH_ALL = { employee: { select: PERSON }, updates: { orderBy: { id: 'desc' }, take: 100 } };
-const present = (row) => ({ ...withPerson(row), is_overdue: row.status !== 'DONE' && Boolean(row.due_day) && row.due_day < dayOf(Date.now()) });
+const present = (row) => ({ ...withPerson(row), is_overdue: !CLOSED.includes(row.status) && Boolean(row.due_day) && row.due_day < dayOf(Date.now()) });
 
 function whereOf({ status, priority, search, due, project }) {
   const today = dayOf(Date.now());
   return {
     ...(STATUSES.includes(String(status).toUpperCase()) ? { status: String(status).toUpperCase() } : {}), ...(PRIORITIES.includes(String(priority).toUpperCase()) ? { priority: String(priority).toUpperCase() } : {}),
-    ...(project ? { project: String(project) } : {}), ...(due === 'overdue' ? { due_day: { lt: today }, NOT: { status: 'DONE' } } : due === 'today' ? { due_day: today } : {}), ...(search ? searchIn(String(search).slice(0, 100), 'title', 'project') : {}),
+    ...(project ? { project: String(project) } : {}), ...(due === 'overdue' ? { due_day: { lt: today }, status: { notIn: CLOSED } } : due === 'today' ? { due_day: today } : {}), ...(search ? searchIn(String(search).slice(0, 100), 'title', 'project') : {}),
   };
 }
 async function list(scope, query, { own = false } = {}) {
@@ -72,7 +73,8 @@ async function addUpdate(actor, where, body, { employee } = {}) {
     const row = await find(where, tx);
     const status = input.status && input.status !== row.status ? input.status : null;
     const photo = input.photo_file_id && employee ? await assertOwnFile(input.photo_file_id, employee.id, tx) : null;
-    if (employee && row.status === 'DONE' && status) throw conflict('This task is already done.');
+    if (employee && CLOSED.includes(row.status) && status) throw conflict('This task is already closed.');
+    if (employee && status === 'CANCELLED') throw badRequest('Only HR can cancel a task.');
     if (status === 'DONE' && row.requires_photo && !row.photo_file_id && !photo) throw badRequest('Add a photo before you finish this task.', { code: 'PHOTO_NEEDED' });
     await tx.hrTask.update({ where: { id: row.id }, data: { ...(status ? { status, completed_at: status === 'DONE' ? new Date() : null } : {}), ...(photo ? { photo_file_id: photo } : {}) } });
     await tx.hrTaskUpdate.create({ data: { task_id: row.id, actor_id: actor.id, actor_name: actor.name, old_status: status ? row.status : null, new_status: status, comment: input.comment ?? null } });

@@ -3,11 +3,12 @@ const { crm, crmTransaction } = require('../../../database');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
-const { ACTIVE, STAFF, staffWhere, branchOf } = require('../shared/access');
+const { pushSoon } = require('../shared/push');
+const { ACTIVE, STAFF, PERSON, staffWhere, branchOf, withPerson } = require('../shared/access');
 
 const TYPES = ['ANNOUNCEMENT', 'EVENT', 'REMINDER', 'CELEBRATION', 'POLICY'];
 const AUDIENCES = ['ALL', 'BRANCH', 'DEPARTMENT', 'EMPLOYEES'];
-const FIELDS = { title: f.string({ required: true, max: 150 }), message: f.string({ required: true, max: 2000 }), type: f.oneOf(TYPES), audience: f.object(), scheduled_at: f.date({ nullable: true }) };
+const FIELDS = { title: f.string({ required: true, max: 150 }), message: f.string({ required: true, max: 2000 }), type: f.oneOf(TYPES), audience: f.object(), scheduled_at: f.date({ nullable: true }), image_file_id: f.string({ max: 40, nullable: true }) };
 
 /** The audience is kept as it was chosen, so that a campaign for a store also reaches who joins until then. */
 function readAudience(user, audience = {}) {
@@ -25,7 +26,7 @@ const whereOf = ({ type, ids = [], names = [], own_branch: own }) => ({
 
 /** Sends a campaign exactly once, also when two servers look at the same time. */
 async function send(id, from = ['DRAFT', 'SCHEDULED']) {
-  return crmTransaction(async (tx) => {
+  const sent = await crmTransaction(async (tx) => {
     const { count } = await tx.hrCampaign.updateMany({ where: { id, status: { in: from } }, data: { status: 'SENT', sent_at: new Date() } });
     if (!count) throw conflict('This campaign was already sent.');
     const row = await tx.hrCampaign.findUnique({ where: { id } });
@@ -33,6 +34,8 @@ async function send(id, from = ['DRAFT', 'SCHEDULED']) {
     if (people.length) await tx.hrNotification.createMany({ data: people.map((p) => ({ employee_id: p.id, campaign_id: id, category: 'CAMPAIGN', title: row.title, body: row.message, target_type: 'campaign', target_id: id })) });
     return tx.hrCampaign.update({ where: { id }, data: { recipient_count: people.length } });
   });
+  pushSoon();
+  return sent;
 }
 async function sendDue() {
   const due = await crm.hrCampaign.findMany({ where: { status: 'SCHEDULED', scheduled_at: { lte: new Date() } }, select: { id: true }, take: 20 });
@@ -83,6 +86,13 @@ async function remove(user, id) {
   const row = await find(user, id);
   return crm.hrCampaign.delete({ where: { id: row.id } });
 }
+/** Who got a campaign, and who opened it. */
+async function recipients(user, id, query) {
+  const row = await find(user, id);
+  const where = { campaign_id: row.id, employee: staffWhere(user, query), ...(query.read === 'yes' ? { read_at: { not: null } } : query.read === 'no' ? { read_at: null } : {}) };
+  const { rows, meta } = await findPage(crm.hrNotification, query, { where, select: { id: true, read_at: true, pushed_at: true, employee: { select: PERSON } }, orderBy: { id: 'asc' }, defaultLimit: 20, maxLimit: 100 });
+  return { items: rows.map(withPerson), ...meta };
+}
 const audienceSize = async (user, body) => crm.crmEmployee.count({ where: { AND: [whereOf(readAudience(user, body?.audience)), staffWhere(user)] } });
 
-module.exports = { TYPES, list, create, update, sendNow, sendDue, remove, audienceSize };
+module.exports = { TYPES, list, create, update, sendNow, sendDue, remove, recipients, audienceSize };
