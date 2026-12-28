@@ -11,6 +11,7 @@ const coupons = require('../coupons/coupon.service');
 const { redeemVoucher, refundVoucher } = require('../coupons/voucher.service');
 const loyalty = require('../loyalty/loyalty.service');
 const { ORDER_STATUSES, ALLOWED_TRANSITIONS, SHOP_TRANSITIONS, shopStatus, stepsTo } = require('./orderStatus');
+const { AUTO_ASSIGN_ACTOR, tryAutoAssignStore } = require('./autoAssign.service');
 
 const PREPAID_MODES = ['PREPAID', 'RAZORPAY', 'UPI', 'CARD', 'ONLINE', 'NETBANKING', 'WALLET'];
 const REASON_REQUIRED = ['REJECTED', 'CANCELLED'];
@@ -206,7 +207,19 @@ async function placeOrder(input, { storefront = false, shipping = async () => 0,
 
       const [{ id }] = await tx.$queryRaw`SELECT nextval(pg_get_serial_sequence('"OnlineOrder"', 'id'))::int AS id`;
       const orderNo = `ONL-${new Date().getFullYear()}-${String(id).padStart(4, '0')}`;
-      const held = await holdStock(tx, { order_no: orderNo, items: lines }, actor || { name: input.customer?.name || 'Online Customer' });
+
+      // Strict conditional auto-assignment: assign ONLY when exactly ONE active store can fulfil all lines.
+      const autoAssign = await tryAutoAssignStore(tx, {
+        orderNo,
+        lines,
+        actor: actor || { name: input.customer?.name || 'Online Customer' },
+        requestId,
+      });
+      const held = autoAssign.assigned
+        ? autoAssign.orderFields
+        : autoAssign.outcome === 'MANUAL_NO_ELIGIBLE_STORE'
+          ? { stock_reserved: false }
+          : await holdStock(tx, { order_no: orderNo, items: lines }, actor || { name: input.customer?.name || 'Online Customer' });
       const order = await tx.onlineOrder.create({
         data: {
           ...held,
@@ -243,9 +256,26 @@ async function placeOrder(input, { storefront = false, shipping = async () => 0,
         });
       }
       await recordHistory(tx, { ...order, order_status: null }, {
-        action: 'CREATED', newStatus: order.order_status, actor: actor || { name: order.customer_name }, requestId,
+        action: autoAssign.assigned ? 'AUTO_ASSIGNED' : 'CREATED',
+        newStatus: order.order_status,
+        reason: autoAssign.assigned
+          ? `Automatically assigned to sole eligible store: ${autoAssign.branch.name}`
+          : autoAssign.outcome === 'MANUAL_MULTIPLE_ELIGIBLE'
+            ? `Manual assignment required (${autoAssign.eligibleCount} eligible stores)`
+            : autoAssign.outcome === 'MANUAL_NO_ELIGIBLE_STORE'
+              ? 'Manual assignment required (no single store has complete stock)'
+              : null,
+        branch: autoAssign.branch || null,
+        actor: autoAssign.assigned ? { name: AUTO_ASSIGN_ACTOR } : (actor || { name: order.customer_name }),
+        requestId,
       });
-      await notifyStaff(tx, 'New Online Order', `${order.order_no} (${order.customer_name}) awaits store assignment. [Order #${order.id}]`);
+      await notifyStaff(
+        tx,
+        autoAssign.assigned ? `Order Auto-Assigned: ${order.order_no}` : 'New Online Order',
+        autoAssign.assigned
+          ? `${order.order_no} (${order.customer_name}) was automatically assigned to ${autoAssign.branch.name}. [Order #${order.id} · ${autoAssign.branch.name}]`
+          : `${order.order_no} (${order.customer_name}) awaits manual store assignment. [Order #${order.id}]`
+      );
       return { order, duplicate: false };
     });
   } catch (err) {
