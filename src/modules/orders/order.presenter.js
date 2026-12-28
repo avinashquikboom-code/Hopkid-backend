@@ -61,6 +61,16 @@ const toOrder = (o) => ({
   giftCouponCode: o.voucher_code,
   giftCouponAmount: o.voucher_amount,
   deliveryMethod: o.delivery_method,
+  assignmentType:
+    o.assigned_by === 'AUTO_SYSTEM'
+      ? 'AUTOMATIC'
+      : o.assigned_branch_id
+        ? 'MANUAL'
+        : 'UNASSIGNED',
+  assignedBranchId: idText(o.assigned_branch_id),
+  assignedBranchName: o.assigned_branch_name || null,
+  assignedAt: o.assigned_at || null,
+  assignedBy: o.assigned_by || null,
   createdAt: o.createdAt,
   updatedAt: o.updatedAt,
   items: itemsOf(o).map(toItem),
