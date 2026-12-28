@@ -6,6 +6,7 @@ const { handle } = require('../../../common/http/respond');
 const { rateLimit } = require('../../../common/middleware/rateLimit');
 const { bearerToken } = require('../../../common/security/tokens');
 const {
+  SUPER_ADMIN,
   authenticateCrm,
   hashToken,
   signCrmAccessToken,
@@ -54,12 +55,14 @@ router.post('/logout', handle(async (req, res) => {
   return res.json({ success: true, ok: true });
 }));
 router.get('/me', authenticateCrm, handle(async (req, res) => res.json({ success: true, user: req.crmUser, branches: await auth.listBranches() })));
-router.patch('/change-password', authenticateCrm, rateLimit({ max: 10 }), handle(async (req, res) => {
+router.patch('/change-password', authenticateCrm, rateLimit({ max: 10, by: (req) => req.crmUser.id }), handle(async (req, res) => {
   const result = await auth.changePassword(req);
   return res.json({ success: true, ...result });
 }));
 
-const mine = (req) => ({ OR: [{ userId: req.crmUser.id }, { userId: null }] });
+/** Notes to everybody are for CRM staff. An account without any rights, such as an employee's, only gets its own. */
+const isStaff = ({ roleName, permissions }) => roleName === SUPER_ADMIN || Object.values(permissions || {}).some((rights) => rights?.canView === true);
+const mine = (req) => ({ OR: [{ userId: req.crmUser.id }, ...(isStaff(req.crmUser) ? [{ userId: null }] : [])] });
 router.get('/notifications', authenticateCrm, handle(async (req, res) => {
   const [items, unreadCount] = await Promise.all([
     crm.crmNotification.findMany({ where: mine(req), orderBy: { id: 'desc' }, take: 30 }),

@@ -21,6 +21,7 @@ src/
     ecommerce/        coupons, banners and staff orders under /ecommerce
     ecommerce-admin/  what the ecommerce admin calls
     crm/              what the CRM panel calls, till included
+    hr/               attendance, leave, payroll, commission and more, under /crm/hr
     pos/ delivery-agent/   addresses for the till and delivery apps
 tests/                rules, routes and whole flows; support/routes.txt lists every route the front ends call
 ```
@@ -34,3 +35,14 @@ tests/                rules, routes and whole flows; support/routes.txt lists ev
 - **Input** goes through `parseFields`, which converts, limits and requires fields.
 - **Dates**: a business day is a day in India (`todayIso()`).
 - A new route that a front end calls also goes into `tests/support/routes.txt`.
+
+## HR (`modules/hr`)
+
+- `/crm/hr/me` is for employees. Every query there is bound to `req.employee`, which comes from the signed-in account. Everything else needs a right that starts with `hr_`.
+- An employee signs in with a CRM account that has the role `Employee`, which has no rights. HR makes it on the employee's page. A member of HR with a branch only reaches the people of that branch (`staffWhere`).
+- `attendance.calc.js` and `payroll.calc.js` hold the rules and have no database in them. The register, the calendar, the payroll and the reports all read the month from `loadMonths`, so they always agree.
+- A month is 30 days of pay. A month without a payslip is worked out each time somebody looks. Approving it writes an `HrPayslip` with the whole calculation, books claims, RKD and advances, and closes the month. Until it is paid it can be opened again.
+- Commission is a query over the bills, returns and exchanges (`commission.service.js`). Nothing is copied. When a bill of an approved month changes within three months, the next payslip has the difference as an adjustment.
+- Requests are decided with `shared/review.js`: once, in one transaction with what follows from it, and never by the person who asked.
+- Files are private (`shared/files.service.js`), and their type is read from their content.
+- `jobs.js` runs inside the server: planned campaigns every minute, forgotten punches every 15 minutes, locations older than 60 days once a day.

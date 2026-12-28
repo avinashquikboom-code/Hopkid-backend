@@ -2,7 +2,8 @@
 # ============================================================================
 # HopKid — deployment settings for the shared QuikBoom server.
 #   API (hopkid-backend), storefront (hopkid-ecom-site),
-#   ecom admin (hopkid-ecom-admin-panel), CRM admin (hopkid-crm-admin-panel).
+#   ecom admin (hopkid-ecom-admin-panel), CRM admin (hopkid-crm-admin-panel),
+#   HRM admin (hopkid_hrm, folder admin/).
 #
 # Single source of truth for NON-secret settings. Secrets live in .env next to
 # this file. This folder is copied to /var/www/hopkid by hand once. CI only
@@ -91,3 +92,16 @@ export CRM_ADMIN_CPUS="0.25"
 
 # ---- Runtime (non-secret) -----------------------------------------------------
 export NODE_ENV="production"
+
+# >>> HRM admin (hopkid_hrm_admin) >>>
+# setup_hrm_admin.sh adds this block to the server's config.sh. Keep the two marker lines.
+# HRM_ADMIN_DOMAIN is the only place that holds the panel's public name.
+export HRM_ADMIN_DOMAIN="hrm.hopkid.hariharibol.com"
+export HRM_ADMIN_ECR_REPOSITORY="hopkid_hrm"
+export HRM_ADMIN_IMAGE_TAG="none"
+export HRM_ADMIN_IMAGE="${ECR_REGISTRY}/${HRM_ADMIN_ECR_REPOSITORY}:${HRM_ADMIN_IMAGE_TAG}"
+export HRM_ADMIN_CONTAINER="hopkid_hrm_admin"
+export HRM_ADMIN_HOST_PORT="8135"       # nginx -> 127.0.0.1:8135
+export HRM_ADMIN_MEMORY="64m"
+export HRM_ADMIN_CPUS="0.25"
+# <<< HRM admin <<<

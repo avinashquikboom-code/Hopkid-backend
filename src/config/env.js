@@ -29,6 +29,16 @@ module.exports = {
   // Public address of this API, used in the URLs of uploaded images.
   // When empty it is taken from the request.
   publicApiUrl: (process.env.PUBLIC_API_URL || '').replace(/\/+$/, ''),
+  // The service account of a Firebase project, as JSON or as base64 of it. Empty: no push messages.
+  firebaseServiceAccount: (() => {
+    const value = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+    if (!value) return null;
+    try {
+      return JSON.parse(value.startsWith('{') ? value : Buffer.from(value, 'base64').toString('utf8'));
+    } catch {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT is neither JSON nor base64 of JSON');
+    }
+  })(),
   // Comma-separated list, e.g. "https://hopkid.example,https://admin.example".
   // One value (or "*") stays a plain string; several become an array for the cors package.
   corsOrigin: (() => {

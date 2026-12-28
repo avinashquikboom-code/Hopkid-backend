@@ -26,6 +26,8 @@ const LINE_FIELDS = {
   additional_discount_percent: f.number(PERCENT),
   tax_rate: f.number(PERCENT),
   salesman_id: f.int({ min: 1, nullable: true }),
+  // Another salesperson sold this one line. It wins over the salesperson of the bill.
+  sold_by_id: f.int({ min: 1, nullable: true }),
 };
 const FIELDS = {
   branch_id: f.int({ min: 1, nullable: true }),
@@ -227,6 +229,17 @@ async function withTaxonomy(tx, lines) {
   return lines.map((l) => ({ ...l, ...products.get(l.variant_id) }));
 }
 
+/** The names of the people who sold single lines, checked like the salesperson of the bill. */
+async function lineSellers(items, branchId) {
+  const sellers = new Map();
+  for (const id of new Set(items.map((i) => i.sold_by_id).filter(Boolean))) {
+    const { valid, error, salesman } = await validateEligibleSalesman(id, branchId);
+    if (!valid) throw badRequest(error);
+    sellers.set(id, salesman);
+  }
+  return sellers;
+}
+
 async function checkout(body, user) {
   const onlineOrderRef = body?.online_order_id ?? body?.onlineOrderId ?? null;
   const orderType = String(body?.order_type || '').trim().toUpperCase();
@@ -260,6 +273,7 @@ async function checkout(body, user) {
     if (!checked.valid) throw badRequest(checked.error);
     salesman = checked.salesman;
   }
+  const sellers = await lineSellers(items, input.branch_id);
 
   return crmTransaction(async (tx) => {
     const branch = await stock.resolveBranch(tx, input.branch_id || user.branchId);
@@ -273,9 +287,10 @@ async function checkout(body, user) {
       if (existing) return existing;
     }
     const variants = await stock.lockVariants(tx, items.filter((i) => i.variant_id).map((i) => i.variant_id));
-    const lines = priceLines(items, variants).map((l) => ({
+    const lines = priceLines(items, variants).map(({ sold_by_id: soldBy, ...l }) => ({
       ...l,
       salesman_id: salesman?.id ?? l.salesman_id ?? null,
+      ...(soldBy ? { sold_by_id: soldBy, salesman_id: soldBy, salesman_name: sellers.get(soldBy).name } : {}),
     }));
     const customer = await findCustomer(tx, input.customer_id);
     if (!isHold && PAY_LATER.includes(input.payment_mode)) {

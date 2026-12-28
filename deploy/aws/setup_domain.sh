@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
-# HopKid — enable HTTPS (Let's Encrypt) for all four names on ONE certificate:
+# HopKid — enable HTTPS (Let's Encrypt) for all names on ONE certificate:
 #   hopkid.hariharibol.com, admin.hopkid.hariharibol.com,
-#   crm.hopkid.hariharibol.com, api.hopkid.hariharibol.com
-# Run once, after a deploy has installed the nginx sites.
+#   crm.hopkid.hariharibol.com, api.hopkid.hariharibol.com,
+#   and HRM_ADMIN_DOMAIN once config.sh has the HRM admin's lines.
+# Run it after a deploy has installed the nginx sites, and again when a name is added:
+# certbot then replaces the certificate by one that covers the new list.
 #
 #   ./setup_domain.sh              stop if any name does not point here yet
 #   ./setup_domain.sh --wait [min] wait (default 4320 min) until all names point here
@@ -28,6 +30,7 @@ case "${1:-}" in
 esac
 
 NAMES=("${ECOM_SITE_DOMAIN}" "${ECOM_ADMIN_DOMAIN}" "${CRM_ADMIN_DOMAIN}" "${API_DOMAIN}")
+if [[ -n "${HRM_ADMIN_DOMAIN:-}" ]]; then NAMES+=("${HRM_ADMIN_DOMAIN}"); fi
 DOMAIN_ARGS=()
 for n in "${NAMES[@]}"; do DOMAIN_ARGS+=(-d "${n}"); done
 log "Configuring HTTPS for: ${NAMES[*]}"
@@ -87,6 +90,7 @@ fi
 issue() {
   $SUDO certbot --nginx \
     --cert-name "${ECOM_SITE_DOMAIN}" "${DOMAIN_ARGS[@]}" \
+    --renew-with-new-domains \
     --non-interactive --agree-tos --redirect \
     "${ACCOUNT_ARGS[@]}"
 }
@@ -107,7 +111,9 @@ $SUDO systemctl reload nginx
 
 # ---- Smoke test over real DNS and TLS --------------------------------------------
 sleep 3
-for url in "https://${ECOM_SITE_DOMAIN}/" "https://${ECOM_ADMIN_DOMAIN}/" "https://${CRM_ADMIN_DOMAIN}/" "https://${API_DOMAIN}/api/v1/health"; do
+for n in "${NAMES[@]}"; do
+  url="https://${n}/"
+  if [[ "${n}" == "${API_DOMAIN}" ]]; then url="https://${n}/api/v1/health"; fi
   code="$(curl -s -o /dev/null -m 15 -w '%{http_code}' "${url}" || true)"
   log "smoke ${url} -> HTTP ${code}"
 done

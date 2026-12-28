@@ -208,7 +208,7 @@ async function enrichWalkinInvoice(tx, invoice) {
     branch_name: invoice.branch_name || '',
     payment_mode: invoice.payment_mode || 'CASH',
     payment_reference: adj.paymentReference || adj.razorpayPaymentId || null,
-    grand_total: money(invoice.grand_total),
+    grand_total: money(invoice.total_amount),
     status: invoice.status,
     previous_returns: previousReturns,
     items,
@@ -371,8 +371,8 @@ async function createReturn(body = {}, user) {
       throw badRequest('Enter a return quantity greater than 0 for at least one product.');
     }
 
-    // Never refund more than original invoice paid grand_total
-    const maxInvoiceRefund = money(invoice.grand_total);
+    // Never refund more than the total of the original bill
+    const maxInvoiceRefund = money(invoice.total_amount);
     if (eligibleRefundTotal > maxInvoiceRefund) {
       eligibleRefundTotal = maxInvoiceRefund;
     }

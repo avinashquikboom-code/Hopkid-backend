@@ -55,6 +55,7 @@ async function startApi() {
   const admin = (await must('POST', '/auth/admin/login', { body: { email: ADMINS.ECOM_ADMIN_EMAIL, password: ADMINS.ECOM_ADMIN_PASSWORD } })).data.accessToken;
 
   return {
+    port: server.address().port,
     call,
     must,
     tokens: { crm, admin },

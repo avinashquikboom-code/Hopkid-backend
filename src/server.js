@@ -1,6 +1,7 @@
 const app = require('./app');
 const env = require('./config/env');
 const { mainPool, crmPool, closeDatabases } = require('./database');
+const { startHrJobs } = require('./modules/hr/jobs');
 
 const SHUTDOWN_MS = 10000;
 
@@ -14,6 +15,7 @@ const checkDatabase = (name, pool) =>
 const start = async () => {
   await Promise.all([checkDatabase('Main', mainPool), checkDatabase('CRM', crmPool)]);
   const server = app.listen(env.port, () => console.log(`[Hopkid-backend] Server listening on http://localhost:${env.port}`));
+  startHrJobs();
 
   /** Lets running requests finish, so that a deployment never cuts off a checkout. */
   const stop = () => {
