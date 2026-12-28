@@ -354,6 +354,13 @@ test('greetings are sent once a year and a phone belongs to one person', { skip 
   assert.deepEqual((await crm.hrDevice.findMany({ where: { token: `phone-${stamp}` } })).map((d) => d.user_id), [ravi.userId]);
 });
 
+test('a holiday on a fixed date is entered for five years', { skip }, async () => {
+  const name = `Fixed ${stamp}`;
+  await admin.post('/holidays', { name, day: '2031-08-15', every_year: true });
+  const years = await Promise.all([2031, 2032, 2035, 2036].map(async (year) => (await admin.get(`/holidays?year=${year}`)).items.filter((h) => h.name === name).length));
+  assert.deepEqual(years, [1, 1, 1, 0]);
+});
+
 test('HR enters leave, and a forgotten password only tells HR', { skip }, async () => {
   let from = day.addDays(day.dayOf(Date.now()), 40);
   while (day.weekdayOf(from) !== 2) from = day.addDays(from, 1);

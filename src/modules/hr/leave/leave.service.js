@@ -185,9 +185,16 @@ async function overview(user, query, year) {
 const HOLIDAY = { day: dayField({ required: true }), name: f.string({ required: true, max: 120 }), type: f.oneOf(['MANDATORY', 'OPTIONAL'], { default: 'MANDATORY' }), description: f.string({ max: 300, nullable: true }) };
 const listHolidays = (year) => crm.hrHoliday.findMany({ where: { day: { gte: `${year}-01-01`, lte: `${year}-12-31` } }, orderBy: { day: 'asc' } });
 
+/** A holiday on a fixed date, like Republic Day, can be entered for five years at once. */
 async function saveHoliday(id, body) {
   const input = parseFields(body, HOLIDAY, { partial: Boolean(id) });
-  return id ? orMissing(crm.hrHoliday.update({ where: { id: idOf(id) }, data: input }), 'Holiday') : crm.hrHoliday.create({ data: input });
+  if (id) return orMissing(crm.hrHoliday.update({ where: { id: idOf(id) }, data: input }), 'Holiday');
+  const item = await crm.hrHoliday.create({ data: input });
+  if (body?.every_year === true && !input.day.endsWith('-02-29')) {
+    const later = [1, 2, 3, 4].map((years) => ({ ...input, day: `${Number(input.day.slice(0, 4)) + years}${input.day.slice(4)}` }));
+    await crm.hrHoliday.createMany({ data: later, skipDuplicates: true });
+  }
+  return item;
 }
 const deleteHoliday = (id) => orMissing(crm.hrHoliday.delete({ where: { id: idOf(id) } }), 'Holiday');
 
