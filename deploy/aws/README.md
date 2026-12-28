@@ -52,12 +52,12 @@ Until step 4 is done, a deploy of the HRM admin stops with a clear message and c
 2. **ECR:** create the image store, with the same clean-up rule as the others:
 
    ```bash
-   aws ecr create-repository --region ap-south-1 --repository-name hopkid-hrm-admin
+   aws ecr create-repository --region ap-south-1 --repository-name hopkid_hrm
    aws ecr get-lifecycle-policy --region ap-south-1 --repository-name hopkid-crm-admin --query lifecyclePolicyText --output text > /tmp/ecr-policy.json
-   aws ecr put-lifecycle-policy --region ap-south-1 --repository-name hopkid-hrm-admin --lifecycle-policy-text file:///tmp/ecr-policy.json
+   aws ecr put-lifecycle-policy --region ap-south-1 --repository-name hopkid_hrm --lifecycle-policy-text file:///tmp/ecr-policy.json
    ```
 
-   If the IAM user of the deploys or the server's role is limited to named repositories, add `hopkid-hrm-admin` there.
+   If the IAM user of the deploys or the server's role is limited to named repositories, add `hopkid_hrm` there.
 3. **GitHub:** in `hopkid_hrm`, Settings > Secrets and variables > Actions, add `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `EC2_HOST`, `EC2_USER` and `EC2_SSH_KEY` with the values of the other repos. GitHub never shows a saved secret again, so take them from where they were kept. In Settings > General, make `main` the default branch, or the Actions tab has no button for a manual deploy.
 4. **Server files:** on your computer, in an up-to-date `main` of `hopkid-backend`. This copies the new files, adds the HRM lines to the live `config.sh` (its other lines stay), checks that port 8135 is free, and adds the panel to `CORS_ORIGIN`. Never copy `config.sh` itself.
 

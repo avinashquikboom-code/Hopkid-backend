@@ -97,7 +97,7 @@ export NODE_ENV="production"
 # setup_hrm_admin.sh adds this block to the server's config.sh. Keep the two marker lines.
 # HRM_ADMIN_DOMAIN is the only place that holds the panel's public name.
 export HRM_ADMIN_DOMAIN="hrm.hopkid.hariharibol.com"
-export HRM_ADMIN_ECR_REPOSITORY="hopkid-hrm-admin"
+export HRM_ADMIN_ECR_REPOSITORY="hopkid_hrm"
 export HRM_ADMIN_IMAGE_TAG="none"
 export HRM_ADMIN_IMAGE="${ECR_REGISTRY}/${HRM_ADMIN_ECR_REPOSITORY}:${HRM_ADMIN_IMAGE_TAG}"
 export HRM_ADMIN_CONTAINER="hopkid_hrm_admin"
