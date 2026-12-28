@@ -40,7 +40,8 @@ const feature = (...names) => async (req, _res, next) => {
   }
 };
 const tell = (req, area, title, message) => notifyHr(area, { title, message: `${nameOf(req.employee)}: ${message}`, branchId: req.employee.branchId });
-const changes = rateLimit({ max: 60 });
+const byPerson = (req) => req.employee.id;
+const changes = rateLimit({ max: 60, by: byPerson });
 /** One page of own requests, a new one, and taking one back. */
 const requests = (path, { feature: name, model, label, area, include, create, describe, cancel = (employee, id) => cancelMine({ model, employee, id, name: label }) }) => {
   router.get(`/${path}`, feature(name), handle(async (req, res) => res.json(await listMine({ model, employee: req.employee, query: req.query, include }))));
@@ -111,7 +112,7 @@ for (const [path, act] of [['punch-in', attendance.punchIn], ['punch-out', atten
   router.post(`/attendance/${path}`, changes, feature('attendance'), handle(async (req, res) => res.json({ item: await act(req.employee, req.body) })));
 }
 router.get('/attendance', feature('attendance'), handle(async (req, res) => res.json({ item: await attendance.monthOf(req.employee, readMonth(req.query)) })));
-router.post('/location', rateLimit({ max: 120 }), handle(async (req, res) => res.json({ item: await attendance.saveLocation(req.employee, req.body) })));
+router.post('/location', rateLimit({ max: 120, by: byPerson }), handle(async (req, res) => res.json({ item: await attendance.saveLocation(req.employee, req.body) })));
 router.get('/ways', handle(async (req, res) => res.json({ items: await attendance.distances(req.employee.id, readPeriod(req.query, { max: 62 })) })));
 router.get('/ways/:day', handle(async (req, res) => res.json({ item: await attendance.way(req.employee.id, dayField().convert(req.params.day)) })));
 requests('corrections', { feature: 'attendance', model: 'hrAttendanceCorrection', label: 'Attendance correction', area: 'attendance', create: attendance.requestCorrection, describe: (r) => r.day });

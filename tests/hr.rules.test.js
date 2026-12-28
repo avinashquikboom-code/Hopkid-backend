@@ -138,3 +138,12 @@ test('maternity leave is paid on every day and leaves the monthly limit to the o
   assert.equal(totals.paid_leave, 17 + 4);
   assert.equal(totals.unpaid_leave, 2);
 });
+
+test('people who share one address do not use up the requests of each other', () => {
+  const { rateLimit } = require('../src/common/middleware/rateLimit');
+  const ask = (limit, id) => { let refused; limit({ ip: '10.0.0.1', employee: { id } }, null, (err) => { refused = err?.statusCode ?? null; }); return refused; };
+  const byPerson = rateLimit({ max: 2, by: (req) => req.employee.id });
+  assert.deepEqual([1, 1, 2, 2, 1, 3].map((id) => ask(byPerson, id)), [null, null, null, null, 429, null]);
+  const byAddress = rateLimit({ max: 2 });
+  assert.deepEqual([1, 2, 3].map((id) => ask(byAddress, id)), [null, null, 429]);
+});

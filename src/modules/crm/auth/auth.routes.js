@@ -55,7 +55,7 @@ router.post('/logout', handle(async (req, res) => {
   return res.json({ success: true, ok: true });
 }));
 router.get('/me', authenticateCrm, handle(async (req, res) => res.json({ success: true, user: req.crmUser, branches: await auth.listBranches() })));
-router.patch('/change-password', authenticateCrm, rateLimit({ max: 10 }), handle(async (req, res) => {
+router.patch('/change-password', authenticateCrm, rateLimit({ max: 10, by: (req) => req.crmUser.id }), handle(async (req, res) => {
   const result = await auth.changePassword(req);
   return res.json({ success: true, ...result });
 }));
