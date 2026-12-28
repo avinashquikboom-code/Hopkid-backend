@@ -1,15 +1,22 @@
 /** Stock screens of the ecommerce admin. A warehouse there is a branch in the CRM. */
 const { crm, crmPool, crmTransaction } = require('../../../database');
 const { badRequest, conflict, notFound } = require('../../../common/http/errors');
-const { findPage } = require('../../../common/http/pagination');
+const { findPage, parsePage, pageMeta } = require('../../../common/http/pagination');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { dateRange } = require('../audit/audit.service');
 const stock = require('../../inventory/stock.service');
 const transfers = require('../../inventory/transfer.service');
 
 const EXPORT_LIMIT = 10000;
-const WITH_PRODUCT = { include: { product: { include: { images: { orderBy: { position: 'asc' }, take: 1 } } } } };
-const LEVEL_INCLUDE = { branch: true, variant: WITH_PRODUCT };
+const PRODUCT_FIELDS = { id: true, name: true, category_id: true, category_name: true, brand_id: true, brand_name: true };
+const WITH_PRODUCT = { include: { product: { select: { ...PRODUCT_FIELDS, images: { orderBy: { position: 'asc' }, take: 1 } } } } };
+const BRANCH_FIELDS = { select: { name: true, code: true, type: true } };
+const LEVEL_INCLUDE = { branch: BRANCH_FIELDS, variant: WITH_PRODUCT };
+// The file has no picture, category or brand.
+const EXPORT_INCLUDE = {
+  branch: BRANCH_FIELDS,
+  variant: { select: { id: true, item_code: true, barcode: true, size_name: true, color_name: true, product: { select: PRODUCT_FIELDS } } },
+};
 const { MOVEMENT } = stock;
 
 const toWarehouseRef = (id, name, branch) => (id || name ? { id: id ? String(id) : null, code: branch?.code ?? null, name, type: branch?.type ?? null } : null);
@@ -25,7 +32,7 @@ const toVariant = (v) => ({
   product: {
     id: String(v.product.id),
     name: v.product.name,
-    images: v.product.images.map((i) => i.url),
+    images: (v.product.images || []).map((i) => i.url),
     category: reference(v.product.category_id, v.product.category_name),
     brand: reference(v.product.brand_id, v.product.brand_name),
   },
@@ -53,37 +60,39 @@ const toRow = (level, incoming = 0) => {
   };
 };
 
-/** Prisma can't compare (on_hand - reserved) with another column, so SQL finds these ids. */
 const STATUS_SQL = {
   OUT_OF_STOCK: 'on_hand - reserved <= 0',
   LOW_STOCK: 'on_hand - reserved > 0 AND on_hand - reserved <= low_stock_threshold',
   IN_STOCK: 'on_hand - reserved > low_stock_threshold',
 };
-async function idsWithStatus(status) {
-  if (!STATUS_SQL[status]) return null;
-  return (await crmPool.query(`SELECT id FROM "CrmInventoryLevel" WHERE ${STATUS_SQL[status]}`)).rows.map((r) => r.id);
-}
+const SORTS = { quantityOnHand: 'l.on_hand', quantityReserved: 'l.reserved', productName: 'v.product_name', sku: 'v.item_code' };
 
-async function buildWhere(query) {
-  const contains = { contains: String(query.search || '').trim(), mode: 'insensitive' };
-  const ids = await idsWithStatus(query.stockStatus);
-  const product = { status: { not: 'ARCHIVED' } };
-  if (query.categoryId) product.category_id = idOf(query.categoryId, 'category');
-  if (query.brandId) product.brand_id = idOf(query.brandId, 'brand');
-  return {
-    ...(ids ? { id: { in: ids } } : {}),
-    ...(query.warehouseId ? { branch_id: idOf(query.warehouseId, 'warehouse') } : {}),
-    variant: { product, ...(query.search ? { OR: [{ product_name: contains }, { item_code: contains }, { barcode: contains }] } : {}) },
+/**
+ * The levels of one page and the number of all matches. This is SQL because Prisma can't compare
+ * (on_hand - reserved) with another column.
+ */
+async function findLevels(query, { take, skip = 0, include, count = true }) {
+  const params = [];
+  const where = [`p.status <> 'ARCHIVED'`];
+  const add = (sql, value) => {
+    params.push(value);
+    where.push(sql.replaceAll('?', `$${params.length}`));
   };
+  if (STATUS_SQL[query.stockStatus]) where.push(STATUS_SQL[query.stockStatus]);
+  if (query.warehouseId) add('l.branch_id = ?', idOf(query.warehouseId, 'warehouse'));
+  if (query.categoryId) add('p.category_id = ?', idOf(query.categoryId, 'category'));
+  if (query.brandId) add('p.brand_id = ?', idOf(query.brandId, 'brand'));
+  if (query.search) add('(v.product_name ILIKE ? OR v.item_code ILIKE ? OR v.barcode ILIKE ?)', `%${String(query.search).trim()}%`);
+  const from = `FROM "CrmInventoryLevel" l JOIN "CrmVariant" v ON v.id = l.variant_id JOIN "CrmProduct" p ON p.id = v.product_id WHERE ${where.join(' AND ')}`;
+  const order = `${SORTS[query.sortBy] || 'l."updatedAt"'} ${query.sortOrder === 'asc' ? 'ASC' : 'DESC'}, l.id DESC`;
+  const [page, total] = await Promise.all([
+    crmPool.query(`SELECT l.id ${from} ORDER BY ${order} LIMIT ${take} OFFSET ${skip}`, params),
+    count ? crmPool.query(`SELECT COUNT(*)::int AS total ${from}`, params) : null,
+  ]);
+  const ids = page.rows.map((r) => r.id);
+  const byId = new Map((ids.length ? await crm.crmInventoryLevel.findMany({ where: { id: { in: ids } }, include }) : []).map((l) => [l.id, l]));
+  return { rows: ids.map((id) => byId.get(id)).filter(Boolean), total: total?.rows[0].total };
 }
-
-const orderOf = ({ sortBy, sortOrder }) => {
-  const direction = sortOrder === 'asc' ? 'asc' : 'desc';
-  const orders = {
-    quantityOnHand: { on_hand: direction }, quantityReserved: { reserved: direction }, productName: { variant: { product_name: direction } }, sku: { variant: { item_code: direction } },
-  };
-  return [orders[sortBy] || { updatedAt: direction }, { id: 'desc' }];
-};
 
 /** Units on their way, keyed "branch:variant". */
 async function incomingStock() {
@@ -102,12 +111,12 @@ const presentRows = async (rows) => {
 };
 
 async function list(query) {
-  const { rows, meta } = await findPage(crm.crmInventoryLevel, query, { where: await buildWhere(query), orderBy: orderOf(query), include: LEVEL_INCLUDE });
-  return { data: await presentRows(rows), meta };
+  const paging = parsePage(query);
+  const { rows, total } = await findLevels(query, { ...paging, include: LEVEL_INCLUDE });
+  return { data: await presentRows(rows), meta: pageMeta(paging, total) };
 }
 
-const exportRows = async (query) =>
-  presentRows(await crm.crmInventoryLevel.findMany({ where: await buildWhere(query), orderBy: orderOf(query), include: LEVEL_INCLUDE, take: EXPORT_LIMIT }));
+const exportRows = async (query) => presentRows((await findLevels(query, { take: EXPORT_LIMIT, include: EXPORT_INCLUDE, count: false })).rows);
 
 async function stats(query) {
   const { rows } = await crmPool.query(

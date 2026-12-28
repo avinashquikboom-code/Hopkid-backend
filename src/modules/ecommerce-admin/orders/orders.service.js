@@ -13,6 +13,7 @@ const { nextInvoiceNumber } = require('../../settings/store.service');
 const STATUSES = Object.keys(SHOP_TRANSITIONS);
 const SORTS = { createdAt: 'createdAt', grandTotal: 'grand_total', orderNumber: 'id', status: 'order_status' };
 const EXPORT_LIMIT = 10000;
+const EXPORT_PART = 500;
 
 function buildWhere(query) {
   const and = [];
@@ -67,8 +68,26 @@ async function assignStore(id, body, { actor, requestId }) {
   return get(id);
 }
 
-const exportRows = async (query) =>
-  (await crm.onlineOrder.findMany({ where: buildWhere(query), orderBy: orderOf(query), take: EXPORT_LIMIT })).map(toAdminOrder);
+/** Only what the file shows. */
+const EXPORT_COLUMNS = {
+  id: true, order_no: true, createdAt: true, customer_name: true, customer_mobile: true, source_channel: true, items: true, subtotal: true, discount_amount: true, voucher_amount: true,
+  shipping_charges: true, grand_total: true, paid_amount: true, order_status: true, delivery_status: true, payment_mode: true, payment_status: true, delivery_address: true,
+};
+/** Read in parts, because the goods of 10000 orders at once take a quarter of the server's memory. */
+async function exportRows(query) {
+  const ids = (await crm.onlineOrder.findMany({ where: buildWhere(query), orderBy: orderOf(query), select: { id: true }, take: EXPORT_LIMIT })).map((o) => o.id);
+  const rows = [];
+  for (let start = 0; start < ids.length; start += EXPORT_PART) {
+    const part = ids.slice(start, start + EXPORT_PART);
+    const orders = new Map((await crm.onlineOrder.findMany({ where: { id: { in: part } }, select: EXPORT_COLUMNS })).map((o) => [o.id, o]));
+    for (const id of part) if (orders.has(id)) rows.push(toExportRow(toAdminOrder(orders.get(id))));
+  }
+  return rows;
+}
+const toExportRow = ({ items, orderNumber, createdAt, customer, channel, subtotal, discountTotal, shippingTotal, grandTotal, status, payments, paymentStatus, shippingAddress }) => ({
+  items: [{ quantity: items.reduce((sum, i) => sum + i.quantity, 0) }],
+  orderNumber, createdAt, customer, channel, subtotal, discountTotal, shippingTotal, grandTotal, status, payments, paymentStatus, shippingAddress,
+});
 
 async function stats(query) {
   const where = buildWhere({ ...query, status: undefined });
