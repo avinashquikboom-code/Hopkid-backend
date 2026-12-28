@@ -190,6 +190,32 @@ model CrmEmployee {
   createdAt            DateTime   @default(now())
   updatedAt            DateTime   @default(now()) @updatedAt
   branch               CrmBranch? @relation(fields: [branchId], references: [id])
+  /// The sign-in of this person, if they have one.
+  userId               Int?       @unique
+  user                 CrmUser?   @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  hrProfile            HrProfile?
+  hrSalary             HrSalaryStructure?
+  hrLocation           HrLiveLocation?
+  hrAttendance         HrAttendance[]
+  hrShiftAssignments   HrShiftAssignment[]
+  hrShiftRequests      HrShiftRequest[]
+  hrCorrections        HrAttendanceCorrection[]
+  hrOvertime           HrOvertime[]
+  hrLeaveBalances      HrLeaveBalance[]
+  hrLeaveRequests      HrLeaveRequest[]
+  hrRemoteWork         HrRemoteWorkRequest[]
+  hrTasks              HrTask[]
+  hrExpenses           HrExpense[]
+  hrAdvances           HrAdvance[]
+  hrRkdRequests        HrRkdRequest[]
+  hrTargets            HrCommissionTarget[]
+  hrPayslips           HrPayslip[]
+  hrDocuments          HrDocument[]
+  hrBankRequests       HrBankChangeRequest[]
+  hrFeatureAccess      HrFeatureAccess[]
+  hrAccessRequests     HrAccessRequest[]
+  hrNotifications      HrNotification[]
 
   @@index([branchId], map: "idx_crm_employee_branch")
   @@index([source, status], map: "idx_crm_employee_source_status")
@@ -509,6 +535,7 @@ model CrmUser {
   sessions        CrmSession[]
   branch          CrmBranch?        @relation(fields: [branchId], references: [id])
   role            CrmRole           @relation(fields: [roleId], references: [id])
+  employee        CrmEmployee?
 }
 
 model CrmVariant {
@@ -873,4 +900,653 @@ model OnlineOrderRefund {
   orderReturn       OnlineOrderReturn? @relation(fields: [return_id], references: [id], onDelete: SetNull)
 
   @@index([order_id])
+}
+
+// HR ------------------------------------------------------------------------------------------
+// Days are kept as YYYY-MM-DD in India, like invoice_date. Moments are timestamps.
+// Every request that somebody has to decide on has the same review columns.
+
+model HrDepartment {
+  id          Int      @id @default(autoincrement())
+  name        String   @unique
+  description String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+}
+
+model HrDesignation {
+  id          Int      @id @default(autoincrement())
+  name        String   @unique
+  description String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+}
+
+model HrProfile {
+  employee_id       Int         @id
+  manager_id        Int?
+  work_mode         String      @default("OFFICE")
+  punch_radius_m    Int?
+  avatar_file_id    String?
+  bio               String?
+  emergency_name    String?
+  emergency_phone   String?
+  /// Bank account, PAN, PF and ESIC numbers as encrypted JSON (common/security/secretBox).
+  private_box       String?
+  updatedAt         DateTime    @default(now()) @updatedAt
+  employee          CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@index([manager_id])
+}
+
+model HrBankChangeRequest {
+  id               Int         @id @default(autoincrement())
+  employee_id      Int
+  /// The requested bank details as encrypted JSON.
+  details_box      String
+  reason           String?
+  status           String      @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime    @default(now())
+  employee         CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id])
+  @@index([status, createdAt])
+}
+
+/// Uploaded HR papers. They are only served to the person they belong to and to HR.
+model HrFile {
+  id          String   @id
+  employee_id Int?
+  file_name   String
+  mime_type   String
+  size        Int
+  data        Bytes
+  uploaded_by Int?
+  createdAt   DateTime @default(now())
+
+  @@index([employee_id])
+}
+
+model HrDocument {
+  id          Int          @id @default(autoincrement())
+  title       String
+  type        String       @default("GENERAL")
+  /// Empty for a paper that everybody may read.
+  employee_id Int?
+  file_id     String
+  created_by  String?
+  createdAt   DateTime     @default(now())
+  employee    CrmEmployee? @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id])
+}
+
+model HrShift {
+  id            Int                 @id @default(autoincrement())
+  name          String
+  start_time    String
+  end_time      String
+  working_days  Json                @default("[1,2,3,4,5,6]")
+  grace_minutes Int                 @default(15)
+  break_minutes Int                 @default(60)
+  color         String              @default("#3BA38B")
+  branch_id     Int?
+  active        Boolean             @default(true)
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @default(now()) @updatedAt
+  assignments   HrShiftAssignment[]
+  requests      HrShiftRequest[]
+}
+
+model HrShiftAssignment {
+  id          Int         @id @default(autoincrement())
+  employee_id Int
+  shift_id    Int
+  from_day    String
+  to_day      String?
+  createdAt   DateTime    @default(now())
+  employee    CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+  shift       HrShift     @relation(fields: [shift_id], references: [id], onDelete: Restrict)
+
+  @@index([employee_id, from_day])
+  @@index([shift_id])
+}
+
+model HrShiftRequest {
+  id               Int         @id @default(autoincrement())
+  employee_id      Int
+  shift_id         Int
+  from_day         String
+  reason           String
+  status           String      @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime    @default(now())
+  employee         CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+  shift            HrShift     @relation(fields: [shift_id], references: [id], onDelete: Restrict)
+
+  @@index([employee_id])
+  @@index([status, createdAt])
+}
+
+/// Shift guidelines and company policies.
+model HrGuideline {
+  id            Int      @id @default(autoincrement())
+  kind          String   @default("POLICY")
+  title         String
+  category      String   @default("GENERAL")
+  content       String
+  branch_id     Int?
+  effective_day String?
+  priority      Int      @default(0)
+  active        Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@index([kind, active])
+}
+
+model HrAttendance {
+  id            Int         @id @default(autoincrement())
+  employee_id   Int
+  branch_id     Int?
+  day           String
+  check_in      DateTime?
+  check_out     DateTime?
+  status        String      @default("PRESENT")
+  is_late       Boolean     @default(false)
+  is_remote     Boolean     @default(false)
+  auto_closed   Boolean     @default(false)
+  in_lat        Float?
+  in_lng        Float?
+  out_lat       Float?
+  out_lng       Float?
+  break_seconds Int         @default(0)
+  note          String?
+  source        String      @default("APP")
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @default(now()) @updatedAt
+  employee      CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  breaks        HrBreak[]
+  overtime      HrOvertime?
+
+  @@unique([employee_id, day])
+  @@index([day, branch_id])
+}
+
+model HrBreak {
+  id            Int          @id @default(autoincrement())
+  attendance_id Int
+  type          String       @default("LUNCH")
+  start_at      DateTime
+  end_at        DateTime?
+  attendance    HrAttendance @relation(fields: [attendance_id], references: [id], onDelete: Cascade)
+
+  @@index([attendance_id])
+}
+
+model HrAttendanceCorrection {
+  id                  Int         @id @default(autoincrement())
+  employee_id         Int
+  day                 String
+  requested_check_in  DateTime?
+  requested_check_out DateTime?
+  requested_status    String?
+  original            Json?
+  reason              String
+  status              String      @default("PENDING")
+  reviewed_by_id      Int?
+  reviewed_by_name    String?
+  reviewed_at         DateTime?
+  review_note         String?
+  createdAt           DateTime    @default(now())
+  employee            CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id, day])
+  @@index([status, createdAt])
+}
+
+model HrOvertime {
+  id               Int          @id @default(autoincrement())
+  employee_id      Int
+  attendance_id    Int          @unique
+  day              String
+  scheduled_start  String
+  scheduled_end    String
+  before_minutes   Int          @default(0)
+  after_minutes    Int          @default(0)
+  total_minutes    Int          @default(0)
+  remarks          String?
+  status           String       @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @default(now()) @updatedAt
+  employee         CrmEmployee  @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  attendance       HrAttendance @relation(fields: [attendance_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id, day])
+  @@index([status, day])
+}
+
+model HrLiveLocation {
+  employee_id Int         @id
+  lat         Float
+  lng         Float
+  accuracy_m  Float?
+  battery     Int?
+  distance_m  Float?
+  is_outside  Boolean     @default(false)
+  at          DateTime
+  employee    CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+}
+
+/// The way of one working day. Points are only kept while the person is punched in.
+model HrLocationPoint {
+  id          Int      @id @default(autoincrement())
+  employee_id Int
+  day         String
+  lat         Float
+  lng         Float
+  is_outside  Boolean  @default(false)
+  at          DateTime
+
+  @@index([employee_id, day, at])
+}
+
+model HrHoliday {
+  id          Int      @id @default(autoincrement())
+  day         String
+  name        String
+  type        String   @default("MANDATORY")
+  description String?
+  createdAt   DateTime @default(now())
+
+  @@unique([day, name])
+}
+
+model HrLeaveBalance {
+  id          Int         @id @default(autoincrement())
+  employee_id Int
+  year        Int
+  type        String
+  total       Float       @default(0)
+  used        Float       @default(0)
+  updatedAt   DateTime    @default(now()) @updatedAt
+  employee    CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@unique([employee_id, year, type])
+}
+
+model HrLeaveRequest {
+  id               Int         @id @default(autoincrement())
+  employee_id      Int
+  type             String
+  from_day         String
+  to_day           String
+  half_day         Boolean     @default(false)
+  /// Working days in the period: weekly offs and holidays are not counted.
+  days             Float
+  reason           String
+  status           String      @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime    @default(now())
+  employee         CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+
+  @@index([employee_id, from_day])
+  @@index([status, createdAt])
+}
+
+model HrRemoteWorkRequest {
+  id               Int         @id @default(autoincrement())
+  employee_id      Int
+  from_day         String
+  to_day           String
+  reason           String
+  status           String      @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime    @default(now())
+  employee         CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id, from_day])
+  @@index([status, createdAt])
+}
+
+model HrTask {
+  id               Int            @id @default(autoincrement())
+  title            String
+  description      String?
+  project          String?
+  employee_id      Int
+  assigned_by_id   Int?
+  assigned_by_name String?
+  priority         String         @default("MEDIUM")
+  status           String         @default("TODO")
+  due_day          String?
+  requires_photo   Boolean        @default(false)
+  photo_file_id    String?
+  completed_at     DateTime?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @default(now()) @updatedAt
+  employee         CrmEmployee    @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  updates          HrTaskUpdate[]
+
+  @@index([employee_id, status])
+  @@index([status, due_day])
+}
+
+model HrTaskUpdate {
+  id         Int      @id @default(autoincrement())
+  task_id    Int
+  actor_id   Int?
+  actor_name String
+  old_status String?
+  new_status String?
+  comment    String?
+  createdAt  DateTime @default(now())
+  task       HrTask   @relation(fields: [task_id], references: [id], onDelete: Cascade)
+
+  @@index([task_id, createdAt])
+}
+
+model HrSalaryStructure {
+  employee_id         Int         @id
+  basic               Float       @default(0)
+  hra                 Float       @default(0)
+  medical             Float       @default(0)
+  travel              Float       @default(0)
+  special             Float       @default(0)
+  incentive           Float       @default(0)
+  bonus               Float       @default(0)
+  pf_enabled          Boolean     @default(false)
+  pf_rate             Float       @default(12)
+  esic_enabled        Boolean     @default(false)
+  esic_rate           Float       @default(0.75)
+  professional_tax    Float       @default(0)
+  tds                 Float       @default(0)
+  overtime_rate       Float?
+  overtime_multiplier Float       @default(1)
+  advance_limit       Float       @default(0)
+  updatedAt           DateTime    @default(now()) @updatedAt
+  employee            CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+}
+
+model HrDeductionPolicy {
+  id             Int      @id @default(autoincrement())
+  name           String
+  /// LATE_MARK, HALF_DAY or ABSENT
+  type           String
+  /// FIXED (per count), PERCENT (of the monthly gross, per count) or PER_DAY (days of pay, per count)
+  deduction_type String
+  value          Float
+  /// Counts that are forgiven each month before the policy applies.
+  free_count     Int      @default(0)
+  max_amount     Float?
+  description    String?
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @default(now()) @updatedAt
+}
+
+model HrPayslip {
+  id           Int                  @id @default(autoincrement())
+  employee_id  Int
+  month        Int
+  year         Int
+  /// APPROVED or PAID. An open month has no row: it is worked out from the attendance each time.
+  status       String               @default("APPROVED")
+  gross        Float                @default(0)
+  deductions   Float                @default(0)
+  net          Float                @default(0)
+  commission   Float                @default(0)
+  take_home    Float                @default(0)
+  /// The whole calculation, so that a slip never changes after it is approved.
+  detail       Json                 @default("{}")
+  approved_by  String?
+  approved_at  DateTime?
+  paid_by      String?
+  paid_at      DateTime?
+  payment_ref  String?
+  createdAt    DateTime             @default(now())
+  updatedAt    DateTime             @default(now()) @updatedAt
+  employee     CrmEmployee          @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  expenses     HrExpense[]
+  rkdRequests  HrRkdRequest[]
+  repayments   HrAdvanceRepayment[]
+
+  @@unique([employee_id, year, month])
+  @@index([year, month, status])
+}
+
+model HrExpense {
+  id               Int         @id @default(autoincrement())
+  employee_id      Int
+  category         String
+  amount           Float
+  day              String
+  description      String
+  receipt_file_id  String?
+  submission_key   String?     @unique
+  payslip_id       Int?
+  status           String      @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime    @default(now())
+  employee         CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  payslip          HrPayslip?  @relation(fields: [payslip_id], references: [id], onDelete: SetNull)
+
+  @@index([employee_id, day])
+  @@index([status, createdAt])
+}
+
+model HrAdvance {
+  id               Int                  @id @default(autoincrement())
+  employee_id      Int
+  amount           Float
+  months           Int
+  monthly_emi      Float
+  paid_amount      Float                @default(0)
+  reason           String
+  status           String               @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime             @default(now())
+  employee         CrmEmployee          @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  repayments       HrAdvanceRepayment[]
+
+  @@index([employee_id, status])
+  @@index([status, createdAt])
+}
+
+model HrAdvanceRepayment {
+  id         Int        @id @default(autoincrement())
+  advance_id Int
+  payslip_id Int?
+  amount     Float
+  method     String     @default("PAYROLL")
+  note       String?
+  createdAt  DateTime   @default(now())
+  advance    HrAdvance  @relation(fields: [advance_id], references: [id], onDelete: Cascade)
+  payslip    HrPayslip? @relation(fields: [payslip_id], references: [id], onDelete: SetNull)
+
+  @@unique([advance_id, payslip_id])
+}
+
+model HrRkdRequest {
+  id                Int         @id @default(autoincrement())
+  employee_id       Int
+  product_name      String
+  quantity          Int
+  commission_amount Float
+  sale_reference    String?
+  particulars       String
+  salary_month      Int?
+  salary_year       Int?
+  submission_key    String?     @unique
+  payslip_id        Int?
+  status            String      @default("PENDING")
+  reviewed_by_id    Int?
+  reviewed_by_name  String?
+  reviewed_at       DateTime?
+  review_note       String?
+  createdAt         DateTime    @default(now())
+  employee          CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  payslip           HrPayslip?  @relation(fields: [payslip_id], references: [id], onDelete: SetNull)
+
+  @@index([employee_id, salary_year, salary_month])
+  @@index([status, createdAt])
+}
+
+/// What a sub category earns the salesperson, from a day on. A newer row replaces an older one
+/// for later bills only. Without a row the rate of the product counts, then that of the employee.
+model HrCommissionRate {
+  id              Int      @id @default(autoincrement())
+  sub_category_id Int
+  branch_id       Int?
+  /// PERCENT of the line, or FIXED rupees per piece
+  type            String   @default("PERCENT")
+  rate            Float
+  from_day        String
+  active          Boolean  @default(true)
+  created_by      String?
+  createdAt       DateTime @default(now())
+
+  @@index([sub_category_id, from_day])
+}
+
+model HrCommissionTarget {
+  id            Int         @id @default(autoincrement())
+  employee_id   Int
+  month         Int
+  year          Int
+  target_amount Float
+  bonus_amount  Float       @default(0)
+  createdAt     DateTime    @default(now())
+  employee      CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@unique([employee_id, year, month])
+}
+
+model HrFeatureAccess {
+  id          Int         @id @default(autoincrement())
+  employee_id Int
+  feature     String
+  enabled     Boolean     @default(true)
+  from_day    String?
+  to_day      String?
+  updatedAt   DateTime    @default(now()) @updatedAt
+  employee    CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@unique([employee_id, feature])
+}
+
+model HrAccessRequest {
+  id               Int         @id @default(autoincrement())
+  employee_id      Int
+  feature          String
+  reason           String
+  from_day         String
+  to_day           String
+  status           String      @default("PENDING")
+  reviewed_by_id   Int?
+  reviewed_by_name String?
+  reviewed_at      DateTime?
+  review_note      String?
+  createdAt        DateTime    @default(now())
+  employee         CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id])
+  @@index([status, createdAt])
+}
+
+model HrCampaign {
+  id              Int              @id @default(autoincrement())
+  title           String
+  message         String
+  type            String           @default("ANNOUNCEMENT")
+  /// { type: ALL | BRANCH | DEPARTMENT | EMPLOYEES, ids: [], names: [] }
+  audience        Json             @default("{}")
+  status          String           @default("DRAFT")
+  scheduled_at    DateTime?
+  sent_at         DateTime?
+  recipient_count Int              @default(0)
+  created_by      String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @default(now()) @updatedAt
+  notifications   HrNotification[]
+
+  @@index([status, scheduled_at])
+}
+
+model HrNotification {
+  id          Int         @id @default(autoincrement())
+  employee_id Int
+  campaign_id Int?
+  category    String      @default("GENERAL")
+  title       String
+  body        String
+  target_type String?
+  target_id   Int?
+  read_at     DateTime?
+  createdAt   DateTime    @default(now())
+  employee    CrmEmployee @relation(fields: [employee_id], references: [id], onDelete: Cascade)
+  campaign    HrCampaign? @relation(fields: [campaign_id], references: [id], onDelete: Cascade)
+
+  @@index([employee_id, read_at, id(sort: Desc)])
+  @@index([campaign_id])
+}
+
+model HrSurvey {
+  id          Int                  @id @default(autoincrement())
+  title       String
+  description String?
+  token       String               @unique
+  published   Boolean              @default(false)
+  expires_day String?
+  created_by  String?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @default(now()) @updatedAt
+  submissions HrSurveySubmission[]
+}
+
+model HrSurveySubmission {
+  id              Int      @id @default(autoincrement())
+  survey_id       Int
+  code            String   @unique
+  organization    String
+  contact_name    String
+  mobile          String
+  email           String
+  city            String
+  answers         Json     @default("{}")
+  status          String   @default("PENDING")
+  internal_notes  String?
+  history         Json     @default("[]")
+  submission_key  String?  @unique
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+  survey          HrSurvey @relation(fields: [survey_id], references: [id], onDelete: Restrict)
+
+  @@index([survey_id, createdAt])
+  @@index([status])
 }
