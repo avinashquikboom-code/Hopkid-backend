@@ -82,19 +82,26 @@ const levelOf = (tx, variantId, branchId) =>
  */
 async function applyChange(tx, { variant, branch, onHand = 0, reserved = 0, info }) {
   const level = await levelOf(tx, variant.id, branch.id);
+  const { next, movement } = changeOf(level, { variant, branch, onHand, reserved, info });
+  const updated = await tx.crmInventoryLevel.update({ where: { id: level.id }, data: next });
+  await tx.crmStockMovement.create({ data: movement });
+  return updated;
+}
+
+/** What a change makes of a level, and the line it leaves in the log. */
+function changeOf(level, { variant, branch, onHand = 0, reserved = 0, info }) {
   const next = { on_hand: level.on_hand + onHand, reserved: level.reserved + reserved };
   if (next.on_hand < 0 || next.reserved < 0 || next.on_hand < next.reserved) {
     throw conflict(`Not enough stock of ${variant.product_name} (${variant.item_code}) in ${branch.name}.`, {
       code: 'INSUFFICIENT_STOCK',
     });
   }
-  const updated = await tx.crmInventoryLevel.update({ where: { id: level.id }, data: next });
-
   const isReservation = onHand === 0;
   const before = isReservation ? level.on_hand - level.reserved : level.on_hand;
   const after = isReservation ? next.on_hand - next.reserved : next.on_hand;
-  await tx.crmStockMovement.create({
-    data: {
+  return {
+    next,
+    movement: {
       variant_id: variant.id,
       item_code: variant.item_code,
       product_name: variant.product_name,
@@ -109,8 +116,40 @@ async function applyChange(tx, { variant, branch, onHand = 0, reserved = 0, info
       reason: info.reason ?? null,
       created_by: info.actor ?? null,
     },
+  };
+}
+
+const levelsIn = async (tx, variantIds, branch) =>
+  new Map((await tx.crmInventoryLevel.findMany({ where: { branch_id: branch.id, variant_id: { in: variantIds } } })).map((l) => [l.variant_id, l]));
+
+/**
+ * applyChange for several variants of one branch, with the same number of queries for one item as
+ * for a hundred. A variant may be in `changes` only once, and all of them must be locked.
+ */
+async function applyChanges(tx, { changes, branch, info }) {
+  if (!changes.length) return;
+  const ids = changes.map((c) => c.variant.id);
+  let levels = await levelsIn(tx, ids, branch);
+  const missing = ids.filter((id) => !levels.has(id));
+  if (missing.length) {
+    await tx.crmInventoryLevel.createMany({ data: missing.map((id) => ({ variant_id: id, branch_id: branch.id })), skipDuplicates: true });
+    levels = await levelsIn(tx, ids, branch);
+  }
+  const done = changes.map((c) => ({ id: levels.get(c.variant.id).id, ...changeOf(levels.get(c.variant.id), { ...c, branch, info }) }));
+  await tx.$executeRaw`
+    UPDATE "CrmInventoryLevel" l SET on_hand = n.on_hand, reserved = n.reserved, "updatedAt" = CURRENT_TIMESTAMP
+    FROM unnest(${done.map((d) => d.id)}::int[], ${done.map((d) => d.next.on_hand)}::int[], ${done.map((d) => d.next.reserved)}::int[]) AS n(id, on_hand, reserved)
+    WHERE l.id = n.id`;
+  await tx.crmStockMovement.createMany({ data: done.map((d) => d.movement) });
+}
+
+/** True when the branch has every line itself, so nothing has to come from other branches. */
+async function hasAll(tx, merged, branch) {
+  const levels = await levelsIn(tx, merged.map((l) => l.variantId), branch);
+  return merged.every(({ variantId, qty }) => {
+    const level = levels.get(variantId);
+    return level && level.on_hand - level.reserved >= qty;
   });
-  return updated;
 }
 
 /** Recomputes the totals kept on the variant and its product. */
@@ -159,9 +198,7 @@ async function gatherStock(tx, { variant, branch, qty, info }) {
 async function addStock(tx, { lines, branch, info }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
-  for (const { variantId, qty } of merged) {
-    await applyChange(tx, { variant: variants.get(variantId), branch, onHand: qty, info });
-  }
+  await applyChanges(tx, { changes: merged.map((l) => ({ variant: variants.get(l.variantId), onHand: l.qty })), branch, info });
   await syncTotals(tx, merged.map((l) => l.variantId));
 }
 
@@ -169,9 +206,7 @@ async function addStock(tx, { lines, branch, info }) {
 async function removeStock(tx, { lines, branch, info }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
-  for (const { variantId, qty } of merged) {
-    await applyChange(tx, { variant: variants.get(variantId), branch, onHand: -qty, info });
-  }
+  await applyChanges(tx, { changes: merged.map((l) => ({ variant: variants.get(l.variantId), onHand: -l.qty })), branch, info });
   await syncTotals(tx, merged.map((l) => l.variantId));
 }
 
@@ -182,6 +217,11 @@ async function removeStock(tx, { lines, branch, info }) {
 async function sellStock(tx, { lines, branch, info }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
+  if (await hasAll(tx, merged, branch)) {
+    await applyChanges(tx, { changes: merged.map((l) => ({ variant: variants.get(l.variantId), onHand: -l.qty })), branch, info: { ...info, type: MOVEMENT.STOCK_OUT } });
+    await syncTotals(tx, merged.map((l) => l.variantId));
+    return new Map(merged.map((l) => [l.variantId, l.qty]));
+  }
   const taken = new Map();
   for (const { variantId, qty } of merged) {
     const variant = variants.get(variantId);
@@ -199,10 +239,15 @@ async function sellStock(tx, { lines, branch, info }) {
 async function reserveStock(tx, { lines, branch, info }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
-  for (const { variantId, qty } of merged) {
-    const variant = variants.get(variantId);
-    await gatherStock(tx, { variant, branch, qty, info });
-    await applyChange(tx, { variant, branch, reserved: qty, info: { ...info, type: MOVEMENT.ORDER_RESERVED } });
+  const reservation = { ...info, type: MOVEMENT.ORDER_RESERVED };
+  if (await hasAll(tx, merged, branch)) {
+    await applyChanges(tx, { changes: merged.map((l) => ({ variant: variants.get(l.variantId), reserved: l.qty })), branch, info: reservation });
+  } else {
+    for (const { variantId, qty } of merged) {
+      const variant = variants.get(variantId);
+      await gatherStock(tx, { variant, branch, qty, info });
+      await applyChange(tx, { variant, branch, reserved: qty, info: reservation });
+    }
   }
   await syncTotals(tx, merged.map((l) => l.variantId));
 }
@@ -211,9 +256,7 @@ async function reserveStock(tx, { lines, branch, info }) {
 async function releaseStock(tx, { lines, branch, info, type = MOVEMENT.ORDER_RELEASED }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
-  for (const { variantId, qty } of merged) {
-    await applyChange(tx, { variant: variants.get(variantId), branch, reserved: -qty, info: { ...info, type } });
-  }
+  await applyChanges(tx, { changes: merged.map((l) => ({ variant: variants.get(l.variantId), reserved: -l.qty })), branch, info: { ...info, type } });
   await syncTotals(tx, merged.map((l) => l.variantId));
 }
 
@@ -289,11 +332,7 @@ async function restoreCancelledStock(tx, { lines, branch, mode, info }) {
 async function fulfilStock(tx, { lines, branch, info }) {
   const merged = mergeLines(lines);
   const variants = await lockVariants(tx, merged.map((l) => l.variantId));
-  for (const { variantId, qty } of merged) {
-    await applyChange(tx, {
-      variant: variants.get(variantId), branch, onHand: -qty, reserved: -qty, info: { ...info, type: MOVEMENT.ORDER_FULFILLED },
-    });
-  }
+  await applyChanges(tx, { changes: merged.map((l) => ({ variant: variants.get(l.variantId), onHand: -l.qty, reserved: -l.qty })), branch, info: { ...info, type: MOVEMENT.ORDER_FULFILLED } });
   await syncTotals(tx, merged.map((l) => l.variantId));
 }
 
