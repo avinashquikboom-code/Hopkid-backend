@@ -24,7 +24,8 @@ function createDatabase({ PrismaClient, connectionString }) {
     max: 10,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
-    options: '-c timezone=UTC',
+    // Compiling a report query takes longer than running it at our size, so jit is off.
+    options: '-c timezone=UTC -c jit=off',
   });
   // An idle connection dropped by the server emits here; without a listener Node would exit.
   pool.on('error', (err) => console.error(`[database] idle connection error: ${err.message}`));

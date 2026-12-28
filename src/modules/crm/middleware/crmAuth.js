@@ -2,7 +2,7 @@
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const env = require('../../../config/env');
-const { crm } = require('../../../database');
+const { crm, crmPool } = require('../../../database');
 const { recordAudit } = require('../../../common/logging');
 const { unauthorized, forbidden } = require('../../../common/http/errors');
 const { bearerToken, sha256 } = require('../../../common/security/tokens');
@@ -29,28 +29,32 @@ const readToken = (token) => {
 
 const ACTIVITY_INTERVAL_MS = 60_000;
 
-/** The staff member behind an access token. Role and permissions are read fresh on every request. */
+const SESSION = `
+  SELECT s."revokedAt", s."expiresAt", s."lastActivityAt", u.id, u.username, u.name, u.email, u.active, u."roleId", u."branchId", u."warehouseAccess", r.name AS "roleName", r.permissions
+  FROM "CrmSession" s JOIN "CrmUser" u ON u.id = s."userId" JOIN "CrmRole" r ON r.id = u."roleId" WHERE s.id = $1`;
+
+/** The staff member behind an access token. Role and permissions are read fresh on every request, in one query. */
 async function verifyCrmAccess(token) {
   const claims = readToken(token);
   if (claims.domain !== 'CRM') throw unauthorized('Invalid CRM token domain');
-  const session = await crm.crmSession.findUnique({ where: { id: String(claims.sid || '') }, include: { user: { include: { role: true } } } });
+  const sessionId = String(claims.sid || '');
+  const { rows: [session] } = await crmPool.query(SESSION, [sessionId]);
   if (!session || session.revokedAt || session.expiresAt <= new Date()) throw unauthorized('CRM session expired');
-  const { user } = session;
-  if (!user.active) throw unauthorized('CRM account inactive or not found');
+  if (!session.active) throw unauthorized('CRM account inactive or not found');
   if (Date.now() - session.lastActivityAt.getTime() > ACTIVITY_INTERVAL_MS) {
-    await crm.crmSession.updateMany({ where: { id: session.id }, data: { lastActivityAt: new Date() } });
+    await crm.crmSession.updateMany({ where: { id: sessionId }, data: { lastActivityAt: new Date() } });
   }
   return {
-    id: user.id,
-    username: user.username,
-    name: user.name,
-    email: user.email,
-    roleId: user.roleId,
-    roleName: user.role.name,
-    branchId: user.branchId,
-    warehouseAccess: Array.isArray(user.warehouseAccess) ? user.warehouseAccess : [1],
-    permissions: user.role.permissions || {},
-    sessionId: session.id,
+    id: session.id,
+    username: session.username,
+    name: session.name,
+    email: session.email,
+    roleId: session.roleId,
+    roleName: session.roleName,
+    branchId: session.branchId,
+    warehouseAccess: Array.isArray(session.warehouseAccess) ? session.warehouseAccess : [1],
+    permissions: session.permissions || {},
+    sessionId,
   };
 }
 
