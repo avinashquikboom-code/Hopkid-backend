@@ -643,12 +643,27 @@ async function deleteFile(rawKey, { requestId = null } = {}) {
   }
 }
 
+async function revealS3Secret(field = 'secretAccessKey') {
+  const key = field === 'accessKeyId' ? 'accessKeyId' : 'secretAccessKey';
+  const runtime = await resolveS3Runtime();
+  const value = runtime[key];
+  if (!value) {
+    throw badRequest(
+      key === 'accessKeyId'
+        ? 'No AWS Access Key ID is configured.'
+        : 'No AWS Secret Access Key is configured.'
+    );
+  }
+  return { value, field: key, source: runtime.source };
+}
+
 module.exports = {
   SETTING_KEY,
   ALLOWED_MODULES,
   getS3ConfigPublic,
   saveS3Config,
   testS3Connection,
+  revealS3Secret,
   uploadFile,
   getObjectMetadata,
   getSignedDownloadUrl,
