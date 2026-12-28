@@ -1,6 +1,5 @@
 const express = require('express');
 const { handle } = require('../../../common/http/respond');
-const { sendCsv } = require('../../../common/http/csv');
 const { can, audit, findStaff, toPerson } = require('../shared/access');
 const { readMonth, readPeriod } = require('../shared/day');
 const commission = require('./commission.service');
@@ -8,14 +7,6 @@ const commission = require('./commission.service');
 const router = express.Router();
 
 router.get('/commission', can('commission'), handle(async (req, res) => res.json(await commission.report(req.crmUser, req.query, readPeriod(req.query)))));
-router.get('/commission/export', can('commission'), handle(async (req, res) => {
-  const period = readPeriod(req.query);
-  const { items } = await commission.report(req.crmUser, { ...req.query, group: 'employee', page: 1, limit: 500 }, period);
-  await audit(req, 'EXPORT', 'Commission', null, `Exported the commission from ${period.from} to ${period.to}`);
-  return sendCsv(res, 'commission', [
-    ['Code', (r) => r.employee.code], ['Name', (r) => r.employee.name], ['Store', (r) => r.employee.branch_name], ['Bills', (r) => r.bills], ['Quantity', (r) => r.quantity], ['Sales', (r) => r.sales], ['Taken back', (r) => r.returned], ['Commission', (r) => r.commission],
-  ], items);
-}));
 router.get('/commission/employees/:id', can('commission'), handle(async (req, res) => {
   const employee = await findStaff(req.crmUser, req.params.id);
   return res.json({ item: { employee: toPerson(employee), ...(await commission.summaryOf(employee.id, readPeriod(req.query))) } });

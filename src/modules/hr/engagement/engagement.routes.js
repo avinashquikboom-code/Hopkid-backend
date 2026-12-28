@@ -1,7 +1,6 @@
 const express = require('express');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
-const { sendCsv } = require('../../../common/http/csv');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { notFound } = require('../../../common/http/errors');
 const { can, audit, branchOf, readBranch } = require('../shared/access');
@@ -101,14 +100,6 @@ router.post('/surveys', can('engagement', 'canCreate'), handle(async (req, res) 
   return res.status(201).json({ item });
 }));
 router.get('/surveys/submissions', can('engagement'), handle(async (req, res) => res.json(await surveys.submissions(req.query))));
-router.get('/surveys/submissions/export', can('engagement'), handle(async (req, res) => {
-  const { items } = await surveys.submissions({ ...req.query, page: 1, limit: 5000 }, { maxLimit: 5000 });
-  await audit(req, 'EXPORT', 'HrSurveySubmission', null, 'Exported the partner forms');
-  return sendCsv(res, 'partner-forms', [
-    ['Code', (r) => r.code], ['Date', (r) => r.createdAt], ['Status', (r) => r.status], ['Organization', (r) => r.organization], ['Type', (r) => r.answers.organization_type], ['City', (r) => r.city], ['Contact', (r) => r.contact_name], ['Designation', (r) => r.answers.designation],
-    ['Mobile', (r) => r.mobile], ['Email', (r) => r.email], ['Interests', (r) => (r.answers.interests || []).join(', ')], ['Notes', (r) => r.answers.notes],
-  ], items);
-}));
 router.patch('/surveys/submissions/:id', can('engagement', 'canEdit'), handle(async (req, res) => {
   const item = await surveys.reviewSubmission(req.crmUser, req.params.id, req.body);
   await audit(req, 'UPDATE', 'HrSurveySubmission', item.id, `Changed the partner form ${item.code}`);

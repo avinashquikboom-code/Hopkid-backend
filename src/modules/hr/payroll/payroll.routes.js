@@ -1,7 +1,6 @@
 const express = require('express');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
-const { sendCsv } = require('../../../common/http/csv');
 const { idOf } = require('../../../common/validators/fields');
 const { can, audit, findStaff, orMissing } = require('../shared/access');
 const { readMonth } = require('../shared/day');
@@ -11,15 +10,6 @@ const router = express.Router();
 const monthName = ({ year, month }) => `${year}-${String(month).padStart(2, '0')}`;
 
 router.get('/payroll', can('payroll'), handle(async (req, res) => res.json(await payroll.listMonth(req.crmUser, req.query, readMonth(req.query)))));
-router.get('/payroll/export', can('payroll'), handle(async (req, res) => {
-  const period = readMonth(req.query);
-  const { items } = await payroll.listMonth(req.crmUser, { ...req.query, page: 1, limit: 500 }, period);
-  await audit(req, 'EXPORT', 'HrPayslip', null, `Exported the payroll of ${monthName(period)}`);
-  return sendCsv(res, `payroll-${monthName(period)}`, [
-    ['Code', (r) => r.employee.code], ['Name', (r) => r.employee.name], ['Store', (r) => r.employee.branch_name], ['Status', (r) => r.status], ['Present', (r) => r.present], ['Absent', (r) => r.absent], ['Payable days', (r) => r.payable_days],
-    ['Gross', (r) => r.gross], ['Earnings', (r) => r.total_earnings], ['Deductions', (r) => r.total_deductions], ['Net salary', (r) => r.net], ['Commission', (r) => r.commission], ['To pay', (r) => r.take_home],
-  ], items);
-}));
 router.get('/payroll/employees/:id', can('payroll'), handle(async (req, res) => {
   const employee = await findStaff(req.crmUser, req.params.id);
   return res.json({ item: await payroll.slipOf(employee, readMonth(req.query)) });

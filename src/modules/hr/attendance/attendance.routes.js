@@ -1,7 +1,6 @@
 const express = require('express');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
-const { sendCsv } = require('../../../common/http/csv');
 const { can, audit, findStaff, staffWhere } = require('../shared/access');
 const { listRequests, review } = require('../shared/review');
 const { notifyEmployee, decided } = require('../shared/notify');
@@ -18,17 +17,6 @@ router.put('/attendance', can('attendance', 'canEdit'), handle(async (req, res) 
 }));
 router.get('/attendance/register', can('attendance'), handle(async (req, res) => res.json(await attendance.register(req.crmUser, req.query, readMonth(req.query)))));
 
-const LETTERS = { PRESENT: 'P', HALF_DAY: 'HD', HALF_DAY_LEAVE: 'HL', ABSENT: 'A', PAID_LEAVE: 'PL', PART_PAID_LEAVE: 'PL', UNPAID_LEAVE: 'UL', HOLIDAY: 'H', HOLIDAY_WORKED: 'HW', WEEKLY_OFF: 'WO', WEEKLY_OFF_WORKED: 'WW', NOT_JOINED: '-', UPCOMING: '' };
-router.get('/attendance/register/export', can('attendance'), handle(async (req, res) => {
-  const { year, month } = readMonth(req.query);
-  const { items } = await attendance.register(req.crmUser, { ...req.query, page: 1, limit: 500 }, { year, month });
-  const days = items[0]?.days.map((d) => d.day) || [];
-  await audit(req, 'EXPORT', 'HrAttendance', null, `Exported the attendance register of ${month}/${year}`);
-  return sendCsv(res, `attendance-${year}-${String(month).padStart(2, '0')}`, [
-    ['Code', (r) => r.employee.code], ['Name', (r) => r.employee.name], ['Store', (r) => r.employee.branch_name], ...days.map((day, i) => [day.slice(8), (r) => LETTERS[r.days[i].status] ?? r.days[i].status]),
-    ['Present', (r) => r.totals.present], ['Late', (r) => r.totals.late], ['Half days', (r) => r.totals.half_days], ['Absent', (r) => r.totals.absent], ['Paid leave', (r) => r.totals.paid_leave], ['Unpaid leave', (r) => r.totals.unpaid_leave],
-  ], items);
-}));
 router.get('/attendance/employees/:id', can('attendance'), handle(async (req, res) => {
   const employee = await findStaff(req.crmUser, req.params.id);
   return res.json({ item: await attendance.monthOf(employee, readMonth(req.query)) });

@@ -98,6 +98,7 @@ test('a punch needs the store, counts once, and ends the day', { skip }, async (
   await asha.post('/me/attendance/break/end', {});
   assert.equal((await asha.post('/me/location', STORE)).item.tracking, true);
   assert.equal((await admin.get(`/locations?employee_id=${asha.id}`)).items.length, 1);
+  assert.equal((await admin.get(`/locations/${asha.id}/way?day=${new Date(Date.now() + 19_800_000).toISOString().slice(0, 10)}`)).item.points.length > 0, true);
   const { item } = await asha.post('/me/attendance/punch-out', STORE);
   assert.equal(item.status, 'ABSENT');
   await refused(asha.try('POST', '/me/attendance/punch-in', STORE), 409);
@@ -188,6 +189,7 @@ test('commission follows the bills as they are now', { skip }, async () => {
   assert.equal((await earned()).commission, 50);
   assert.equal((await asha.get(`/me/commission/bills/${bill.id}`)).item.lines.length, 4);
   await refused(ravi.try('GET', `/me/commission/bills/${bill.id}`), 404);
+  assert.equal((await hr.get(`/commission/employees/${asha.id}/bills/${bill.id}`)).item.lines.length, 4);
   await crm.crmInvoice.update({ where: { id: bill.id }, data: { salesman_id: ravi.id } });
   assert.equal((await earned()).commission, 0);
   await crm.crmInvoice.update({ where: { id: bill.id }, data: { salesman_id: asha.id, items: [line(2, 2000)] } });

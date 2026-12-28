@@ -444,7 +444,6 @@ GET /crm/hr/attendance
 PUT /crm/hr/attendance
 GET /crm/hr/attendance/employees/:id
 GET /crm/hr/attendance/register
-GET /crm/hr/attendance/register/export
 GET /crm/hr/bank-requests
 POST /crm/hr/bank-requests/:id/review
 GET /crm/hr/campaigns
@@ -457,7 +456,6 @@ GET /crm/hr/commission
 GET /crm/hr/commission/employees/:id
 GET /crm/hr/commission/employees/:id/bills
 GET /crm/hr/commission/employees/:id/bills/:invoiceId
-GET /crm/hr/commission/export
 GET /crm/hr/commission/rates
 POST /crm/hr/commission/rates
 DELETE /crm/hr/commission/rates/:id
@@ -578,7 +576,6 @@ GET /crm/hr/payroll
 POST /crm/hr/payroll/:id/reopen
 POST /crm/hr/payroll/approve
 GET /crm/hr/payroll/employees/:id
-GET /crm/hr/payroll/export
 POST /crm/hr/payroll/pay
 GET /crm/hr/public/surveys/:token
 POST /crm/hr/public/surveys/:token
@@ -604,7 +601,6 @@ DELETE /crm/hr/surveys/:id
 PUT /crm/hr/surveys/:id
 GET /crm/hr/surveys/submissions
 PATCH /crm/hr/surveys/submissions/:id
-GET /crm/hr/surveys/submissions/export
 GET /crm/hr/tasks
 POST /crm/hr/tasks
 DELETE /crm/hr/tasks/:id
