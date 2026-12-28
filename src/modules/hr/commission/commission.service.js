@@ -6,6 +6,9 @@
  * - goods that came back, on the day they came back, at the rate of the original bill.
  * + goods given in exchange.
  *
+ * A line belongs to the person who is named on it (sold_by_id), and otherwise to the salesperson of
+ * the bill, who can still be changed after the sale.
+ *
  * The rate of a line is the first of: the HR rate of its sub category, then what the CRM has on the
  * variant, the product, the sub category and the category, then the rate of the salesperson and
  * the default of the HR settings.
@@ -24,8 +27,9 @@ const int = (value) => `(CASE WHEN ${value} ~ '^[0-9]{1,9}$' THEN (${value})::in
 const isSale = `i.status NOT IN ('HOLD', 'CANCELLED')`;
 const returnedTo = `"CrmMasterRecord" m JOIN "CrmInvoice" i ON i.id = ${int("m.data->>'invoice_id'")}`;
 
-/** Who sold goods that came back. The salesperson of the bill can be changed later, so it comes before the one on the line. */
-const SELLER = `COALESCE(i.salesman_id, (SELECT ${int("o->>'salesman_id'")} FROM ${array('i.items')} o WHERE o->>'variant_id' = e->>'variant_id' LIMIT 1))`;
+/** Who sold goods that came back. A person named on the line itself comes first. */
+const lineSeller = (line) => `COALESCE(${int(`${line}->>'sold_by_id'`)}, i.salesman_id, ${int(`${line}->>'salesman_id'`)})`;
+const SELLER = `COALESCE((SELECT ${lineSeller('o')} FROM ${array('i.items')} o WHERE COALESCE(o->>'variant_id', o->>'item_code') = COALESCE(e->>'variant_id', e->>'item_code') LIMIT 1), i.salesman_id)`;
 const entry = ({ kind, reference = 'm.code', day, soldDay = day, seller, qty, amount, sign = '' }) =>
   `SELECT '${kind}' AS kind, i.id AS invoice_id, i.invoice_no, ${reference} AS reference, ${day} AS day, ${soldDay} AS sold_day, i.branch_id, i.branch_name, i.customer_name,
           ${seller} AS employee_id, ${int("e->>'variant_id'")} AS variant_id, e->>'product_name' AS product_name, ${sign}COALESCE(${qty}, 1) AS qty, ${sign}COALESCE(${amount}, 0) AS amount`;
@@ -33,7 +37,7 @@ const entry = ({ kind, reference = 'm.code', day, soldDay = day, seller, qty, am
 /** $1 first day, $2 last day, $3 employee ids or null, $4 default rate */
 const LINES = `
 WITH entries AS (
-  ${entry({ kind: 'SALE', reference: 'i.invoice_no', day: 'i.invoice_date', seller: `COALESCE(i.salesman_id, ${int("e->>'salesman_id'")})`, qty: num("e->>'qty'"), amount: `${num("e->>'net_amount'")}, ${num("e->>'total'")}` })}
+  ${entry({ kind: 'SALE', reference: 'i.invoice_no', day: 'i.invoice_date', seller: lineSeller('e'), qty: num("e->>'qty'"), amount: `${num("e->>'net_amount'")}, ${num("e->>'total'")}` })}
   FROM "CrmInvoice" i CROSS JOIN LATERAL ${array('i.items')} e
   WHERE ${isSale} AND i.invoice_date BETWEEN $1 AND $2
   UNION ALL
