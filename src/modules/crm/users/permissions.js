@@ -1,6 +1,7 @@
 const MODULES = [
   'dashboard', 'masters', 'inventory', 'contacts', 'purchase', 'stock_transfer', 'pos', 'sales', 'payments', 'reports', 'crm', 'gift_cards',
   'utilities', 'user_management', 'settings', 'manage', 'online_orders',
+  'hr_staff', 'hr_attendance', 'hr_leave', 'hr_payroll', 'hr_commission', 'hr_tasks', 'hr_engagement', 'hr_settings',
 ];
 
 const ACTIONS = { canView: 'can_view', canCreate: 'can_create', canEdit: 'can_edit', canDelete: 'can_delete' };
@@ -113,6 +114,14 @@ const PERMISSION_TREE = [
     { key: 'online_orders.orders', label: 'Orders' },
     { key: 'online_orders.live_products', label: 'Live Products' },
   ]},
+  { key: 'hr_staff', label: 'HR: Employees', children: [] },
+  { key: 'hr_attendance', label: 'HR: Attendance and Shifts', children: [] },
+  { key: 'hr_leave', label: 'HR: Leave and Holidays', children: [] },
+  { key: 'hr_payroll', label: 'HR: Payroll and Claims', children: [] },
+  { key: 'hr_commission', label: 'HR: Commission', children: [] },
+  { key: 'hr_tasks', label: 'HR: Tasks', children: [] },
+  { key: 'hr_engagement', label: 'HR: Policies, Campaigns and Surveys', children: [] },
+  { key: 'hr_settings', label: 'HR: Settings', children: [] },
 ];
 
 const ALL_CHILD_KEYS = new Set(PERMISSION_TREE.flatMap((g) => g.children.map((c) => c.key)));

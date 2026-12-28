@@ -1,12 +1,15 @@
 /** Orders that are ready for the courier. Used with a CRM login. */
 const express = require('express');
 const { handle } = require('../../common/http/respond');
+const { forbidden } = require('../../common/http/errors');
 const { authenticateCrm } = require('../crm/middleware/crmAuth');
 const orders = require('../orders/onlineOrder.service');
 
 const router = express.Router();
 router.get('/health', (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', status: 'UP' }));
 router.use(authenticateCrm);
+// Shop staff have an account for their own HR pages only.
+router.use((req, _res, next) => next(req.crmUser.roleName === 'Employee' ? forbidden('This page is for couriers.') : undefined));
 
 /** Couriers pick up at every store, so their list is not limited to one branch. */
 const EVERY_BRANCH = { roleName: 'Super Admin' };
