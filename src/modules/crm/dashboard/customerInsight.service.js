@@ -6,7 +6,7 @@
  * approved/completed walk-in sale returns (CrmMasterRecord: sale_returns) and
  * preventing double counting when an online order is referenced from POS.
  */
-const { crm } = require('../../../database');
+const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 
 const SEGMENT_DEFS = [
@@ -106,8 +106,14 @@ function scoreMonetary(amount, sortedTotals) {
     if (amount >= 2000) return 2;
     return 1;
   }
+  // Binary search for the first total that is not below the amount.
   let idx = 0;
-  while (idx < n && sortedTotals[idx] < amount) idx++;
+  let end = n;
+  while (idx < end) {
+    const middle = (idx + end) >>> 1;
+    if (sortedTotals[middle] < amount) idx = middle + 1;
+    else end = middle;
+  }
   const pct = (idx + 1) / n;
   if (pct >= 0.8) return 5;
   if (pct >= 0.6) return 4;
@@ -339,45 +345,28 @@ function aggregateCustomerInsights({ invoices, onlineOrders, returnRecords, cust
   };
 }
 
+/** Reads every sale of the period, so it asks for the few columns that count and nothing else. */
 async function loadInsightDataset(filters) {
-  const invoiceWhere = {
-    customer_id: { not: null },
-    status: { notIn: ['HOLD', 'EXPIRED_HOLD', 'CANCELLED', 'VOID'] },
-  };
-  if (filters.branchId) invoiceWhere.branch_id = filters.branchId;
-  if (filters.from || filters.to) {
-    invoiceWhere.invoice_date = {};
-    if (filters.from) invoiceWhere.invoice_date.gte = filters.from;
-    if (filters.to) invoiceWhere.invoice_date.lte = filters.to;
-  }
-
-  const orderWhere = {
-    customer_id: { not: null },
-    order_status: { notIn: ['CANCELLED', 'REJECTED', 'FAILED', 'RETURNED'] },
-  };
-  if (filters.branchId) orderWhere.assigned_branch_id = filters.branchId;
-  if (filters.from || filters.to) {
-    orderWhere.createdAt = {};
-    if (filters.from) orderWhere.createdAt.gte = new Date(`${filters.from}T00:00:00.000Z`);
-    if (filters.to) orderWhere.createdAt.lte = new Date(`${filters.to}T23:59:59.999Z`);
-  }
-
+  const read = async (sql, params = []) => (await crmPool.query(sql, params)).rows;
   const [invoices, onlineOrders, returnRecords, customers] = await Promise.all([
-    crm.crmInvoice.findMany({
-      where: invoiceWhere,
-      select: { id: true, invoice_no: true, ref_no: true, invoice_date: true, createdAt: true, customer_id: true, total_amount: true, status: true },
-    }),
-    crm.onlineOrder.findMany({
-      where: orderWhere,
-      select: { id: true, order_no: true, createdAt: true, customer_id: true, grand_total: true, order_status: true },
-    }),
-    crm.crmMasterRecord.findMany({
-      where: { collection: 'sale_returns' },
-      select: { id: true, data: true },
-    }),
-    crm.crmCustomer.findMany({
-      select: { id: true, name: true, mobile: true, email: true, membership_tier: true },
-    }),
+    read(
+      `SELECT id, invoice_no, ref_no, invoice_date, CASE WHEN invoice_date = '' THEN "createdAt" END AS "createdAt", customer_id, total_amount, status
+       FROM "CrmInvoice"
+       WHERE customer_id IS NOT NULL AND status NOT IN ('HOLD', 'EXPIRED_HOLD', 'CANCELLED', 'VOID')
+         AND ($1::int IS NULL OR branch_id = $1) AND ($2::text IS NULL OR invoice_date >= $2) AND ($3::text IS NULL OR invoice_date <= $3)
+       ORDER BY id`,
+      [filters.branchId, filters.from, filters.to]
+    ),
+    read(
+      `SELECT id, order_no, "createdAt", customer_id, grand_total, order_status
+       FROM "OnlineOrder"
+       WHERE customer_id IS NOT NULL AND order_status NOT IN ('CANCELLED', 'REJECTED', 'FAILED', 'RETURNED')
+         AND ($1::int IS NULL OR assigned_branch_id = $1) AND ($2::timestamp IS NULL OR "createdAt" >= $2) AND ($3::timestamp IS NULL OR "createdAt" <= $3)
+       ORDER BY id`,
+      [filters.branchId, filters.from && `${filters.from} 00:00:00.000`, filters.to && `${filters.to} 23:59:59.999`]
+    ),
+    read(`SELECT id, data - 'returned_items' - 'items' AS data FROM "CrmMasterRecord" WHERE collection = 'sale_returns' ORDER BY id`),
+    read('SELECT id, name, mobile, email, membership_tier FROM "CrmCustomer"'),
   ]);
 
   return aggregateCustomerInsights({ invoices, onlineOrders, returnRecords, customers, filters });

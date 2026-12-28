@@ -2,7 +2,7 @@
 const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
-const { BILLS, items, inPeriod } = require('../dashboard/dashboard.service');
+const { BILLS, items, inPeriod, variantIdOf } = require('../dashboard/dashboard.service');
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const INDIA_DAY = (col) => `to_char(${col} + INTERVAL '330 minutes', 'YYYY-MM-DD')`;
@@ -51,7 +51,7 @@ const RETURN_CTE = `WITH raw_returns AS (
   FROM "OnlineOrderReturn" r
   JOIN "OnlineOrder" o ON o.id = r.order_id
   CROSS JOIN LATERAL ${items('r.items')} e
-  LEFT JOIN "CrmVariant" v ON v.id::text = COALESCE(e->>'variant_id', e->>'variantId')
+  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("COALESCE(e->>'variant_id', e->>'variantId')")}
   LEFT JOIN "CrmProduct" p ON p.id = v.product_id
   LEFT JOIN "CrmMasterRecord" dept ON dept.id = p.department_id AND dept.collection = 'departments'
   WHERE r.status NOT IN ('REJECTED', 'CANCELLED')
@@ -93,7 +93,7 @@ const RETURN_CTE = `WITH raw_returns AS (
     COALESCE(m.data->>'created_by', 'POS') AS created_by
   FROM "CrmMasterRecord" m
   CROSS JOIN LATERAL ${items("m.data->'returned_items'")} e
-  LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
+  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("e->>'variant_id'")}
   LEFT JOIN "CrmProduct" p ON p.id = v.product_id
   LEFT JOIN "CrmMasterRecord" dept ON dept.id = p.department_id AND dept.collection = 'departments'
   WHERE m.collection = 'exchanges'
@@ -194,7 +194,7 @@ async function getSalesReturnItemRegister(query = {}) {
     crmPool.query(
       `${RETURN_CTE}
        SELECT * FROM calc ${whereSql}
-       ORDER BY ${sortCol} ${sortDir}, invoice_no DESC
+       ORDER BY ${sortCol} ${sortDir}, invoice_no DESC, item_code, product_name, net_amount
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, offset]
     ),
@@ -221,7 +221,7 @@ async function getSalesReturnItemRegister(query = {}) {
 async function getAllSalesReturnItemRegisterRows(query = {}) {
   const { params, whereSql } = buildReturnFilters(query);
   const { rows } = await crmPool.query(
-    `${RETURN_CTE} SELECT * FROM calc ${whereSql} ORDER BY date DESC, invoice_no DESC LIMIT 10000`,
+    `${RETURN_CTE} SELECT * FROM calc ${whereSql} ORDER BY date DESC, invoice_no DESC, item_code, product_name, net_amount LIMIT 10000`,
     params
   );
   return rows.map((r, i) => ({ sr_no: i + 1, ...r }));
@@ -238,7 +238,7 @@ const BRAND_SUMMARY_CTE = `WITH ${BILLS}, lines AS (
     COALESCE((e->>'net_amount')::float, (e->>'total')::float, COALESCE((e->>'qty')::float, 1) * COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, v.selling_price, 0)) AS net_amount
   FROM bills b
   CROSS JOIN LATERAL ${items('b.items')} e
-  LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
+  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("e->>'variant_id'")}
   LEFT JOIN "CrmProduct" p ON p.id = v.product_id
 ), grouped AS (
   SELECT
