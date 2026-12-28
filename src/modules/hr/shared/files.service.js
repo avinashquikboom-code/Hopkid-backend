@@ -49,7 +49,9 @@ async function readFile(id, user) {
   const owner = await crm.crmEmployee.findUnique({ where: { id: file.employee_id }, select: { userId: true, branchId: true } });
   if (owner?.userId === user.id) return file;
   const mayReview = ['hr_staff', 'hr_payroll', 'hr_tasks'].some((area) => hasCrmPermission(user, area, 'canView'));
-  if (mayReview && (!branchOf(user) || branchOf(user) === owner?.branchId)) return file;
+  // Who only decides on attendance sees what was sent with a correction, and no other paper.
+  const isProof = async () => hasCrmPermission(user, 'hr_attendance', 'canView') && Boolean(await crm.hrAttendanceCorrection.findFirst({ where: { proof_file_id: file.id }, select: { id: true } }));
+  if ((!branchOf(user) || branchOf(user) === owner?.branchId) && (mayReview || (await isProof()))) return file;
   // The same answer as for a file that does not exist, so that ids cannot be tried out.
   throw missing;
 }

@@ -303,6 +303,19 @@ test('tasks, files and closed parts of the app', { skip }, async () => {
   await refused(ravi.try('POST', '/me/expenses', { category: 'FOOD', amount: 10, day: days[1], description: 'x', receipt_file_id: file.id }), 400);
   assert.equal((await asha.post(`/me/tasks/${task.id}/updates`, { status: 'DONE', photo_file_id: file.id })).item.status, 'DONE');
 
+  // A paper with a correction opens for who decides on attendance, and other papers do not.
+  const { item: proof } = (await upload(png, asha.token)).body;
+  const now = day.dayOf(Date.now());
+  const { item: asked } = await asha.post('/me/corrections', { day: day.addDays(now, -1) >= `${now.slice(0, 7)}-01` ? day.addDays(now, -1) : now, status: 'PRESENT', reason: 'The phone was empty', proof_file_id: proof.id });
+  assert.equal(asked.proof_file_id, proof.id);
+  const role = await crm.crmRole.create({ data: { name: `Attendance ${stamp}`, permissions: { hr_attendance: { canView: true, canEdit: true } } } });
+  const login = { username: `att-${stamp}`, password: PASSWORD };
+  await api.must('POST', '/crm/users', { token: api.tokens.crm, body: { ...login, name: 'Attendance', email: `att-${stamp}@test.local`, roleId: role.id, branchId: branches[0].id } });
+  const reviewer = as((await api.must('POST', '/crm/auth/login', { body: login })).token);
+  assert.equal((await reviewer.try('GET', `/files/${proof.id}`)).status, 200);
+  assert.equal((await reviewer.try('GET', `/files/${file.id}`)).status, 404);
+  await refused(ravi.try('POST', '/me/corrections', { day: days[2], status: 'PRESENT', reason: 'Not my paper', proof_file_id: proof.id }), 400);
+
   await admin.put(`/employees/${asha.id}/features`, { features: { tasks: false } });
   await refused(asha.try('GET', '/me/tasks'), 403, /FEATURE_CLOSED/);
   const today = day.dayOf(Date.now());

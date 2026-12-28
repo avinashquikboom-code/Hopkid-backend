@@ -1104,6 +1104,8 @@ model HrAttendanceCorrection {
   requested_status    String?
   original            Json?
   reason              String
+  /// A picture or paper that shows it, sent by the employee.
+  proof_file_id       String?
   status              String      @default("PENDING")
   reviewed_by_id      Int?
   reviewed_by_name    String?

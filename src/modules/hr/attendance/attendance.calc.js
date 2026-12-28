@@ -87,7 +87,8 @@ function classifyMonth({ year, month, today, joiningDay, records = [], leaves = 
     const open = Boolean(record?.check_in && !record.check_out && day === today);
     const worked = Boolean(record) && (WORKED.has(record.status) || open);
     const leave = approved.find((l) => l.from_day <= day && day <= l.to_day);
-    const base = { day, check_in: record?.check_in ?? null, check_out: record?.check_out ?? null, is_late: Boolean(record?.is_late), is_remote: Boolean(record?.is_remote) };
+    const seconds = record?.check_in && record.check_out ? Math.max(0, Math.round((new Date(record.check_out) - new Date(record.check_in)) / 1000) - (record.break_seconds || 0)) : 0;
+    const base = { day, check_in: record?.check_in ?? null, check_out: record?.check_out ?? null, worked_seconds: seconds, is_late: Boolean(record?.is_late), is_remote: Boolean(record?.is_remote) };
     const put = (status, units, extra = {}) => ({ ...base, status, units, ...extra });
 
     if (joiningDay && day < joiningDay && !worked) {

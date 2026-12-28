@@ -5,6 +5,7 @@ const { badRequest, conflict, notFound } = require('../../../common/http/errors'
 const { parsePage, pageMeta } = require('../../../common/http/pagination');
 const { ACTIVE, PERSON, staffWhere, toPerson, nameOf } = require('../shared/access');
 const { dayOf, addDays, dayField, momentOf, monthRange, assertPeriod } = require('../shared/day');
+const { assertOwnFile } = require('../shared/files.service');
 const { getSettings, defaultShiftOf } = require('../shared/settings');
 const calc = require('./attendance.calc');
 
@@ -304,7 +305,7 @@ async function register(user, query, period) {
 
 // Corrections -----------------------------------------------------------------------------------
 
-const CORRECTION = { day: dayField({ required: true }), check_in: f.string({ max: 5, nullable: true }), check_out: f.string({ max: 5, nullable: true }), status: f.oneOf(['PRESENT', 'HALF_DAY']), reason: f.string({ required: true, min: 5, max: 500, message: 'Please describe what is wrong.' }) };
+const CORRECTION = { day: dayField({ required: true }), check_in: f.string({ max: 5, nullable: true }), check_out: f.string({ max: 5, nullable: true }), status: f.oneOf(['PRESENT', 'HALF_DAY']), proof_file_id: f.string({ max: 40, nullable: true }), reason: f.string({ required: true, min: 5, max: 500, message: 'Please describe what is wrong.' }) };
 
 async function requestCorrection(employee, body) {
   const input = parseFields(body, CORRECTION);
@@ -312,11 +313,12 @@ async function requestCorrection(employee, body) {
   if (input.day < addDays(today(), -62)) throw badRequest('Only the last two months can be corrected. Please talk to HR.');
   if (!input.check_in && !input.status) throw badRequest('Enter the right times or the right status.');
   const { from, to } = readTimes(input.day, input.check_in, input.check_out);
+  const proof = await assertOwnFile(input.proof_file_id, employee.id);
   await assertMonthOpen(crm, employee.id, input.day);
   if (await crm.hrAttendanceCorrection.findFirst({ where: { employee_id: employee.id, day: input.day, status: 'PENDING' } })) throw conflict('You already asked for a correction of this day.');
   const current = await crm.hrAttendance.findUnique({ where: { employee_id_day: { employee_id: employee.id, day: input.day } } });
   return crm.hrAttendanceCorrection.create({
-    data: { employee_id: employee.id, day: input.day, requested_check_in: from, requested_check_out: to, requested_status: input.status ?? null, reason: input.reason, original: current ? { check_in: current.check_in, check_out: current.check_out, status: current.status } : undefined },
+    data: { employee_id: employee.id, day: input.day, requested_check_in: from, requested_check_out: to, requested_status: input.status ?? null, reason: input.reason, proof_file_id: proof, original: current ? { check_in: current.check_in, check_out: current.check_out, status: current.status } : undefined },
   });
 }
 
