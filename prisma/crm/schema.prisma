@@ -33,6 +33,7 @@ model CrmAuditLog {
   @@index([branchId, createdAt])
   @@index([module, createdAt])
   @@index([status, createdAt])
+  @@index([entityType, entityId])
 }
 
 model CrmBarcodeScan {
@@ -108,6 +109,8 @@ model CrmCashControlLog {
   amount      Float
   notes       String?
   createdAt   DateTime @default(now())
+
+  @@index([register_id])
 }
 
 /// This model contains an expression index which requires additional setup for migrations. Visit https://pris.ly/d/expression-indexes for more info.
@@ -235,6 +238,8 @@ model CrmExpense {
   branch_id       Int?
   financial_year  String?
   vendor_name     String?
+
+  @@index([branch_id, createdAt])
 }
 
 model CrmInvoice {
@@ -273,6 +278,11 @@ model CrmInvoice {
   @@index([invoice_date(sort: Desc)], map: "idx_crm_invoice_date")
   @@index([payment_mode], map: "idx_crm_invoice_payment_mode")
   @@index([status], map: "idx_crm_invoice_status")
+  @@index([register_id])
+  @@index([customer_id, id(sort: Desc)])
+  @@index([branch_id, id(sort: Desc)])
+  @@index([createdAt])
+  @@index([created_by_name])
 }
 
 model CrmMasterRecord {
@@ -286,6 +296,7 @@ model CrmMasterRecord {
   updatedAt  DateTime @updatedAt
 
   @@index([collection, active])
+  @@index([collection, createdAt])
 }
 
 model CrmNotification {
@@ -315,6 +326,9 @@ model CrmPayment {
   branch_id      Int?
   financial_year String?
   invoice_id     Int?
+
+  @@index([branch_id, createdAt])
+  @@index([invoice_id])
 }
 
 model CrmPosRegister {
