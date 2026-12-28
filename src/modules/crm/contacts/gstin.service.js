@@ -378,6 +378,17 @@ async function testGstConnection({ requestId = null } = {}) {
   }
 }
 
+async function revealGstApiKey() {
+  const runtime = await resolveRuntimeConfig();
+  if (!runtime.apiKey) {
+    throw badRequest('No GSTINAPI.in API key is currently configured.');
+  }
+  return {
+    apiKey: runtime.apiKey,
+    source: runtime.source,
+  };
+}
+
 module.exports = {
   SETTING_KEY,
   SAMPLE_GSTIN,
@@ -387,4 +398,5 @@ module.exports = {
   getGstIntegrationConfigPublic,
   saveGstIntegrationConfig,
   testGstConnection,
+  revealGstApiKey,
 };

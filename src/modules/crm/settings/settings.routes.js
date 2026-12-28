@@ -57,6 +57,18 @@ router.post('/integrations/gstinapi/test', can('canEdit'), handle(async (req, re
   });
   return res.json(result);
 }));
+router.post('/integrations/gstinapi/reveal', can('canEdit'), handle(async (req, res) => {
+  const result = await gstinService.revealGstApiKey();
+  await recordCrmAudit({
+    req,
+    action: 'VIEW',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: gstinService.SETTING_KEY,
+    description: 'Authorized admin revealed/copied GSTINAPI.in API key',
+  });
+  return res.json({ success: true, apiKey: result.apiKey, source: result.source });
+}));
 
 // Dedicated WhatsApp Business integration endpoints
 router.get('/integrations/whatsapp', can('canView'), handle(async (_req, res) => {
@@ -102,6 +114,57 @@ router.post('/integrations/whatsapp/send-test', can('canEdit'), handle(async (re
     description: `Sent test WhatsApp message to ${result.to}`,
   });
   return res.json(result);
+}));
+router.post('/integrations/whatsapp/reveal', can('canEdit'), handle(async (req, res) => {
+  const field = req.body?.field === 'webhookVerifyToken' ? 'webhookVerifyToken' : 'accessToken';
+  const result = await messagingService.revealWhatsAppSecret(field);
+  await recordCrmAudit({
+    req,
+    action: 'VIEW',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: messagingService.WHATSAPP_KEY,
+    description: `Authorized admin revealed/copied WhatsApp ${field}`,
+  });
+  return res.json({ success: true, value: result.value, field, source: result.source });
+}));
+router.post('/integrations/msg91/reveal', can('canEdit'), handle(async (req, res) => {
+  const result = await messagingService.revealMsg91AuthKey();
+  await recordCrmAudit({
+    req,
+    action: 'VIEW',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: messagingService.MSG91_KEY,
+    description: 'Authorized admin revealed/copied MSG91 Auth Key',
+  });
+  return res.json({ success: true, value: result.value, source: result.source });
+}));
+router.post('/integrations/s3/reveal', can('canEdit'), handle(async (req, res) => {
+  const field = req.body?.field === 'accessKeyId' ? 'accessKeyId' : 'secretAccessKey';
+  const result = await s3Service.revealS3Secret(field);
+  await recordCrmAudit({
+    req,
+    action: 'VIEW',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: s3Service.SETTING_KEY,
+    description: `Authorized admin revealed/copied AWS S3 ${field}`,
+  });
+  return res.json({ success: true, value: result.value, field: result.field, source: result.source });
+}));
+router.post('/integrations/aws-s3/reveal', can('canEdit'), handle(async (req, res) => {
+  const field = req.body?.field === 'accessKeyId' ? 'accessKeyId' : 'secretAccessKey';
+  const result = await s3Service.revealS3Secret(field);
+  await recordCrmAudit({
+    req,
+    action: 'VIEW',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: s3Service.SETTING_KEY,
+    description: `Authorized admin revealed/copied AWS S3 ${field}`,
+  });
+  return res.json({ success: true, value: result.value, field: result.field, source: result.source });
 }));
 
 // Dedicated MSG91 SMS integration endpoints

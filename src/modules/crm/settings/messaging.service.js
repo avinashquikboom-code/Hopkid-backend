@@ -749,6 +749,22 @@ async function sendTestWhatsAppMessage({ countryCode = '+91', mobile = '', reque
   }
 }
 
+async function revealWhatsAppSecret(field = 'accessToken') {
+  const runtime = await resolveWhatsAppRuntime();
+  if (field === 'webhookVerifyToken') {
+    if (!runtime.webhookVerifyToken) throw badRequest('No WhatsApp Webhook Verify Token is configured.');
+    return { value: runtime.webhookVerifyToken, source: runtime.source };
+  }
+  if (!runtime.accessToken) throw badRequest('No WhatsApp Access Token is configured.');
+  return { value: runtime.accessToken, source: runtime.source };
+}
+
+async function revealMsg91AuthKey() {
+  const runtime = await resolveMsg91Runtime();
+  if (!runtime.authKey) throw badRequest('No MSG91 Auth Key is configured.');
+  return { value: runtime.authKey, source: runtime.source };
+}
+
 module.exports = {
   WHATSAPP_KEY,
   MSG91_KEY,
@@ -758,6 +774,8 @@ module.exports = {
   saveWhatsAppConfig,
   testWhatsAppConnection,
   sendTestWhatsAppMessage,
+  revealWhatsAppSecret,
+  revealMsg91AuthKey,
   getMsg91ConfigPublic,
   saveMsg91Config,
   testMsg91Connection,

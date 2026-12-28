@@ -9,6 +9,7 @@ const { recordAdminAudit } = require('../audit/audit.service');
 const { CATEGORIES, PROVIDERS } = require('./integrations.catalog');
 const { verifyS3Connection } = require('./s3Verify.service');
 const messagingService = require('../../crm/settings/messaging.service');
+const gstinService = require('../../crm/contacts/gstin.service');
 
 const router = express.Router();
 const view = requirePermission('integrations.view');
@@ -76,6 +77,72 @@ router.post('/whatsapp/send-test', manage, handle(async (req, res) => {
     requestId: req.requestId,
   });
   return ok(res, result);
+}));
+
+router.post('/whatsapp/reveal', manage, handle(async (req, res) => {
+  const field = req.body?.field === 'webhookVerifyToken' ? 'webhookVerifyToken' : 'accessToken';
+  const result = await messagingService.revealWhatsAppSecret(field);
+  await recordAdminAudit({
+    req,
+    action: 'VIEW',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: 'whatsapp',
+    description: `Authorized admin revealed/copied WhatsApp ${field}`,
+  });
+  return ok(res, { value: result.value, field, source: result.source });
+}));
+
+// Generic authorized reveal for any Ecommerce integration secret (including aws_s3, Razorpay, etc.)
+router.post('/:provider/reveal', manage, handle(async (req, res) => {
+  const provider = findProvider(req.params.provider);
+  const fieldKey = String(req.body?.field || '').trim();
+  const fieldDef = provider.fields.find((f) => f.key === fieldKey && f.secret);
+  if (!fieldDef) throw badRequest('Secret field not found for this integration.');
+  const row = await findRow(provider.provider);
+  const encrypted = row?.secretsEnc?.[fieldKey];
+  if (!encrypted) throw badRequest(`${fieldDef.label} is not configured.`);
+  const value = decrypt(encrypted);
+  if (!value) throw badRequest(`Unable to decrypt ${fieldDef.label}.`);
+  await audit(req, provider, 'VIEW', `Authorized admin revealed/copied ${fieldDef.label} of`);
+  return ok(res, { value, field: fieldKey });
+}));
+
+// Shared GSTINAPI.in configuration (single source of truth with CRM Admin)
+router.get('/gstinapi', view, handle(async (_req, res) => {
+  const config = await gstinService.getGstIntegrationConfigPublic();
+  return ok(res, { config });
+}));
+
+router.put('/gstinapi', manage, handle(async (req, res) => {
+  const config = await gstinService.saveGstIntegrationConfig(req.body || {});
+  await recordAdminAudit({
+    req,
+    action: 'UPDATE',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: gstinService.SETTING_KEY,
+    description: 'Updated shared GSTINAPI.in configuration',
+  });
+  return ok(res, { config });
+}));
+
+router.post('/gstinapi/test', manage, handle(async (req, res) => {
+  const result = await gstinService.testGstConnection({ requestId: req.requestId });
+  return ok(res, result);
+}));
+
+router.post('/gstinapi/reveal', manage, handle(async (req, res) => {
+  const result = await gstinService.revealGstApiKey();
+  await recordAdminAudit({
+    req,
+    action: 'VIEW',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: gstinService.SETTING_KEY,
+    description: 'Authorized admin revealed/copied GSTINAPI.in API key',
+  });
+  return ok(res, { apiKey: result.apiKey, source: result.source });
 }));
 
 router.get('/:provider', view, handle(async (req, res) => {
