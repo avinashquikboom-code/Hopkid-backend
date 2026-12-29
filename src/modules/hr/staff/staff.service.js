@@ -314,7 +314,7 @@ async function deleteMaster(kind, id) {
 async function options(user) {
   const own = branchOf(user);
   const [branches, departments, designations, shifts] = await Promise.all([
-    crm.crmBranch.findMany({ where: { active: 1, ...(own ? { id: own } : {}) }, select: { id: true, name: true, code: true, city: true }, orderBy: { name: 'asc' } }),
+    crm.crmBranch.findMany({ where: { active: 1, ...(own ? { id: own } : {}) }, select: { id: true, name: true, code: true, city: true, latitude: true, longitude: true }, orderBy: { name: 'asc' } }),
     crm.hrDepartment.findMany({ where: { active: true }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
     crm.hrDesignation.findMany({ where: { active: true }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
     crm.hrShift.findMany({ where: { active: true }, orderBy: { name: 'asc' } }),
