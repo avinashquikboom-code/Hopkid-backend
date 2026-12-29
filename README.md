@@ -38,4 +38,4 @@ Rename the new folder to the next number (`0004_what_changes`), then run `npm ru
 
 ## Where things are
 
-See [docs/BACKEND_MODULE_ARCHITECTURE.md](docs/BACKEND_MODULE_ARCHITECTURE.md). Deploys are described in [deploy/aws/README.md](deploy/aws/README.md): only the `production` branch deploys.
+See [docs/BACKEND_MODULE_ARCHITECTURE.md](docs/BACKEND_MODULE_ARCHITECTURE.md). How fast it is and how to measure that: [docs/PERFORMANCE.md](docs/PERFORMANCE.md). Deploys are described in [deploy/aws/README.md](deploy/aws/README.md): only the `production` branch deploys.

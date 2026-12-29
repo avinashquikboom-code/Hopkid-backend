@@ -84,7 +84,9 @@ async function overview(query) {
   return { metrics, changes: Object.fromEntries(Object.keys(metrics).map((k) => [k, changeOf(metrics[k], before[k])])), lastUpdatedAt: new Date() };
 }
 
-const localDay = (date) => new Intl.DateTimeFormat('en-CA', { timeZone: ZONE }).format(date);
+// One formatter for all: making one takes far more memory than using it, and a report formats thousands of dates.
+const DAY = new Intl.DateTimeFormat('en-CA', { timeZone: ZONE });
+const localDay = (date) => DAY.format(date);
 
 async function acquisition(query) {
   const period = readPeriod(query);

@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const env = require('../../config/env');
-const { main } = require('../../database');
+const { main, mainPool } = require('../../database');
 const { badRequest, forbidden, unauthorized } = require('../../common/http/errors');
 const { f, parseFields } = require('../../common/validators/fields');
 const { sha256, clientInfo } = require('../../common/security/tokens');
@@ -138,7 +138,12 @@ async function setPasswordWithToken(req, body) {
   await auditLogin(req, { user: reset.user, action: 'PASSWORD_RESET', status: 'SUCCESS', description: `${reset.user.fullName} set a new password` });
 }
 
-/** Checks an access token. The user, role and permissions are read fresh, so changes apply at once. */
+const SESSION = `
+  SELECT s."revokedAt", s."expiresAt", u.id, u."fullName", u.email, u."isActive", u."deletedAt", r.name AS "roleName", r.code AS "roleCode",
+         ARRAY(SELECT p.code FROM "EcomRolePermission" rp JOIN "EcomPermission" p ON p.id = rp."permissionId" WHERE rp."roleId" = r.id ORDER BY p.id) AS permissions
+  FROM "EcomAdminSession" s JOIN "User" u ON u.id = s."userId" JOIN "Role" r ON r.id = u."roleId" WHERE s.id = $1`;
+
+/** Checks an access token. The user, role and permissions are read fresh, in one query, so changes apply at once. */
 async function verifyAccess(token) {
   let claims;
   try {
@@ -147,9 +152,11 @@ async function verifyAccess(token) {
     throw unauthorized(SESSION_EXPIRED);
   }
   if (claims.domain !== DOMAIN) throw unauthorized('Please sign in to the ecommerce admin.');
-  const session = await main.ecomAdminSession.findUnique({ where: { id: String(claims.sid || '') }, include: { user: { include: WITH_ROLE } } });
-  if (!usable(session)) throw unauthorized(SESSION_EXPIRED);
-  return toAdmin(session.user, session.id);
+  const sessionId = String(claims.sid || '');
+  const { rows: [row] } = await mainPool.query(SESSION, [sessionId]);
+  if (!usable(row && { ...row, user: row })) throw unauthorized(SESSION_EXPIRED);
+  const role = { name: row.roleName, code: row.roleCode, permissions: row.permissions.map((code) => ({ permission: { code } })) };
+  return toAdmin({ ...row, role }, sessionId);
 }
 
 module.exports = { DOMAIN, WITH_ROLE, roleCode, permissionCodes, login, refresh, logout, logoutSession, setPasswordWithToken, verifyAccess };

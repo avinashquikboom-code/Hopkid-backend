@@ -7,14 +7,13 @@
 const { crm, crmTransaction } = require('../../../database');
 const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
 const { documentNumber, todayIso, money } = require('../../../common/utils/documentNumber');
-const { parsePage, pageMeta } = require('../../../common/http/pagination');
 const stock = require('../../inventory/stock.service');
 const { flatten } = require('../shared/records');
+const { returnsOfInvoices, findByKey, listRecords } = require('./returnRecords');
 const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 const { openRegister } = require('./register.service');
 
 const COLLECTION = 'sale_returns';
-const EXCHANGE_COLLECTION = 'exchanges';
 const WALLET_COLLECTION = 'wallet_transactions';
 
 const RETURN_REASONS = [
@@ -104,11 +103,7 @@ function canApproveReturns(user) {
 }
 
 /** Sums previously returned quantities from BOTH walk-in sale_returns AND exchanges. */
-async function getReturnedQtyAcrossModules(tx, invoiceId, invoiceNo) {
-  const rows = await tx.crmMasterRecord.findMany({
-    where: { collection: { in: [COLLECTION, EXCHANGE_COLLECTION] } },
-    select: { id: true, collection: true, data: true },
-  });
+function getReturnedQtyAcrossModules(rows) {
   const byVariant = new Map();
   const byCode = new Map();
   const previousReturns = [];
@@ -117,10 +112,6 @@ async function getReturnedQtyAcrossModules(tx, invoiceId, invoiceNo) {
     const d = row.data || {};
     const status = String(d.status || '').toUpperCase();
     if (['CANCELLED', 'REJECTED'].includes(status)) continue;
-
-    const sameId = invoiceId && Number(d.invoice_id) === Number(invoiceId);
-    const sameNo = invoiceNo && String(d.invoice_no || '').toUpperCase() === String(invoiceNo).toUpperCase();
-    if (!sameId && !sameNo) continue;
 
     if (row.collection === COLLECTION) {
       previousReturns.push({
@@ -147,8 +138,10 @@ async function getReturnedQtyAcrossModules(tx, invoiceId, invoiceNo) {
   return { byVariant, byCode, previousReturns };
 }
 
-async function enrichWalkinInvoice(tx, invoice) {
-  const { byVariant, byCode, previousReturns } = await getReturnedQtyAcrossModules(tx, invoice.id, invoice.invoice_no);
+const enrichWalkinInvoice = async (tx, invoice) => withRemaining(invoice, (await returnsOfInvoices(tx, [invoice])).get(invoice.id));
+
+function withRemaining(invoice, returns) {
+  const { byVariant, byCode, previousReturns } = getReturnedQtyAcrossModules(returns);
   const rawItems = Array.isArray(invoice.items) ? invoice.items : [];
   const items = rawItems.map((it, idx) => {
     const variantId = Number(it.variant_id) || null;
@@ -256,7 +249,8 @@ async function lookupWalkinInvoices(query = {}, user = null) {
   }
 
   const walkinOnly = invoices.filter(isWalkinInvoice).slice(0, 25);
-  return Promise.all(walkinOnly.map((inv) => enrichWalkinInvoice(crm, inv)));
+  const returns = await returnsOfInvoices(crm, walkinOnly);
+  return walkinOnly.map((inv) => withRemaining(inv, returns.get(inv.id)));
 }
 
 /** Creates a Walk-in Sale Return request with validation, inspection data, and approval gating. */
@@ -278,9 +272,7 @@ async function createReturn(body = {}, user) {
   }
 
   if (idempotencyKey) {
-    const existing = await crm.crmMasterRecord.findFirst({
-      where: { collection: COLLECTION, data: { path: ['idempotency_key'], equals: idempotencyKey } },
-    });
+    const existing = await findByKey(COLLECTION, idempotencyKey);
     if (existing) return { duplicate: true, item: flatten(existing) };
   }
 
@@ -780,35 +772,12 @@ async function cancelReturn(id, body = {}, user) {
   return flatten(updated);
 }
 
-async function listReturns(query = {}, user = null) {
-  const allowedBranchId = resolveAllowedBranchId(user, query.branch_id ?? query.branchId);
-  const paging = parsePage(query);
-  const all = await crm.crmMasterRecord.findMany({
-    where: { collection: COLLECTION },
-    orderBy: { id: 'desc' },
+const listReturns = async (query = {}, user = null) =>
+  listRecords(COLLECTION, query, {
+    branchId: resolveAllowedBranchId(user, query.branch_id ?? query.branchId),
+    dayField: 'return_date',
+    searchFields: ['return_no', 'invoice_no', 'customer_name', 'customer_mobile', 'return_reason'],
   });
-  const search = String(query.search || '').trim().toLowerCase();
-  const status = String(query.status || '').trim().toUpperCase();
-  const fromDate = String(query.fromDate || '').trim();
-  const toDate = String(query.toDate || '').trim();
-
-  const filtered = all.map(flatten).filter((r) => {
-    if (allowedBranchId && Number(r.branch_id) !== allowedBranchId) return false;
-    if (status && status !== 'ALL' && String(r.status || '').toUpperCase() !== status && String(r.refund_status || '').toUpperCase() !== status) {
-      return false;
-    }
-    if (fromDate && String(r.return_date || '') < fromDate) return false;
-    if (toDate && String(r.return_date || '') > toDate) return false;
-    if (search) {
-      const hay = `${r.return_no || ''} ${r.invoice_no || ''} ${r.customer_name || ''} ${r.customer_mobile || ''} ${r.return_reason || ''}`.toLowerCase();
-      if (!hay.includes(search)) return false;
-    }
-    return true;
-  });
-
-  const slice = filtered.slice(paging.skip, paging.skip + paging.take);
-  return { items: slice, pagination: pageMeta(paging, filtered.length), total: filtered.length };
-}
 
 async function getReturn(id, user = null) {
   const row = await crm.crmMasterRecord.findFirst({ where: { id: Number(id), collection: COLLECTION } });
@@ -840,9 +809,7 @@ async function createDirectReturn(body = {}, user) {
   }
 
   if (idempotencyKey) {
-    const existing = await crm.crmMasterRecord.findFirst({
-      where: { collection: COLLECTION, data: { path: ['idempotency_key'], equals: idempotencyKey } },
-    });
+    const existing = await findByKey(COLLECTION, idempotencyKey);
     if (existing) return { duplicate: true, item: flatten(existing) };
   }
 

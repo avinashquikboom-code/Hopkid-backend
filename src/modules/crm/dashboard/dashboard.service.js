@@ -4,6 +4,8 @@ const { money } = require('../../../common/utils/documentNumber');
 
 const DAY = /^\d{4}-\d{2}-\d{2}/;
 const items = (column) => `jsonb_array_elements(CASE WHEN jsonb_typeof(${column}) = 'array' THEN ${column} ELSE '[]' END)`;
+/** The variant id of a bill line as a number, so that the primary key finds the variant. Comparing ids as text reads the whole table for every bill. */
+const variantIdOf = (value) => `(CASE WHEN (${value}) ~ '^[0-9]{1,9}$' THEN (${value})::int END)`;
 
 function readFilter({ branchId, financialYear, fromDate, toDate }) {
   let from = DAY.test(fromDate) ? fromDate.slice(0, 10) : null;
@@ -17,41 +19,48 @@ function readFilter({ branchId, financialYear, fromDate, toDate }) {
 const inPeriod = (column) => `($2::text IS NULL OR ${column} >= $2) AND ($3::text IS NULL OR ${column} <= $3)`;
 const inBranch = (alias) => `($1::int IS NULL OR ${alias}.branch_id = $1 OR (${alias}.branch_id IS NULL AND ${alias}.branch_name = (SELECT name FROM "CrmBranch" WHERE id = $1)))`;
 const orNoBranch = (alias) => `($1::int IS NULL OR ${alias}.branch_id = $1 OR ${alias}.branch_id IS NULL)`;
-const BILLS = `bills AS (SELECT * FROM "CrmInvoice" i WHERE i.status NOT IN ('HOLD', 'CANCELLED') AND ${inBranch('i')} AND ${inPeriod('i.invoice_date')})`;
+// The bills are wide (items and adjustments), so a report that uses them twice is faster reading them twice than writing them all to a temporary file.
+const BILLS = `bills AS NOT MATERIALIZED (SELECT * FROM "CrmInvoice" i WHERE i.status NOT IN ('HOLD', 'CANCELLED') AND ${inBranch('i')} AND ${inPeriod('i.invoice_date')})`;
 const PURCHASES = `purchases AS (SELECT * FROM "CrmPurchase" p WHERE ${orNoBranch('p')} AND ${inPeriod('p.purchase_date')})`;
 
 async function query(sql, filter, extra = []) {
   return (await crmPool.query(sql, [filter.branchId, filter.from, filter.to, ...extra])).rows;
 }
 
+const sumOf = (column) => `COALESCE(SUM(${column}), 0)::float`;
 const sum = (column, from) => `(SELECT COALESCE(SUM(${column}), 0)::float FROM ${from})`;
 const count = (from) => `(SELECT COUNT(*)::int FROM ${from})`;
 
 async function totals(filter) {
   const [row] = await query(
     `WITH ${BILLS}, ${PURCHASES},
-     sold AS (
+     head AS (
+       SELECT ${sumOf('total_amount')} AS sales, COUNT(*)::int AS invoices, ${sumOf('due_amount')} AS "toReceive", COUNT(DISTINCT invoice_date)::int AS "activeDays" FROM bills
+     ),
+     lines AS (
        SELECT COALESCE((e->>'qty')::float, 0) AS qty,
               COALESCE((e->>'net_amount')::float, (e->>'total')::float, COALESCE((e->>'unit_price')::float, (e->>'unit_cost')::float, (e->>'selling_price')::float, (e->>'mrp')::float, 0) * COALESCE((e->>'qty')::float, 0)) AS revenue,
               COALESCE((e->>'purchase_price')::float, v.purchase_price, 0) * COALESCE((e->>'qty')::float, 0) AS cost
-       FROM bills CROSS JOIN LATERAL ${items('bills.items')} e LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
+       FROM bills CROSS JOIN LATERAL ${items('bills.items')} e LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("e->>'variant_id'")}
+     ),
+     sold AS (SELECT ${sumOf('qty')} AS "soldQuantity", ${sumOf('revenue')} AS revenue, ${sumOf('cost')} AS cost FROM lines),
+     bought AS (
+       SELECT ${sumOf('total_amount')} AS purchase, COUNT(*)::int AS "purchaseBills", ${sumOf('paid_amount')} AS paid, ${sumOf('due_amount')} AS "toPay",
+              ${sumOf(`(SELECT SUM((e->>'qty')::float) FROM ${items('purchases.items')} e)`)} AS "purchaseQuantity" FROM purchases
      ),
      stock AS (
-       SELECT l.on_hand AS qty, l.on_hand * v.purchase_price AS value FROM "CrmInventoryLevel" l JOIN "CrmVariant" v ON v.id = l.variant_id
+       SELECT ${sumOf('l.on_hand')} AS "stockQuantity", ${sumOf('l.on_hand * v.purchase_price')} AS "stockValue" FROM "CrmInventoryLevel" l JOIN "CrmVariant" v ON v.id = l.variant_id
        WHERE v.active = 1 AND ($1::int IS NULL OR l.branch_id = $1)
      )
-     SELECT ${sum('total_amount', 'bills')} AS sales, ${count('bills')} AS invoices, ${sum('due_amount', 'bills')} AS "toReceive", ${sum('qty', 'sold')} AS "soldQuantity",
-            ${sum('revenue', 'sold')} AS revenue, ${sum('cost', 'sold')} AS cost, (SELECT COUNT(DISTINCT invoice_date)::int FROM bills) AS "activeDays",
+     SELECT head.*, sold.*, bought.*, stock.*,
             ${count('"CrmCustomer" WHERE active = 1')} AS customers, ${count('"CrmSupplier" WHERE active = 1')} AS suppliers, ${count('"CrmProduct" WHERE active = 1')} AS products,
-            ${sum('total_amount', 'purchases')} AS purchase, ${count('purchases')} AS "purchaseBills", ${sum('paid_amount', 'purchases')} AS paid, ${sum('due_amount', 'purchases')} AS "toPay",
-            ${sum("(e->>'qty')::float", `purchases CROSS JOIN LATERAL ${items('purchases.items')} e`)} AS "purchaseQuantity",
             ${sum("(r.data->>'total_amount')::float", `"CrmMasterRecord" r WHERE r.collection = 'purchase-returns' AND ${inPeriod("r.data->>'return_date'")} AND ($1::int IS NULL OR r.data->>'branch_id' = $1::text)`)} AS "purchaseReturn",
             ${sum('x.amount', `"CrmExpense" x WHERE ${orNoBranch('x')} AND ${inPeriod('x.expense_date')}`)} AS expense,
-            ${sum('qty', 'stock')} AS "stockQuantity", ${sum('value', 'stock')} AS "stockValue",
             ${sum('g.expected_cash', `"CrmPosRegister" g WHERE g.status = 'OPEN' AND ${inBranch('g')}`)} AS "cashInHand",
             ${sum("NULLIF(b.data->>'current_balance', '')::float", `"CrmMasterRecord" b WHERE b.collection = 'banks' AND b.active = 1`)} AS "bankAccounts",
             ${count(`"OnlineOrder" o WHERE o.order_status <> 'CANCELLED' AND ($1::int IS NULL OR o.assigned_branch_id = $1) AND ${inPeriod(`to_char(o."createdAt" + INTERVAL '330 minutes', 'YYYY-MM-DD')`)}`)} AS "onlineOrders",
-            ${sum('f.amount', `"OnlineOrderRefund" f JOIN "OnlineOrder" o ON o.id = f.order_id WHERE f.processed_at IS NOT NULL AND ($1::int IS NULL OR o.assigned_branch_id = $1) AND ${inPeriod(`to_char(f.processed_at + INTERVAL '330 minutes', 'YYYY-MM-DD')`)}`)} AS "salesReturn"`,
+            ${sum('f.amount', `"OnlineOrderRefund" f JOIN "OnlineOrder" o ON o.id = f.order_id WHERE f.processed_at IS NOT NULL AND ($1::int IS NULL OR o.assigned_branch_id = $1) AND ${inPeriod(`to_char(f.processed_at + INTERVAL '330 minutes', 'YYYY-MM-DD')`)}`)} AS "salesReturn"
+     FROM head, sold, bought, stock`,
     filter
   );
   const grossProfit = row.revenue > 0 ? row.revenue - row.cost : 0;
@@ -118,7 +127,24 @@ async function paymentModes(filter) {
   return { totalAmount, modes: rows.map((r) => ({ ...r, percentage: totalAmount > 0 ? money((r.value / totalAmount) * 100) : 0 })) };
 }
 
-async function recentInvoices(filter, { page, limit, skip }, extraFilters = {}) {
+/** A bill of the list, with where its payment stands. */
+function toRecent(r) {
+  const paid = String(r.payment_status || '').toUpperCase() === 'PAID' && Number(r.due_amount || 0) <= 0;
+  const dueDate = r.adjustments?.dueDate || null;
+  const today = new Date().toISOString().slice(0, 10);
+  const overdue =
+    String(r.payment_status || '').toUpperCase() === 'OVERDUE' ||
+    (Number(r.due_amount || 0) > 0 && Boolean(dueDate) && String(dueDate).slice(0, 10) < today);
+  return {
+    ...r,
+    customer_mobile: r.adjustments?.customerMobile || r.customer_mobile || '',
+    due_date: dueDate,
+    computed_status: paid ? 'PAID' : overdue ? 'OVERDUE' : (String(r.payment_status || 'PENDING').toUpperCase() === 'PARTIAL' ? 'PARTIAL' : 'PENDING'),
+  };
+}
+
+/** With `listOnly` it returns just the bills, without the counts and the names for the filters. */
+async function recentInvoices(filter, { page: pageNo, limit, skip }, extraFilters = {}, { listOnly = false } = {}) {
   const params = [filter.branchId, filter.from, filter.to];
   const conditions = [];
 
@@ -174,11 +200,10 @@ async function recentInvoices(filter, { page, limit, skip }, extraFilters = {}) 
   const limitIdx = params.length + 1;
   const offsetIdx = params.length + 2;
 
+  const page = crmPool.query(`WITH ${BILLS} SELECT * FROM bills ${whereFiltered} ORDER BY id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`, dataParams).then((r) => r.rows);
+  if (listOnly) return { items: (await page).map(toRecent) };
   const [rows, [summaryRow], salesmanRows] = await Promise.all([
-    crmPool.query(
-      `WITH ${BILLS} SELECT * FROM bills ${whereFiltered} ORDER BY id DESC LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
-      dataParams
-    ).then((r) => r.rows),
+    page,
     crmPool.query(
       `WITH ${BILLS} SELECT
          COUNT(*)::int AS total,
@@ -196,20 +221,7 @@ async function recentInvoices(filter, { page, limit, skip }, extraFilters = {}) 
 
   const total = Number(summaryRow?.total || 0);
   return {
-    items: rows.map((r) => {
-      const paid = String(r.payment_status || '').toUpperCase() === 'PAID' && Number(r.due_amount || 0) <= 0;
-      const dueDate = r.adjustments?.dueDate || null;
-      const today = new Date().toISOString().slice(0, 10);
-      const overdue =
-        String(r.payment_status || '').toUpperCase() === 'OVERDUE' ||
-        (Number(r.due_amount || 0) > 0 && Boolean(dueDate) && String(dueDate).slice(0, 10) < today);
-      return {
-        ...r,
-        customer_mobile: r.adjustments?.customerMobile || r.customer_mobile || '',
-        due_date: dueDate,
-        computed_status: paid ? 'PAID' : overdue ? 'OVERDUE' : (String(r.payment_status || 'PENDING').toUpperCase() === 'PARTIAL' ? 'PARTIAL' : 'PENDING'),
-      };
-    }),
+    items: rows.map(toRecent),
     summary: {
       total,
       paid: Number(summaryRow?.paid || 0),
@@ -217,13 +229,13 @@ async function recentInvoices(filter, { page, limit, skip }, extraFilters = {}) 
       overdue: Number(summaryRow?.overdue || 0),
     },
     salesmen: salesmanRows.map((s) => s.name),
-    pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    pagination: { page: pageNo, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
   };
 }
 
 async function overview(params) {
   const filter = readFilter(params);
-  const [values, trend, payments, recent] = await Promise.all([totals(filter), salesTrend(filter, params.period), paymentModes(filter), recentInvoices(filter, { page: 1, limit: 10, skip: 0 })]);
+  const [values, trend, payments, recent] = await Promise.all([totals(filter), salesTrend(filter, params.period), paymentModes(filter), recentInvoices(filter, { page: 1, limit: 10, skip: 0 }, {}, { listOnly: true })]);
   return {
     kpis: KPIS.map(([key, label, format, route]) => ({ key, label, value: money(values[key]), format, route })),
     salesTrend: trend,
@@ -260,4 +272,4 @@ async function analytics(params) {
   return { purchaseVsSales, topSalesmen, inventory };
 }
 
-module.exports = { readFilter, periodOf, overview, analytics, salesTrend, paymentModes, recentInvoices, inBranch, orNoBranch, inPeriod, items, BILLS };
+module.exports = { readFilter, periodOf, overview, analytics, salesTrend, paymentModes, recentInvoices, inBranch, orNoBranch, inPeriod, items, variantIdOf, BILLS };

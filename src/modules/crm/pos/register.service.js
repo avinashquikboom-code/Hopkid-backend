@@ -137,63 +137,73 @@ async function list(query = {}, take = 50, user = null) {
 }
 
 async function findOpen(branchId) {
-  if (!branchId) return (await list({}, 200)).find((r) => r.status === 'OPEN') || null;
-  const register = await openRegister(crm, await resolveBranch(crm, branchId));
+  const register = branchId
+    ? await openRegister(crm, await resolveBranch(crm, branchId))
+    : (await crm.crmPosRegister.findMany({ orderBy: { id: 'desc' }, take: 200 })).find((r) => r.status === 'OPEN');
   return register ? (await present([register]))[0] : null;
 }
 
-/** Authoritative payment & cash calculation for a register session from real PostgreSQL records. */
-async function computeSummary(tx, register) {
-  const since = register.opened_at;
-  const until = register.closed_at || new Date();
-  const branchId = Number(register.branch_id) || null;
+/** What the summaries of these registers are worked out from. One query per table, however many registers there are. */
+async function loadSessions(tx, registers) {
+  if (!registers.length) return new Map();
+  const now = new Date();
+  const sessions = registers.map((register) => ({ register, branchId: Number(register.branch_id) || null, since: register.opened_at, until: register.closed_at || now }));
+  const ids = registers.map((r) => r.id);
+  const branchIds = [...new Set(sessions.map((s) => s.branchId).filter(Boolean))];
+  const period = {
+    gte: new Date(Math.min(...sessions.map((s) => s.since))),
+    lte: new Date(Math.max(...sessions.map((s) => s.until))),
+  };
 
   const [invoices, cashLogs, expenses, payments, returnRecords] = await Promise.all([
-    tx.crmInvoice.findMany({
-      where: {
-        register_id: register.id,
-        ...(branchId ? { branch_id: branchId } : {}),
-      },
-      select: {
-        id: true,
-        status: true,
-        payment_mode: true,
-        total_amount: true,
-        paid_amount: true,
-        due_amount: true,
-        adjustments: true,
-      },
-    }),
+    // Only the parts of `adjustments` that count: the rest of it is much larger.
+    tx.$queryRaw`
+      SELECT id, register_id, branch_id, status, payment_mode, total_amount, paid_amount, due_amount,
+             jsonb_build_object('payments', adjustments->'payments', 'redeemedLoyalty', adjustments->'redeemedLoyalty', 'redeemedCredits', adjustments->'redeemedCredits') AS adjustments
+      FROM "CrmInvoice" WHERE register_id = ANY(${ids}::int[])`,
     tx.crmCashControlLog.findMany({
-      where: { register_id: register.id },
+      where: { register_id: { in: ids } },
       orderBy: { id: 'desc' },
     }),
-    branchId
+    branchIds.length
       ? tx.crmExpense.findMany({
-          where: {
-            branch_id: branchId,
-            createdAt: { gte: since, lte: until },
-          },
-          select: { amount: true, payment_mode: true },
+          where: { branch_id: { in: branchIds }, createdAt: period },
+          select: { branch_id: true, createdAt: true, amount: true, payment_mode: true },
         })
       : [],
-    branchId
+    branchIds.length
       ? tx.crmPayment.findMany({
-          where: {
-            branch_id: branchId,
-            createdAt: { gte: since, lte: until },
-          },
-          select: { party_type: true, txn_type: true, amount: true, payment_mode: true },
+          where: { branch_id: { in: branchIds }, createdAt: period },
+          select: { branch_id: true, createdAt: true, party_type: true, txn_type: true, amount: true, payment_mode: true },
         })
       : [],
-    tx.crmMasterRecord.findMany({
-      where: {
-        collection: { in: ['sale_returns', 'exchanges'] },
-        createdAt: { gte: since, lte: until },
-      },
-      select: { id: true, collection: true, data: true, createdAt: true },
-    }),
+    tx.$queryRaw`
+      SELECT id, collection, "createdAt", data - 'returned_items' - 'exchange_items' - 'new_items' - 'items' AS data
+      FROM "CrmMasterRecord" WHERE collection IN ('sale_returns', 'exchanges') AND "createdAt" BETWEEN ${period.gte} AND ${period.lte} ORDER BY id`,
   ]);
+
+  const during = ({ since, until }) => (row) => row.createdAt >= since && row.createdAt <= until;
+  return new Map(
+    sessions.map((session) => {
+      const { register, branchId } = session;
+      const inSession = during(session);
+      const ofBranch = (row) => branchId && row.branch_id === branchId && inSession(row);
+      return [register.id, {
+        invoices: invoices.filter((i) => i.register_id === register.id && (!branchId || i.branch_id === branchId)),
+        cashLogs: cashLogs.filter((log) => log.register_id === register.id),
+        expenses: expenses.filter(ofBranch),
+        payments: payments.filter(ofBranch),
+        returnRecords: returnRecords.filter(inSession),
+      }];
+    })
+  );
+}
+
+const computeSummary = async (tx, register) => summarise(register, (await loadSessions(tx, [register])).get(register.id));
+
+/** Authoritative payment & cash calculation for a register session from real PostgreSQL records. */
+function summarise(register, { invoices, cashLogs, expenses, payments, returnRecords }) {
+  const branchId = Number(register.branch_id) || null;
 
   let grossSalesP = 0;
   let cashPaymentP = 0;
@@ -707,8 +717,9 @@ async function getConsolidatedSummary(query = {}, user = null) {
     cash_difference: 0,
   };
 
+  const sessions = await loadSessions(crm, registers);
   for (const reg of registers) {
-    const { savedDraft: _ignored, ...s } = await computeSummary(crm, reg);
+    const { savedDraft: _ignored, ...s } = summarise(reg, sessions.get(reg.id));
     for (const k of [
       'opening_cash', 'added_cash', 'cash_payment', 'card_payment', 'upi_payment',
       'ecommerce_payment', 'wallet_payment', 'sales_return', 'cash_refund', 'bank_refund',

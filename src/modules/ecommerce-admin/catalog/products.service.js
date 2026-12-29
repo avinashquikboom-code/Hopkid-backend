@@ -276,8 +276,31 @@ async function list(query) {
   return { data: rows.map(toProduct), meta };
 }
 
-const exportRows = async (query) =>
-  (await crm.crmProduct.findMany({ where: buildWhere(query), orderBy: orderOf(query), include: ADMIN_INCLUDE, take: EXPORT_LIMIT })).map(toProduct);
+/** Only what the file shows. Whole products with their stock per branch would not fit in memory. */
+async function exportRows(query) {
+  const rows = await crm.crmProduct.findMany({
+    where: buildWhere(query),
+    orderBy: orderOf(query),
+    take: EXPORT_LIMIT,
+    select: {
+      name: true, sku: true, barcode: true, category_id: true, category_name: true, brand_id: true, brand_name: true, mrp: true, selling_price: true, total_stock: true, status: true,
+      variants: { orderBy: { id: 'asc' }, take: 1, select: { item_code: true, barcode: true } },
+      _count: { select: { variants: true } },
+    },
+  });
+  return rows.map((p) => ({
+    name: p.name,
+    primarySku: p.variants[0]?.item_code || p.sku,
+    primaryBarcode: p.variants[0]?.barcode || p.barcode,
+    category: reference(p.category_id, p.category_name),
+    brand: reference(p.brand_id, p.brand_name),
+    mrp: p.mrp,
+    basePrice: p.selling_price,
+    totalStock: p.total_stock,
+    variantCount: p._count.variants,
+    status: p.status,
+  }));
+}
 
 async function stats() {
   const count = (where) => crm.crmProduct.count({ where });

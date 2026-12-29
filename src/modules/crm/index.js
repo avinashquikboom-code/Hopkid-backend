@@ -42,6 +42,8 @@ router.use('/settings', require('./settings/settings.routes'));
 router.use('/vouchers', require('./vouchers/vouchers.routes'));
 router.use('/discounts', require('./discounts/discounts.routes'));
 router.use('/hr', require('../hr'));
+router.use('/accounting', require('./accounting/accounting.routes'));
+router.use('/audit-compliance', require('./audit/audit.routes'));
 
 const voucherStyles = express.Router();
 addMasterRoutes(voucherStyles.use(authenticateCrm), '', { collectionOf: () => 'voucher-styles', permission: 'gift_cards' });

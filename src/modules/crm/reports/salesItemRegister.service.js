@@ -2,7 +2,7 @@
 const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
-const { BILLS, items } = require('../dashboard/dashboard.service');
+const { BILLS, items, variantIdOf } = require('../dashboard/dashboard.service');
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const DMY = /^(\d{2})\/(\d{2})\/(\d{4})$/;
@@ -50,7 +50,7 @@ const BASE_CTE = `WITH ${BILLS}, raw_lines AS (
     COALESCE(b.created_by_name, 'POS') AS created_by
   FROM bills b
   CROSS JOIN LATERAL ${items('b.items')} e
-  LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
+  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("e->>'variant_id'")}
   LEFT JOIN "CrmProduct" p ON p.id = v.product_id
   LEFT JOIN "CrmMasterRecord" dept ON dept.id = p.department_id AND dept.collection = 'departments'
 ), calc AS (
@@ -159,7 +159,7 @@ async function getSalesItemRegister(query = {}) {
   const dataParams = [...params, limit, offset];
   const dataSql = `${BASE_CTE}
     SELECT * FROM calc ${searchSql}
-    ORDER BY ${sortCol} ${sortDir}, invoice_no DESC
+    ORDER BY ${sortCol} ${sortDir}, invoice_no DESC, item_code, product_name, net_amount
     LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
 
   const [sumRes, rowsRes] = await Promise.all([
@@ -217,7 +217,7 @@ async function getAllSalesItemRegisterRows(query = {}) {
   const { rows } = await crmPool.query(
     `${BASE_CTE}
      SELECT * FROM calc ${searchSql}
-     ORDER BY date DESC, invoice_no DESC
+     ORDER BY date DESC, invoice_no DESC, item_code, product_name, net_amount
      LIMIT 10000`,
     params
   );

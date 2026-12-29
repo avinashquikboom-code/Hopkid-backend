@@ -79,12 +79,20 @@ async function buildWhere(query, user) {
   return { AND: and };
 }
 
+/** Everybody who ever made a bill. It walks along the index from name to name, because reading every bill for a dozen names is slow. */
+const CREATORS = `
+  WITH RECURSIVE names AS (
+    (SELECT created_by_name AS name FROM "CrmInvoice" WHERE created_by_name IS NOT NULL ORDER BY created_by_name LIMIT 1)
+    UNION ALL
+    SELECT (SELECT i.created_by_name FROM "CrmInvoice" i WHERE i.created_by_name > names.name ORDER BY i.created_by_name LIMIT 1) FROM names WHERE names.name IS NOT NULL
+  ) SELECT name FROM names WHERE name <> '' ORDER BY name`;
+
 async function list(query, user) {
   const [{ rows, meta }, creators] = await Promise.all([
     buildWhere(query, user).then((where) => findPage(crm.crmInvoice, query, { where, orderBy: { id: 'desc' } })),
-    crm.crmInvoice.findMany({ where: { created_by_name: { not: null } }, distinct: ['created_by_name'], select: { created_by_name: true }, orderBy: { created_by_name: 'asc' } }),
+    crmPool.query(CREATORS),
   ]);
-  return { items: await attach(rows), ...meta, filters: { createdByOptions: creators.map((c) => c.created_by_name).filter(Boolean) } };
+  return { items: await attach(rows), ...meta, filters: { createdByOptions: creators.rows.map((c) => c.name) } };
 }
 
 /** By id or bill number. */

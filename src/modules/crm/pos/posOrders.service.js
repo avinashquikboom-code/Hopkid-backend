@@ -37,6 +37,20 @@ function normalizeOnlineChannel(channel) {
   return raw;
 }
 
+/** The rows are filtered and counted without their goods, which only the page that is shown needs. */
+const NO_ITEMS = { item_count: 0, items: [] };
+async function withItems(rows) {
+  const idsOf = (type) => rows.filter((r) => r.record_type === type).map((r) => r.id);
+  const read = (model, ids) => (ids.length ? model.findMany({ where: { id: { in: ids } }, select: { id: true, items: true } }) : []);
+  const [invoices, orders] = await Promise.all([read(crm.crmInvoice, idsOf('POS_INVOICE')), read(crm.onlineOrder, idsOf('ONLINE_ORDER'))]);
+  const itemsOf = { POS_INVOICE: new Map(invoices.map((i) => [i.id, i.items])), ONLINE_ORDER: new Map(orders.map((o) => [o.id, o.items])) };
+  return rows.map((row) => {
+    const stored = itemsOf[row.record_type].get(row.id);
+    const items = Array.isArray(stored) ? stored : [];
+    return { ...row, item_count: items.reduce((sum, it) => sum + (Number(it.qty) || 1), 0), items };
+  });
+}
+
 function mapInvoiceRow(inv, branchById, customerById) {
   const total = money(inv.total_amount);
   const paid = money(inv.paid_amount);
@@ -46,7 +60,6 @@ function mapInvoiceRow(inv, branchById, customerById) {
   const paymentStatus = String(inv.payment_status || (due <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'DUE')).toUpperCase();
   const branch = inv.branch_id ? branchById.get(inv.branch_id) : null;
   const customer = inv.customer_id ? customerById.get(inv.customer_id) : null;
-  const items = Array.isArray(inv.items) ? inv.items : [];
 
   return {
     row_id: `POS:${inv.id}`,
@@ -69,8 +82,7 @@ function mapInvoiceRow(inv, branchById, customerById) {
     total_amount: total,
     paid_amount: paid,
     due_amount: due,
-    item_count: items.reduce((sum, it) => sum + (Number(it.qty) || 1), 0),
-    items,
+    ...NO_ITEMS,
     delivery_address: null,
     delivery_agent_name: null,
     delivery_status: null,
@@ -89,7 +101,6 @@ function mapOnlineOrderRow(ord) {
   const orderStatus = String(ord.order_status || 'PENDING_STORE_ASSIGNMENT').toUpperCase();
   const isClosedUnpaid = CLOSED_UNPAID_STATUSES.includes(orderStatus) || paymentStatus === 'REFUNDED';
   const due = isClosedUnpaid || paymentStatus === 'PAID' ? 0 : Math.max(0, money(total - paid));
-  const items = Array.isArray(ord.items) ? ord.items : [];
 
   return {
     row_id: `ONLINE:${ord.id}`,
@@ -112,8 +123,7 @@ function mapOnlineOrderRow(ord) {
     total_amount: total,
     paid_amount: paid,
     due_amount: due,
-    item_count: items.reduce((sum, it) => sum + (Number(it.qty) || 1), 0),
-    items,
+    ...NO_ITEMS,
     delivery_address: ord.delivery_address || null,
     delivery_agent_name: ord.delivery_agent_name || null,
     delivery_status: ord.delivery_status || null,
@@ -289,7 +299,6 @@ async function listCombinedPosOrders({ query = {}, user = null, requestId = null
             due_amount: true,
             payment_status: true,
             status: true,
-            items: true,
             ref_no: true,
             notes: true,
             cancel_reason: true,
@@ -312,7 +321,6 @@ async function listCombinedPosOrders({ query = {}, user = null, requestId = null
             customer_mobile: true,
             customer_email: true,
             delivery_address: true,
-            items: true,
             subtotal: true,
             discount_amount: true,
             shipping_charges: true,
@@ -384,7 +392,7 @@ async function listCombinedPosOrders({ query = {}, user = null, requestId = null
   const totalPages = Math.max(1, Math.ceil(total / limit));
   const safePage = Math.min(page, totalPages);
   const start = (safePage - 1) * limit;
-  const items = merged.slice(start, start + limit);
+  const items = await withItems(merged.slice(start, start + limit));
 
   console.info(JSON.stringify({
     level: 'info',

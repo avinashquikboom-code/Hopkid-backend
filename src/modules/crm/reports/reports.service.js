@@ -2,7 +2,7 @@
 const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
-const { BILLS, inPeriod, orNoBranch, items } = require('../dashboard/dashboard.service');
+const { BILLS, inPeriod, orNoBranch, items, variantIdOf } = require('../dashboard/dashboard.service');
 
 const MAX_ROWS = 5000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -27,7 +27,7 @@ const LINES = `lines AS (
            COALESCE((e->>'tax_amount')::float, 0) AS tax,
            COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, (e->>'mrp')::float, 0) AS price
   ) q
-  LEFT JOIN "CrmVariant" v ON v.id::text = e->>'variant_id'
+  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("e->>'variant_id'")}
   LEFT JOIN "CrmProduct" p ON p.id = v.product_id
 )`;
 
@@ -43,7 +43,7 @@ const RETURNED = `returned AS (
   FROM "OnlineOrderReturn" r
   JOIN "OnlineOrder" o ON o.id = r.order_id
   CROSS JOIN LATERAL ${items('r.items')} e
-  LEFT JOIN "CrmVariant" v ON v.id::text = COALESCE(e->>'variant_id', e->>'variantId')
+  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("COALESCE(e->>'variant_id', e->>'variantId')")}
   LEFT JOIN "CrmProduct" p ON p.id = v.product_id
   WHERE r.status NOT IN ('REJECTED', 'CANCELLED')
     AND ($1::int IS NULL OR o.assigned_branch_id = $1)
@@ -87,7 +87,7 @@ const REPORTS = {
     SELECT invoice_no, invoice_date AS date, customer_name AS customer, customer_mobile AS mobile,
            item_code, product, brand, qty, ${rupees('mrp')} AS mrp, ${rupees('discount')} AS discount,
            ${rupees('tax')} AS tax, ${rupees('net')} AS net_amount, salesman, branch_name AS branch, payment_status
-    FROM lines ORDER BY date DESC, invoice_no DESC`,
+    FROM lines ORDER BY date DESC, invoice_no DESC, item_code, product, net_amount`,
 
   'sales-item-register-brand': `WITH ${BILLS}, ${LINES}
     SELECT brand, COUNT(DISTINCT invoice_no)::int AS bills, COUNT(*)::int AS items_sold,
@@ -104,7 +104,7 @@ const REPORTS = {
       SELECT day, 'RETURN', order_no, customer_name, branch_name, brand, item_code, product,
              -qty, ${rupees('-qty * price')}, return_status
       FROM returned
-    ) x ORDER BY date DESC, document DESC`,
+    ) x ORDER BY date DESC, document DESC, item_code, product, amount`,
 
   'sales-return-item-register-brand': `WITH ${BILLS}, ${LINES}, ${RETURNED}
     SELECT brand,

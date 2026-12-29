@@ -2,6 +2,7 @@ const MODULES = [
   'dashboard', 'masters', 'inventory', 'contacts', 'purchase', 'stock_transfer', 'pos', 'sales', 'payments', 'reports', 'crm', 'gift_cards',
   'utilities', 'user_management', 'settings', 'manage', 'online_orders',
   'hr_staff', 'hr_attendance', 'hr_leave', 'hr_payroll', 'hr_commission', 'hr_tasks', 'hr_engagement', 'hr_settings',
+  'accounting', 'audit_compliance',
 ];
 
 const ACTIONS = { canView: 'can_view', canCreate: 'can_create', canEdit: 'can_edit', canDelete: 'can_delete' };
@@ -122,6 +123,36 @@ const PERMISSION_TREE = [
   { key: 'hr_tasks', label: 'HR: Tasks', children: [] },
   { key: 'hr_engagement', label: 'HR: Policies, Campaigns and Surveys', children: [] },
   { key: 'hr_settings', label: 'HR: Settings', children: [] },
+  { key: 'accounting', label: 'Accountant Department (HQ)', children: [
+    { key: 'accounting.dashboard', label: 'Accountant Dashboard' },
+    { key: 'accounting.sales', label: 'Sales & Invoices' },
+    { key: 'accounting.purchases', label: 'Purchase & Bills' },
+    { key: 'accounting.payments', label: 'Payments & Receipts' },
+    { key: 'accounting.receivables', label: 'Customer Receivables' },
+    { key: 'accounting.payables', label: 'Supplier Payables' },
+    { key: 'accounting.notes', label: 'Credit Notes / Debit Notes' },
+    { key: 'accounting.expenses', label: 'Expenses' },
+    { key: 'accounting.gst', label: 'GST & Taxation' },
+    { key: 'accounting.bank_recon', label: 'Bank Reconciliation' },
+    { key: 'accounting.reports', label: 'Financial Reports' },
+    { key: 'accounting.audit', label: 'Audit Logs' },
+    { key: 'accounting.approve_adjustments', label: 'Approve Financial Adjustments' },
+  ]},
+  { key: 'audit_compliance', label: 'Audit & Compliance', children: [
+    { key: 'audit_compliance.internal', label: 'Internal Audit' },
+    { key: 'audit_compliance.external_ca', label: 'External / CA Audit' },
+    { key: 'audit_compliance.gst', label: 'GST Audit & Reconciliation' },
+    { key: 'audit_compliance.purchase_sales', label: 'Purchase & Sales Audit' },
+    { key: 'audit_compliance.payment_bank', label: 'Payment & Bank Audit' },
+    { key: 'audit_compliance.expense', label: 'Expense Audit' },
+    { key: 'audit_compliance.inventory_stock', label: 'Inventory & Stock Audit' },
+    { key: 'audit_compliance.tax', label: 'Tax Audit & Compliance' },
+    { key: 'audit_compliance.findings', label: 'Audit Observations & Findings' },
+    { key: 'audit_compliance.documents', label: 'Audit Documents & Evidence' },
+    { key: 'audit_compliance.trail', label: 'Audit Trail & Activity Logs' },
+    { key: 'audit_compliance.reports', label: 'Audit Reports & Export' },
+    { key: 'audit_compliance.ca_signoff', label: 'CA Review Sign-off' },
+  ]},
 ];
 
 const ALL_CHILD_KEYS = new Set(PERMISSION_TREE.flatMap((g) => g.children.map((c) => c.key)));

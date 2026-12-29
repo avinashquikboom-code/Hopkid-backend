@@ -9,6 +9,7 @@ const { documentNumber, todayIso, money } = require('../../../common/utils/docum
 const { parsePage, pageMeta } = require('../../../common/http/pagination');
 const stock = require('../../inventory/stock.service');
 const { flatten } = require('../shared/records');
+const { returnsOfInvoices, findByKey, listRecords } = require('./returnRecords');
 const { isUnrestrictedAdmin } = require('../../orders/onlineOrder.service');
 
 const COLLECTION = 'exchanges';
@@ -27,11 +28,7 @@ const toNum = (v, fallback = 0) => {
 };
 
 /** Sums previously returned quantities per variant_id/item_code across BOTH exchanges and walk-in sale returns. */
-async function getReturnedQtyMap(tx, invoiceId, invoiceNo) {
-  const rows = await tx.crmMasterRecord.findMany({
-    where: { collection: { in: [COLLECTION, 'sale_returns'] } },
-    select: { id: true, collection: true, data: true },
-  });
+function getReturnedQtyMap(rows) {
   const byVariant = new Map();
   const byCode = new Map();
   const previousExchanges = [];
@@ -39,9 +36,6 @@ async function getReturnedQtyMap(tx, invoiceId, invoiceNo) {
     const d = row.data || {};
     const rowStatus = String(d.status || '').toUpperCase();
     if (rowStatus === 'CANCELLED' || rowStatus === 'REJECTED') continue;
-    const sameId = invoiceId && Number(d.invoice_id) === Number(invoiceId);
-    const sameNo = invoiceNo && String(d.invoice_no || '').toUpperCase() === String(invoiceNo).toUpperCase();
-    if (!sameId && !sameNo) continue;
     if (row.collection === COLLECTION) {
       previousExchanges.push({
         id: row.id,
@@ -69,8 +63,10 @@ async function getReturnedQtyMap(tx, invoiceId, invoiceNo) {
 }
 
 /** Formats an invoice with line-level returnable quantities and original pricing/tax. */
-async function enrichInvoiceForReturn(tx, invoice) {
-  const { byVariant, byCode, previousExchanges } = await getReturnedQtyMap(tx, invoice.id, invoice.invoice_no);
+const enrichInvoiceForReturn = async (tx, invoice) => withReturnable(invoice, (await returnsOfInvoices(tx, [invoice])).get(invoice.id));
+
+function withReturnable(invoice, returns) {
+  const { byVariant, byCode, previousExchanges } = getReturnedQtyMap(returns);
   const rawItems = Array.isArray(invoice.items) ? invoice.items : [];
   const items = rawItems.map((it, idx) => {
     const variantId = Number(it.variant_id) || null;
@@ -200,7 +196,8 @@ async function lookupInvoices(query = {}, user = null) {
     return true;
   });
 
-  const enrichedAll = await Promise.all(searched.map((inv) => enrichInvoiceForReturn(crm, inv)));
+  const returns = await returnsOfInvoices(crm, searched);
+  const enrichedAll = searched.map((inv) => withReturnable(inv, returns.get(inv.id)));
   const withMeta = enrichedAll.map((inv) => {
     const totalPurchased = inv.items.reduce((s, it) => s + Number(it.purchased_qty || 0), 0);
     const totalReturned = inv.items.reduce((s, it) => s + Number(it.returned_qty || 0), 0);
@@ -258,9 +255,7 @@ async function createExchange(body = {}, user) {
   if (rawReturns.length === 0) throw badRequest('Select at least one product to return.');
 
   if (idempotencyKey) {
-    const existing = await crm.crmMasterRecord.findFirst({
-      where: { collection: COLLECTION, data: { path: ['idempotency_key'], equals: idempotencyKey } },
-    });
+    const existing = await findByKey(COLLECTION, idempotencyKey);
     if (existing) return { duplicate: true, item: flatten(existing) };
   }
 
@@ -515,33 +510,12 @@ async function createExchange(body = {}, user) {
   return { duplicate: false, item: saved };
 }
 
-async function listExchanges(query = {}) {
-  const paging = parsePage(query);
-  const all = await crm.crmMasterRecord.findMany({
-    where: { collection: COLLECTION },
-    orderBy: { id: 'desc' },
+const listExchanges = (query = {}) =>
+  listRecords(COLLECTION, query, {
+    branchId: Number(query.branch_id ?? query.branchId),
+    dayField: 'exchange_date',
+    searchFields: ['return_id', 'exchange_no', 'invoice_no', 'customer_name', 'customer_mobile'],
   });
-  const search = String(query.search || '').trim().toLowerCase();
-  const branchId = Number(query.branch_id ?? query.branchId);
-  const status = String(query.status || '').trim().toUpperCase();
-  const fromDate = String(query.fromDate || '').trim();
-  const toDate = String(query.toDate || '').trim();
-
-  const filtered = all.map(flatten).filter((ex) => {
-    if (status && status !== 'ALL' && String(ex.status || '').toUpperCase() !== status && String(ex.refund_status || '').toUpperCase() !== status) return false;
-    if (branchId > 0 && Number(ex.branch_id) !== branchId) return false;
-    if (fromDate && String(ex.exchange_date || '') < fromDate) return false;
-    if (toDate && String(ex.exchange_date || '') > toDate) return false;
-    if (search) {
-      const hay = `${ex.return_id || ''} ${ex.exchange_no || ''} ${ex.invoice_no || ''} ${ex.customer_name || ''} ${ex.customer_mobile || ''}`.toLowerCase();
-      if (!hay.includes(search)) return false;
-    }
-    return true;
-  });
-
-  const slice = filtered.slice(paging.skip, paging.skip + paging.take);
-  return { items: slice, pagination: pageMeta(paging, filtered.length), total: filtered.length };
-}
 
 async function getExchange(id) {
   const row = await crm.crmMasterRecord.findFirst({ where: { id: Number(id), collection: COLLECTION } });

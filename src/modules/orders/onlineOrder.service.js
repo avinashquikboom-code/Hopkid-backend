@@ -318,11 +318,15 @@ function createOnlineOrder(payload, context = {}) {
 /** Free stock for the order. Stock of other branches counts, because assigning moves it over. */
 async function checkOrderStockForBranch(tx, order, branchId) {
   const availability = [];
-  for (const it of itemsOf(order)) {
+  const items = itemsOf(order);
+  const ids = [...new Set(items.filter((it) => it.variant_id).map((it) => Number(it.variant_id)))];
+  const found = ids.length
+    ? await tx.crmVariant.findMany({ where: { id: { in: ids } }, include: { inventory: true, product: { select: { allow_backorders: true, track_inventory: true } } } })
+    : [];
+  const variants = new Map(found.map((v) => [v.id, v]));
+  for (const it of items) {
     const required = Number(it.qty) || 1;
-    const variant = it.variant_id
-      ? await tx.crmVariant.findUnique({ where: { id: Number(it.variant_id) }, include: { inventory: true, product: true } })
-      : null;
+    const variant = it.variant_id ? variants.get(Number(it.variant_id)) : null;
     if (!variant) {
       availability.push({ variant_id: it.variant_id ?? null, sku: it.sku ?? null, product_name: it.product_name, required, available: null, ok: true });
       continue;
