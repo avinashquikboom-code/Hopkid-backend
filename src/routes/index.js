@@ -18,6 +18,13 @@ router.use('/customers', require('../modules/customers/customers.routes'));
 router.use('/cart', cartRouter);
 router.use('/wishlist', wishlistRouter);
 router.use('/orders', require('../modules/orders/orders.routes'));
+router.post('/webhooks/razorpay', handle(async (req, res) => {
+  const razorpayPayments = require('../modules/orders/razorpayPayment.service');
+  return ok(res, await razorpayPayments.handleWebhook({
+    rawBody: req.rawBody || req.body,
+    signature: req.headers['x-razorpay-signature'],
+  }));
+}));
 router.use('/marketing', require('../modules/marketing/marketing.routes'));
 router.use('/hopkid/coupons', giftVoucherRouter);
 router.get('/brands', handle(async (_req, res) => ok(res, await listBrands())));

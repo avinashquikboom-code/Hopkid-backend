@@ -251,6 +251,18 @@ async function readEmployee(body = {}) {
   if (data.branchId && !(await crm.crmBranch.findUnique({ where: { id: data.branchId } }))) {
     throw badRequest('Selected branch was not found.');
   }
+  const deptIdRaw = body.departmentId ?? body.department_id;
+  if (deptIdRaw !== undefined) {
+    if (deptIdRaw === null || String(deptIdRaw).trim() === '') {
+      data.department = null;
+    } else {
+      const deptId = Number(deptIdRaw);
+      if (!Number.isInteger(deptId) || deptId <= 0) throw badRequest('Invalid department selected.');
+      const dept = await crm.crmMasterRecord.findFirst({ where: { id: deptId, collection: 'departments' } });
+      if (!dept) throw badRequest('Selected department was not found.');
+      data.department = dept.name;
+    }
+  }
   return data;
 }
 

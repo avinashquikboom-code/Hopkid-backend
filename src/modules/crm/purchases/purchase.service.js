@@ -211,14 +211,41 @@ const createReturn = (body, user) =>
   });
 
 /** Purchases from before branches were recorded are shown for every branch. */
-const listPurchases = (query = {}) => {
+const listPurchases = async (query = {}) => {
   const branchId = Number(query.branchId);
   const supplierId = Number(query.supplierId);
+  const date = String(query.date || '').trim();
+  const supplierBillNo = String(query.supplierBillNo || '').trim();
+  const purchaseBillNo = String(query.purchaseBillNo || '').trim();
   const inBranch = branchId > 0 ? { OR: [{ branch_id: branchId }, { branch_id: null }] } : {};
   const bySupplier = supplierId > 0 ? { supplier_id: supplierId } : {};
-  return listItems(crm.crmPurchase, query, {
-    where: { AND: [searchIn(query.search, 'bill_no', 'supplier_name'), inBranch, bySupplier] },
+  const byDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? { purchase_date: date } : {};
+  const byBill = purchaseBillNo ? { bill_no: { contains: purchaseBillNo, mode: 'insensitive' } } : {};
+  const bySupplierBill = supplierBillNo ? { bill_no: { contains: supplierBillNo, mode: 'insensitive' } } : {};
+
+  const result = await listItems(crm.crmPurchase, query, {
+    where: { AND: [searchIn(query.search, 'bill_no', 'supplier_name'), inBranch, bySupplier, byDate, byBill, bySupplierBill] },
   });
+
+  const branchIds = [...new Set((result.items || []).map((p) => Number(p.branch_id)).filter((id) => id > 0))];
+  const branches = branchIds.length
+    ? await crm.crmBranch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } })
+    : [];
+  const branchMap = new Map(branches.map((b) => [b.id, b.name]));
+
+  const items = (result.items || []).map((p) => {
+    const lines = Array.isArray(p.items) ? p.items : [];
+    const totalQty = lines.reduce((sum, l) => sum + (Number(l?.qty) || 0), 0);
+    const printQty = lines.reduce((sum, l) => sum + (Number(l?.print_qty ?? l?.qty) || 0), 0);
+    return {
+      ...p,
+      total_qty: totalQty,
+      print_qty: printQty,
+      branch_name: p.branch_id ? branchMap.get(Number(p.branch_id)) || null : null,
+    };
+  });
+
+  return { ...result, items };
 };
 
 async function getPurchase(id) {

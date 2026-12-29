@@ -29,6 +29,7 @@ router.use('/roles', rolesRouter);
 router.use('/dashboard', require('./dashboard/dashboard.routes'));
 router.use('/branches', require('./branches/branch.routes'));
 router.use('/masters', require('./masters/masters.routes'));
+router.use('/departments', require('./masters/departments.routes'));
 router.use('/inventory', inventoryRoutes);
 router.use('/products', inventoryRoutes);
 router.use('/pos', posRoutes);

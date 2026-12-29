@@ -26,6 +26,8 @@ const formatCategory = (row) => {
     commission_percent: commission,
     createdBy: d.createdBy || d.created_by || 'Admin',
     created_by: d.createdBy || d.created_by || 'Admin',
+    updatedBy: d.updatedBy || d.updated_by || null,
+    updated_by: d.updatedBy || d.updated_by || null,
     isActive: row.active === 1,
     active: row.active,
     createdAt: row.createdAt,
@@ -171,12 +173,15 @@ router.put('/:id', can('canEdit'), handle(async (req, res) => {
   const commission = parseCommission(body.commission ?? body.commission_percent, prevCommission);
   const isActive = parseIsActive(body, existing.active === 1);
 
+  const updatedBy = req.crmUser?.name || req.crmUser?.username || 'Admin';
   await taxonomy.update('categories', catId, {
     name,
     code: body.code !== undefined ? (body.code ? String(body.code).trim() : null) : existing.code,
     active: isActive ? 1 : 0,
     commission,
     description: body.description !== undefined ? (body.description ? String(body.description).trim() : null) : prevData.description,
+    updatedBy,
+    updated_by: updatedBy,
   });
 
   const updated = await crm.crmMasterRecord.findFirst({ where: { id: catId, collection: 'categories' } });

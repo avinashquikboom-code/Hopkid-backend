@@ -5,6 +5,10 @@ const branchesRoutes = require('../branches/branch.routes');
 const categoriesRoutes = require('./categories.routes');
 const subCategoriesRoutes = require('./subCategories.routes');
 const banksRoutes = require('./banks.routes');
+const departmentsRoutes = require('./departments.routes');
+const colorsRoutes = require('./colors.routes');
+const sizesRoutes = require('./sizes.routes');
+const sizeGroupsRoutes = require('./sizeGroups.routes');
 const { addMasterRoutes } = require('./masterRoutes');
 
 /** Business documents that share the table. They are written by their own screens only. */
@@ -16,6 +20,10 @@ router.use('/branches', branchesRoutes);
 router.use('/categories', categoriesRoutes);
 router.use('/sub-categories', subCategoriesRoutes);
 router.use('/banks', banksRoutes);
+router.use('/departments', departmentsRoutes);
+router.use('/colors', colorsRoutes);
+router.use('/sizes', sizesRoutes);
+router.use('/size-groups', sizeGroupsRoutes);
 addMasterRoutes(router, '/:collection', {
   permission: 'masters',
   defaultLimit: 20,

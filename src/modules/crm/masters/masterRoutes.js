@@ -91,6 +91,10 @@ function addMasterRoutes(router, path, { collectionOf, permission, defaultLimit,
     return res.send(`\uFEFF${lines.join('\r\n')}`);
   }));
 
+  router.get(`${path}/:id`, can('canView'), handle(async (req, res) => {
+    const row = await findRecord(collectionOf(req), idOf(req.params.id));
+    return res.json({ item: flatten(row) });
+  }));
   router.get(path || '/', can('canView'), handle(async (req, res) => {
     const where = { collection: collectionOf(req), ...searchIn(req.query.search, 'name', 'code') };
     if (['0', '1'].includes(req.query.active)) where.active = Number(req.query.active);
