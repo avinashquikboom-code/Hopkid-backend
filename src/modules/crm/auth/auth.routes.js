@@ -49,6 +49,7 @@ const ensurePosLoginColumns = async () => {
 const router = express.Router();
 
 router.post('/login', rateLimit({ max: 30 }), handle(async (req, res) => res.json({ success: true, ...(await auth.login(req)) })));
+router.post('/google', rateLimit({ max: 30 }), handle(async (req, res) => res.json({ success: true, ...(await auth.loginWithGoogle(req)) })));
 router.post('/refresh', handle(async (req, res) => res.json({ success: true, ...(await auth.refresh(req)) })));
 router.post('/logout', handle(async (req, res) => {
   await auth.logout(req, bearerToken(req));

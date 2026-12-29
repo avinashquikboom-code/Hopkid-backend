@@ -8,6 +8,7 @@ const { rateLimit } = require('../../common/middleware/rateLimit');
 const { authenticateCustomer } = require('./authenticate');
 const adminAuth = require('./adminAuth.service');
 const customerAuth = require('./customerAuth.service');
+const googleAuth = require('./google.service');
 
 const router = express.Router();
 // A whole shop can share one address, so the limit is well above normal use.
@@ -66,6 +67,9 @@ router.get('/me', authenticateCustomer, handle(async (req, res) => {
   const customer = customerAuth.formatCustomer(req.customer);
   return res.json({ success: true, user: customer, data: customer });
 }));
+
+/** Read by the sign-in pages of the panels, before anybody is signed in. */
+router.get('/google/config', handle(async (_req, res) => ok(res, await googleAuth.publicConfig())));
 
 router.post('/forgot-password', limitLogins, handle(async (req, res) => {
   const identifier = String(req.body?.identifier || req.body?.email || req.body?.mobile || '').trim();

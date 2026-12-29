@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const env = require('../../../config/env');
 const { crm, crmTransaction } = require('../../../database');
 const { badRequest, forbidden, unauthorized } = require('../../../common/http/errors');
+const { verifyCredential } = require('../../auth/google.service');
 const { clientInfo } = require('../../../common/security/tokens');
 const { hashToken, signCrmAccessToken, signCrmRefreshToken, recordCrmAudit } = require('../middleware/crmAuth');
 
@@ -56,15 +57,50 @@ async function login(req) {
     await failed(`Failed CRM login for ${identifier.slice(0, 100)}`);
     throw unauthorized(INVALID_LOGIN);
   }
+  return enter(req, user, 'signed in to CRM');
+}
+
+/** Opens a session for somebody whose password or Google account was checked. */
+async function enter(req, user, how) {
   if (!user.active) {
-    await failed(`Blocked login for inactive CRM user ${user.username}`);
+    await audit(req, { user, action: 'LOGIN_FAILURE', status: 'FAILURE', description: `Blocked login for inactive CRM user ${user.username}` });
     throw forbidden('Your account is inactive. Please contact your administrator.');
   }
-
   const tokens = await createSession(crm, { user, req, deviceName: req.body.deviceName, expiresAt: new Date(Date.now() + SESSION_MS) });
   await crm.crmUser.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
-  await audit(req, { user, action: 'LOGIN_SUCCESS', description: `${user.name} signed in to CRM` });
+  await audit(req, { user, action: 'LOGIN_SUCCESS', description: `${user.name} ${how}` });
   return { ...tokens, user: formatUser(user), branches: await listBranches() };
+}
+
+/** Accounts of the tills carry the address of their store and only open with the password of the store. */
+const isPerson = (user) => !user.username.startsWith('store:');
+
+/**
+ * Never makes an account: the person has to be known already. The first time the email address finds
+ * the account, and from then on only the same Google account opens it.
+ */
+async function loginWithGoogle(req) {
+  const google = await verifyCredential(req.body?.credential);
+  const refuse = async (user, reason, message) => {
+    await audit(req, { user, action: 'LOGIN_FAILURE', status: 'FAILURE', description: `Google sign-in refused for ${google.email.slice(0, 100)}: ${reason}` });
+    throw forbidden(message);
+  };
+
+  let user = await crm.crmUser.findUnique({ where: { googleId: google.id }, include: WITH_ROLE });
+  if (!user) {
+    // Compared here once more, because the database reads "_" in an address as any letter.
+    const found = google.email ? await crm.crmUser.findMany({ where: { email: { equals: google.email, mode: 'insensitive' } }, include: WITH_ROLE }) : [];
+    const matches = found.filter((u) => isPerson(u) && u.email.toLowerCase() === google.email);
+    if (matches.length !== 1) await refuse(undefined, 'no account', 'No HopKid account uses this Google email. Please ask HR to add it, or sign in with your password.');
+    [user] = matches;
+    if (!google.ownsEmail) await refuse(user, 'address not confirmed by Google', 'Google cannot confirm who owns this email address. Please sign in with your password.');
+    if (user.googleId) await refuse(user, 'another Google account is linked', 'This account is linked to another Google account. Please sign in with your password.');
+    if (user.active) {
+      const { count } = await crm.crmUser.updateMany({ where: { id: user.id, OR: [{ googleId: null }, { googleId: google.id }] }, data: { googleId: google.id } });
+      if (!count) await refuse(user, 'another Google account is linked', 'This account is linked to another Google account. Please sign in with your password.');
+    }
+  }
+  return enter(req, user, 'signed in with Google');
 }
 
 async function refresh(req) {
@@ -154,4 +190,4 @@ async function changePassword(req) {
   return { message: 'Password updated successfully.', requireRelogin: true };
 }
 
-module.exports = { login, refresh, logout, changePassword, listBranches };
+module.exports = { login, loginWithGoogle, refresh, logout, changePassword, listBranches };

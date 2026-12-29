@@ -538,6 +538,8 @@ model CrmUser {
   name            String
   email           String            @unique
   passwordHash    String
+  /// The id of the Google account that is used to sign in, from the first time on.
+  googleId        String?           @unique
   roleId          Int
   branchId        Int?
   warehouseAccess Json              @default("[1]")
