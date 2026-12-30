@@ -4,6 +4,7 @@ const { handle } = require('../../common/http/respond');
 const { forbidden } = require('../../common/http/errors');
 const { authenticateCrm } = require('../crm/middleware/crmAuth');
 const orders = require('../orders/onlineOrder.service');
+const delivery = require('../delivery/delivery.service');
 
 const router = express.Router();
 router.get('/health', (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', status: 'UP' }));
@@ -28,9 +29,18 @@ router.patch('/orders/:id/status', handle(async (req, res) => {
   return res.json({ success: true, ...(await orders.updateOrderStatus(req.params.id, { status, reason }, { actor, requestId: req.requestId })) });
 }));
 
-// Not built yet. The addresses answer with an empty list, as before.
-for (const module of ['agents', 'assignments', 'deliveries', 'tracking', 'proof-of-delivery', 'settlements']) {
-  router.get(`/${module}`, (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', module, items: [] }));
-}
+router.get('/agents', handle(async (req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', ...(await delivery.listAgents(req.query)) })));
+router.get('/assignments', handle(async (req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', ...(await delivery.listOrdersByBucket('assigned', req.query)) })));
+router.get('/deliveries', handle(async (req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', ...(await delivery.listOrdersByBucket('history', req.query)) })));
+router.get('/tracking', handle(async (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', ...(await delivery.listLiveTracking()) })));
+router.get('/proof-of-delivery', handle(async (req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', ...(await delivery.listOrdersByBucket('history', req.query)) })));
+router.get('/settlements', handle(async (_req, res) => res.json({ success: true, domain: 'DELIVERY_AGENT', ...(await delivery.listCodSettlements()) })));
+router.post('/orders/:id/transition', handle(async (req, res) => {
+  return res.json({ success: true, ...(await delivery.transitionDelivery(req.params.id, { ...(req.body || {}), actor: req.crmUser, requestId: req.requestId })) });
+}));
+router.post('/location', handle(async (req, res) => {
+  const { agentId, lat, lng } = req.body || {};
+  return res.json({ success: true, ...(await delivery.updateAgentLocation(agentId, { lat, lng })) });
+}));
 
 module.exports = router;

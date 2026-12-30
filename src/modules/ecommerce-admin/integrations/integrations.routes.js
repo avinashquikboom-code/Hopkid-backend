@@ -10,6 +10,7 @@ const { CATEGORIES, PROVIDERS } = require('./integrations.catalog');
 const { verifyS3Connection } = require('./s3Verify.service');
 const messagingService = require('../../crm/settings/messaging.service');
 const gstinService = require('../../crm/contacts/gstin.service');
+const razorpayService = require('../../crm/settings/razorpay.service');
 
 const router = express.Router();
 const view = requirePermission('integrations.view');
@@ -93,21 +94,6 @@ router.post('/whatsapp/reveal', manage, handle(async (req, res) => {
   return ok(res, { value: result.value, field, source: result.source });
 }));
 
-// Generic authorized reveal for any Ecommerce integration secret (including aws_s3, Razorpay, etc.)
-router.post('/:provider/reveal', manage, handle(async (req, res) => {
-  const provider = findProvider(req.params.provider);
-  const fieldKey = String(req.body?.field || '').trim();
-  const fieldDef = provider.fields.find((f) => f.key === fieldKey && f.secret);
-  if (!fieldDef) throw badRequest('Secret field not found for this integration.');
-  const row = await findRow(provider.provider);
-  const encrypted = row?.secretsEnc?.[fieldKey];
-  if (!encrypted) throw badRequest(`${fieldDef.label} is not configured.`);
-  const value = decrypt(encrypted);
-  if (!value) throw badRequest(`Unable to decrypt ${fieldDef.label}.`);
-  await audit(req, provider, 'VIEW', `Authorized admin revealed/copied ${fieldDef.label} of`);
-  return ok(res, { value, field: fieldKey });
-}));
-
 // Shared GSTINAPI.in configuration (single source of truth with CRM Admin)
 router.get('/gstinapi', view, handle(async (_req, res) => {
   const config = await gstinService.getGstIntegrationConfigPublic();
@@ -143,6 +129,69 @@ router.post('/gstinapi/reveal', manage, handle(async (req, res) => {
     description: 'Authorized admin revealed/copied GSTINAPI.in API key',
   });
   return ok(res, { apiKey: result.apiKey, source: result.source });
+}));
+
+// Shared Razorpay configuration (single source of truth with CRM Admin — Test & Live Mode)
+router.get('/razorpay', view, handle(async (_req, res) => {
+  const config = await razorpayService.getRazorpayConfigPublic();
+  return ok(res, { config });
+}));
+
+router.put('/razorpay', manage, handle(async (req, res) => {
+  const config = await razorpayService.saveRazorpayConfig(req.body || {});
+  await recordAdminAudit({
+    req,
+    action: 'UPDATE',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: razorpayService.SETTING_KEY,
+    description: `Updated shared Razorpay configuration (env=${config.environment}, enabled=${config.enabled})`,
+  });
+  return ok(res, { config });
+}));
+
+router.post('/razorpay/test', manage, handle(async (req, res) => {
+  const result = await razorpayService.testRazorpayConnection({ environment: req.body?.environment });
+  await recordAdminAudit({
+    req,
+    action: 'TEST',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: razorpayService.SETTING_KEY,
+    description: `Verified shared Razorpay ${result.environment} mode connection`,
+  });
+  return ok(res, result);
+}));
+
+router.post('/razorpay/switch-environment', manage, handle(async (req, res) => {
+  const config = await razorpayService.switchRazorpayEnvironment({
+    environment: req.body?.environment,
+    confirmed: Boolean(req.body?.confirmed),
+  });
+  await recordAdminAudit({
+    req,
+    action: 'UPDATE',
+    module: MODULE,
+    entityType: 'Integration',
+    entityId: razorpayService.SETTING_KEY,
+    description: `Switched shared Razorpay environment to ${config.environment.toUpperCase()} MODE`,
+  });
+  return ok(res, { config });
+}));
+
+// Generic authorized reveal for any Ecommerce integration secret (kept after all static routes)
+router.post('/:provider/reveal', manage, handle(async (req, res) => {
+  const provider = findProvider(req.params.provider);
+  const fieldKey = String(req.body?.field || '').trim();
+  const fieldDef = provider.fields.find((f) => f.key === fieldKey && f.secret);
+  if (!fieldDef) throw badRequest('Secret field not found for this integration.');
+  const row = await findRow(provider.provider);
+  const encrypted = row?.secretsEnc?.[fieldKey];
+  if (!encrypted) throw badRequest(`${fieldDef.label} is not configured.`);
+  const value = decrypt(encrypted);
+  if (!value) throw badRequest(`Unable to decrypt ${fieldDef.label}.`);
+  await audit(req, provider, 'VIEW', `Authorized admin revealed/copied ${fieldDef.label} of`);
+  return ok(res, { value, field: fieldKey });
 }));
 
 router.get('/:provider', view, handle(async (req, res) => {

@@ -7,6 +7,7 @@ const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../mi
 const gstinService = require('../contacts/gstin.service');
 const messagingService = require('./messaging.service');
 const s3Service = require('../../../common/storage/s3.service');
+const razorpayService = require('./razorpay.service');
 
 const s3UploadSingle = multer({
   storage: multer.memoryStorage(),
@@ -18,6 +19,7 @@ const PROTECTED_KEYS = new Set([
   messagingService.WHATSAPP_KEY,
   messagingService.MSG91_KEY,
   s3Service.SETTING_KEY,
+  razorpayService.SETTING_KEY,
 ]);
 
 const router = express.Router();
@@ -274,6 +276,62 @@ router.delete('/integrations/s3/object', can('canEdit'), handle(async (req, res)
     description: `Deleted S3 object "${result.key}"`,
   });
   return res.json({ success: true, ...result });
+}));
+
+// Dedicated Razorpay integration endpoints (Test & Live Mode, encrypted secrets, never returned raw)
+router.get('/integrations/razorpay', can('canView'), handle(async (_req, res) => {
+  const config = await razorpayService.getRazorpayConfigPublic();
+  return res.json({ success: true, config });
+}));
+router.put('/integrations/razorpay', can('canEdit'), handle(async (req, res) => {
+  const config = await razorpayService.saveRazorpayConfig(req.body || {});
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: razorpayService.SETTING_KEY,
+    description: `Updated Razorpay configuration (env=${config.environment}, enabled=${config.enabled})`,
+  });
+  return res.json({ success: true, config });
+}));
+router.post('/integrations/razorpay/test', can('canEdit'), handle(async (req, res) => {
+  const result = await razorpayService.testRazorpayConnection({ environment: req.body?.environment });
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: razorpayService.SETTING_KEY,
+    description: `Tested Razorpay ${result.environment} mode connection successfully`,
+  });
+  return res.json(result);
+}));
+router.get('/integrations/razorpay/transactions', can('canView'), handle(async (req, res) => {
+  const razorpayPayments = require('../../orders/razorpayPayment.service');
+  const data = await razorpayPayments.listPaymentsForCrm({
+    environment: req.query.environment,
+    status: req.query.status,
+    source: req.query.source,
+    limit: req.query.limit,
+  });
+  return res.json({ success: true, ...data });
+}));
+
+router.post('/integrations/razorpay/switch-environment', can('canEdit'), handle(async (req, res) => {
+  const config = await razorpayService.switchRazorpayEnvironment({
+    environment: req.body?.environment,
+    confirmed: Boolean(req.body?.confirmed),
+  });
+  await recordCrmAudit({
+    req,
+    action: 'UPDATE',
+    module: 'Settings:Integrations',
+    entityType: 'CrmSetting',
+    entityId: razorpayService.SETTING_KEY,
+    description: `Switched Razorpay active environment to ${config.environment.toUpperCase()} MODE`,
+  });
+  return res.json({ success: true, config });
 }));
 
 router.get('/', can('canView'), handle(async (_req, res) => {
