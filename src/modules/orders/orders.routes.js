@@ -6,6 +6,7 @@ const { authenticateCustomer } = require('../auth/authenticate');
 const orders = require('./customerOrder.service');
 const returns = require('./return.service');
 const razorpayPayments = require('./razorpayPayment.service');
+const deliveryService = require('../delivery/delivery.service');
 
 const router = express.Router();
 router.use(authenticateCustomer);
@@ -16,6 +17,7 @@ router.post('/', handle(async (req, res) => {
   return ok(res, order, { status: duplicate ? 200 : 201, message: 'Order placed' });
 }));
 router.get('/:id', handle(async (req, res) => ok(res, await orders.get(req.customer.id, req.params.id))));
+router.get('/:id/tracking', handle(async (req, res) => ok(res, await deliveryService.getCustomerOrderTracking(req.customer.id, req.params.id))));
 router.post('/:id/cancel', handle(async (req, res) => ok(res, await orders.cancel(req.customer.id, req.params.id, req.body, req.requestId), { message: 'Order cancellation processed' })));
 router.post('/:id/returns', handle(async (req, res) => created(res, await returns.requestReturn(req.customer.id, idOf(req.params.id, 'order ID'), req.body), 'Return requested')));
 

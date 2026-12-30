@@ -38,5 +38,7 @@ router.use('/admin', require('../modules/ecommerce-admin'));
 router.use('/crm', require('../modules/crm'));
 router.use('/pos', require('../modules/pos'));
 router.use('/delivery-agent', require('../modules/delivery-agent'));
+router.use('/delivery', require('../modules/delivery/deliveryApp.routes'));
+router.use('/partner', require('../modules/delivery/deliveryApp.routes'));
 
 module.exports = router;

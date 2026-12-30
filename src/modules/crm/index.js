@@ -35,6 +35,7 @@ router.use('/products', inventoryRoutes);
 router.use('/pos', posRoutes);
 router.use('/invoices', invoicesRouter);
 router.use('/online-orders', require('./online-orders/onlineOrders.routes'));
+router.use('/delivery', require('../delivery/delivery.routes'));
 router.use('/ecommerce', require('./online-orders/ecommerceOrders.routes'));
 router.use('/employees', require('./employees/employees.routes'));
 router.use('/activity-logs', require('./activity-logs/activityLog.routes'));
