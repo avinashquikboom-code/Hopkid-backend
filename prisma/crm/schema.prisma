@@ -1444,6 +1444,8 @@ model HrCommissionRate {
   /// PERCENT of the line, or FIXED rupees per piece
   type            String   @default("PERCENT")
   rate            Float
+  /// The percentage counts on the price without GST
+  before_tax      Boolean  @default(false)
   from_day        String
   active          Boolean  @default(true)
   created_by      String?

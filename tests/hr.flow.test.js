@@ -231,6 +231,39 @@ test('the sales reports show the commission of the commission page', { skip }, a
   await refused(api.call('GET', '/crm/reports/run?report=employee-sales-summary', { token }), 403);
 });
 
+test('a rate can count on the price without GST', { skip }, async () => {
+  const [from, to] = [days[0], days.at(-1)];
+  const old = (await admin.get('/commission/rates')).items.find((r) => r.sub_category === `Shoes ${stamp}` && r.branch_id && r.from_day === from);
+  assert.equal(old.before_tax, false, 'rates count with GST unless somebody says otherwise');
+  const withTax = { ...line(2, 2360), tax_rate: 18 };
+  await crm.crmInvoice.update({ where: { id: bill.id }, data: { items: [withTax] } });
+  const back = await crm.crmMasterRecord.findFirst({ where: { collection: 'sale_returns', code: `RT-COMPLETED-${stamp}` } });
+  const giveBack = (item) => crm.crmMasterRecord.update({ where: { id: back.id }, data: { data: { ...back.data, returned_items: [{ ...item, accepted_qty: 1 }] } } });
+  await giveBack({ ...line(1, 1180), tax_rate: 18 });
+  const before = await earned();
+  assert.deepEqual([before.commission, before.returned], [69, 109]);
+
+  const swap = async (id, more) => {
+    await admin.del(`/commission/rates/${id}`);
+    return (await admin.post('/commission/rates', { sub_category_id: old.sub_category_id, branch_id: branches[0].id, from_day: from, ...more })).item;
+  };
+  const rate = await swap(old.id, { rate: 5, before_tax: true });
+  // 2,360 and 1,180 hold 18% GST, so 2,000 and 1,000 count. The exchange has no GST on it and stays.
+  const after = await earned();
+  assert.deepEqual([after.sales, after.commission, after.returned], [before.sales, 60, 100]);
+  const lines = (await admin.get(`/commission/employees/${asha.id}/bills/${bill.id}`)).item.lines;
+  assert.ok(lines.every((l) => l.before_tax === true));
+  const { rows } = await api.must('GET', `/crm/reports/run?report=employee-sales-summary&fromDate=${from}&toDate=${to}&branchId=${branches[0].id}`, { token: admin.token });
+  assert.equal(rows.find((r) => r.salesman === `Asha ${stamp}`).commission, 60, 'the reports count the same way');
+
+  const fixed = await swap(rate.id, { type: 'FIXED', rate: 30, before_tax: true });
+  assert.equal(fixed.before_tax, false, 'rupees per piece have no GST in them');
+  await swap(fixed.id, { rate: 5 });
+  await giveBack(line(1, 1000));
+  await crm.crmInvoice.update({ where: { id: bill.id }, data: { items: [line(2, 2000)] } });
+  assert.equal((await earned()).commission, 60);
+});
+
 test('a sale at the till earns commission at once', { skip }, async () => {
   const today = day.dayOf(Date.now());
   const total = async () => (await asha.get(`/me/commission?from=${today}&to=${today}`)).item.total;

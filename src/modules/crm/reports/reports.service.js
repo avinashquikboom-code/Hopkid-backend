@@ -3,7 +3,7 @@ const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
 const { BILLS, inPeriod, inBranch, orNoBranch, items, variantIdOf } = require('../dashboard/dashboard.service');
-const { num, int, sellerOf, RETURN_SELLER, RATE_JOINS, SQL_RATE_TYPE, SQL_RATE, commissionOf } = require('../../hr/commission/commission.sql');
+const { num, int, sellerOf, RETURN_SELLER, RATE_JOINS, SQL_RATE_TYPE, SQL_RATE, baseOf, commissionOf } = require('../../hr/commission/commission.sql');
 const { getSettings } = require('../../hr/shared/settings');
 
 const MAX_ROWS = 5000;
@@ -16,7 +16,7 @@ const NOBODY = 'Not assigned';
 /** The person behind a line: the employee, and for old bills the name that was written on it. */
 const NAME = `COALESCE(NULLIF(TRIM(CONCAT(s."firstName", ' ', s."lastName")), ''), NULLIF(n.salesman_name, ''), '${NOBODY}')`;
 /** Only employees earn. It is the same sum as on the commission page. */
-const EARNED = `CASE WHEN s.id IS NULL THEN 0 ELSE ${commissionOf(SQL_RATE_TYPE, SQL_RATE, 'n.earn_qty', 'n.earn_amount')} END::float`;
+const EARNED = `CASE WHEN s.id IS NULL THEN 0 ELSE ${commissionOf(SQL_RATE_TYPE, SQL_RATE, 'n.earn_qty', baseOf('n.earn_amount'))} END::float`;
 
 const LINES = `lines AS (
   SELECT n.invoice_date, n.invoice_no, n.customer_name, n.customer_mobile, n.branch_name, n.payment_mode, n.payment_status,
@@ -48,7 +48,7 @@ const LINES = `lines AS (
 const tillGoods = ({ type, list, day, seller, qty, status, where, sign = '' }) => `
     SELECT '${type}' AS type, ${day} AS day, ${sign ? 'i.invoice_date' : day} AS sold_day, m.code AS document, i.customer_name, i.branch_id, i.branch_name, ${status} AS mode, e,
            ${seller} AS employee_id, i.salesman_name, ${variantIdOf("e->>'variant_id'")} AS variant_id,
-           ${sign}COALESCE(${qty}, 1) AS earn_qty, ${sign}COALESCE(${num("e->>'net_amount'")}, 0) AS earn_amount
+           ${sign}COALESCE(${qty}, 1) AS earn_qty, ${sign}COALESCE(${num("e->>'net_amount'")}, 0) AS earn_amount, ${num("e->>'tax_rate'")} AS tax_rate
     FROM "CrmMasterRecord" m JOIN "CrmInvoice" i ON i.id = ${int("m.data->>'invoice_id'")} CROSS JOIN LATERAL ${items(`m.data->'${list}'`)} e
     WHERE ${where} AND i.status NOT IN ('HOLD', 'CANCELLED') AND ${inBranch('i')} AND ${inPeriod(day)}`;
 const EXCHANGED = { day: "m.data->>'exchange_date'", status: `'EXCHANGE'`, where: `m.collection = 'exchanges'` };
