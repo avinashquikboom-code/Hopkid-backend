@@ -10,6 +10,7 @@ const orders = require('../orders/onlineOrder.service');
 const giftVouchers = require('../coupons/giftVoucher.service');
 const couponsRoutes = require('./coupons.routes');
 const bannersRoutes = require('./banners.routes');
+const pushDevicesRoutes = require('./pushDevices.routes');
 
 const router = express.Router();
 router.get('/health', (_req, res) => res.json({ success: true, domain: 'ECOMMERCE', status: 'UP' }));
@@ -36,6 +37,7 @@ router.use('/coupons', couponsRoutes);
 router.use('/banners', bannersRoutes);
 router.use('/cart', cartRouter);
 router.use('/wishlist', wishlistRouter);
+router.use('/push-devices', pushDevicesRoutes);
 
 // Staff entering orders for customers. Customers use /orders.
 const staffOrders = express.Router();

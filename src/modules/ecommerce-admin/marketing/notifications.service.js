@@ -1,11 +1,12 @@
 /**
- * Marketing notifications and their templates. No email or push provider is built in yet, so
- * notifications can be written and saved, and sending says plainly that it is not set up.
+ * Marketing notifications and their templates. Push is sent through Firebase (set up on the
+ * Integrations page). Email has no provider yet, so sending email says plainly that it is not set up.
  */
 const { main } = require('../../../database');
 const { conflict, notFound } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
 const { f, parseFields } = require('../../../common/validators/fields');
+const fcm = require('../../../common/push/fcm');
 
 const CHANNELS = ['EMAIL', 'PUSH', 'BOTH'];
 const NOT_SET_UP = 'Sending is not set up on this server yet, because no email or push provider is connected. The notification is saved as a draft.';
@@ -75,9 +76,44 @@ async function duplicate(id) {
   return withTextId(await main.ecomNotification.create({ data: { name: `${name} (Copy)`, description, channelType, audienceType, channels } }));
 }
 
+/** Push goes to every registered phone through Firebase. Email has no provider yet, so an email-only notification still says so. */
 async function send(id) {
-  await get(id);
-  throw conflict(NOT_SET_UP, { code: 'PROVIDER_NOT_CONFIGURED' });
+  const n = await get(id);
+  if (['SENT', 'PROCESSING', 'CANCELLED'].includes(n.status)) throw conflict('This notification was already sent or cancelled.');
+  if (n.channelType === 'EMAIL') throw conflict(NOT_SET_UP, { code: 'PROVIDER_NOT_CONFIGURED' });
+  const cfg = await fcm.loadConfig();
+  if (!cfg) throw conflict(NOT_SET_UP, { code: 'PROVIDER_NOT_CONFIGURED' });
+  const channels = Array.isArray(n.channels) ? n.channels : [];
+  const message = channels.find((c) => c && c.channel === 'PUSH');
+  if (!message || !message.body) throw conflict('Add a push message (title and body) to this notification first.');
+  const devices = await main.ecomPushDevice.findMany({ select: { id: true, token: true, customerId: true } });
+  if (!devices.length) throw conflict('No phone has the app registered for push messages yet.');
+
+  await main.ecomNotification.update({ where: { id }, data: { status: 'PROCESSING', recipientCount: devices.length } });
+  try {
+    const results = await fcm.sendToDevices(cfg, devices, message);
+    const gone = results.filter((r) => r.gone).map((r) => r.device.token);
+    if (gone.length) await main.ecomPushDevice.deleteMany({ where: { token: { in: gone } } });
+    const sentCount = results.filter((r) => r.ok).length;
+    const failedCount = results.length - sentCount;
+    await main.ecomNotificationDelivery.createMany({
+      data: results.map((r) => ({
+        notificationId: id,
+        customerId: r.device.customerId ?? null,
+        channel: 'PUSH',
+        status: r.ok ? 'SENT' : 'FAILED',
+        failureReason: r.ok ? null : r.error || 'Not delivered',
+      })),
+    });
+    const status = failedCount === 0 ? 'SENT' : sentCount === 0 ? 'FAILED' : 'PARTIALLY_FAILED';
+    return withTextId(await main.ecomNotification.update({
+      where: { id },
+      data: { status, sentAt: new Date(), sentCount, failedCount },
+    }));
+  } catch (err) {
+    await main.ecomNotification.update({ where: { id }, data: { status: 'FAILED' } }).catch(() => {});
+    throw err;
+  }
 }
 
 async function cancel(id) {
