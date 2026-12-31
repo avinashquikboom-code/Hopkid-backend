@@ -6,12 +6,7 @@
  * - goods that came back, on the day they came back, at the rate of the original bill.
  * + goods given in exchange.
  *
- * A line belongs to the person who is named on it (sold_by_id), and otherwise to the salesperson of
- * the bill, who can still be changed after the sale.
- *
- * The rate of a line is the first of: the HR rate of its sub category, then what the CRM has on the
- * variant, the product, the sub category and the category, then the rate of the salesperson and
- * the default of the HR settings.
+ * Whose sale a line is, and its rate, stand in commission.sql.js, which the sales reports use too.
  */
 const { crm, crmPool } = require('../../../database');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
@@ -20,28 +15,23 @@ const { parsePage, pageMeta } = require('../../../common/http/pagination');
 const { PERSON, staffWhere, toPerson, findStaff, readBranch, branchOf } = require('../shared/access');
 const { dayField, monthRange } = require('../shared/day');
 const { getSettings } = require('../shared/settings');
+const { array, num, int, sellerOf, RETURN_SELLER, RATE_JOINS, SQL_RATE_TYPE, SQL_RATE, SQL_BEFORE_TAX, baseOf, commissionOf } = require('./commission.sql');
 
-const array = (value) => `jsonb_array_elements(CASE WHEN jsonb_typeof(${value}) = 'array' THEN ${value} ELSE '[]'::jsonb END)`;
-const num = (value) => `(CASE WHEN ${value} ~ '^-?[0-9]+([.][0-9]+)?$' THEN (${value})::numeric END)`;
-const int = (value) => `(CASE WHEN ${value} ~ '^[0-9]{1,9}$' THEN (${value})::int END)`;
 const isSale = `i.status NOT IN ('HOLD', 'CANCELLED')`;
 const returnedTo = `"CrmMasterRecord" m JOIN "CrmInvoice" i ON i.id = ${int("m.data->>'invoice_id'")}`;
 
-/** Who sold goods that came back. A person named on the line itself comes first. */
-const lineSeller = (line) => `COALESCE(${int(`${line}->>'sold_by_id'`)}, i.salesman_id, ${int(`${line}->>'salesman_id'`)})`;
-const SELLER = `COALESCE((SELECT ${lineSeller('o')} FROM ${array('i.items')} o WHERE COALESCE(o->>'variant_id', o->>'item_code') = COALESCE(e->>'variant_id', e->>'item_code') LIMIT 1), i.salesman_id)`;
 const entry = ({ kind, reference = 'm.code', day, soldDay = day, seller, qty, amount, sign = '' }) =>
   `SELECT '${kind}' AS kind, i.id AS invoice_id, i.invoice_no, ${reference} AS reference, ${day} AS day, ${soldDay} AS sold_day, i.branch_id, i.branch_name, i.customer_name,
-          ${seller} AS employee_id, ${int("e->>'variant_id'")} AS variant_id, e->>'product_name' AS product_name, ${sign}COALESCE(${qty}, 1) AS qty, ${sign}COALESCE(${amount}, 0) AS amount`;
+          ${seller} AS employee_id, ${int("e->>'variant_id'")} AS variant_id, e->>'product_name' AS product_name, ${sign}COALESCE(${qty}, 1) AS qty, ${sign}COALESCE(${amount}, 0) AS amount, ${num("e->>'tax_rate'")} AS tax_rate`;
 
 /** $1 first day, $2 last day, $3 employee ids or null, $4 default rate */
 const LINES = `
 WITH entries AS (
-  ${entry({ kind: 'SALE', reference: 'i.invoice_no', day: 'i.invoice_date', seller: lineSeller('e'), qty: num("e->>'qty'"), amount: `${num("e->>'net_amount'")}, ${num("e->>'total'")}` })}
+  ${entry({ kind: 'SALE', reference: 'i.invoice_no', day: 'i.invoice_date', seller: sellerOf('e'), qty: num("e->>'qty'"), amount: `${num("e->>'net_amount'")}, ${num("e->>'total'")}` })}
   FROM "CrmInvoice" i CROSS JOIN LATERAL ${array('i.items')} e
   WHERE ${isSale} AND i.invoice_date BETWEEN $1 AND $2
   UNION ALL
-  ${entry({ kind: 'EXCHANGE_RETURN', day: "m.data->>'exchange_date'", soldDay: 'i.invoice_date', seller: SELLER, qty: `${num("e->>'return_qty'")}, ${num("e->>'qty'")}`, amount: num("e->>'net_amount'"), sign: '-' })}
+  ${entry({ kind: 'EXCHANGE_RETURN', day: "m.data->>'exchange_date'", soldDay: 'i.invoice_date', seller: RETURN_SELLER, qty: `${num("e->>'return_qty'")}, ${num("e->>'qty'")}`, amount: num("e->>'net_amount'"), sign: '-' })}
   FROM ${returnedTo} CROSS JOIN LATERAL ${array("m.data->'returned_items'")} e
   WHERE m.collection = 'exchanges' AND ${isSale} AND m.data->>'exchange_date' BETWEEN $1 AND $2
   UNION ALL
@@ -49,28 +39,17 @@ WITH entries AS (
   FROM ${returnedTo} CROSS JOIN LATERAL ${array("m.data->'exchange_items'")} e
   WHERE m.collection = 'exchanges' AND ${isSale} AND m.data->>'exchange_date' BETWEEN $1 AND $2
   UNION ALL
-  ${entry({ kind: 'RETURN', day: "m.data->>'return_date'", soldDay: 'i.invoice_date', seller: SELLER, qty: `${num("e->>'accepted_qty'")}, ${num("e->>'return_qty'")}`, amount: num("e->>'net_amount'"), sign: '-' })}
+  ${entry({ kind: 'RETURN', day: "m.data->>'return_date'", soldDay: 'i.invoice_date', seller: RETURN_SELLER, qty: `${num("e->>'accepted_qty'")}, ${num("e->>'return_qty'")}`, amount: num("e->>'net_amount'"), sign: '-' })}
   FROM ${returnedTo} CROSS JOIN LATERAL ${array("m.data->'returned_items'")} e
   WHERE m.collection = 'sale_returns' AND m.data->>'status' IN ('COMPLETED', 'REFUNDED', 'PARTIALLY_REFUNDED') AND ${isSale} AND m.data->>'return_date' BETWEEN $1 AND $2
 ), lines AS (
   SELECT n.*, COALESCE(p.sub_category_id, 0) AS sub_category_id, COALESCE(NULLIF(p.sub_category_name, ''), 'Other') AS sub_category,
-         COALESCE(h.type, 'PERCENT') AS rate_type,
-         COALESCE(h.rate::numeric, NULLIF(v.commission_percent, 0)::numeric, NULLIF(p.commission_percent, 0)::numeric, NULLIF(${num("COALESCE(sc.data->>'commission', sc.data->>'commission_percent')")}, 0), NULLIF(${num("c.data->>'commission'")}, 0),
-                  NULLIF(s."commissionPercentage", 0)::numeric, $4::numeric) AS rate
-  FROM entries n
-  JOIN "CrmEmployee" s ON s.id = n.employee_id
-  LEFT JOIN "CrmVariant" v ON v.id = n.variant_id
-  LEFT JOIN "CrmProduct" p ON p.id = v.product_id
-  LEFT JOIN "CrmMasterRecord" sc ON sc.id = p.sub_category_id AND sc.collection = 'sub-categories'
-  LEFT JOIN "CrmMasterRecord" c ON c.id = p.category_id AND c.collection = 'categories'
-  LEFT JOIN LATERAL (
-    SELECT r.type, r.rate FROM "HrCommissionRate" r
-    WHERE r.active AND r.sub_category_id = p.sub_category_id AND r.from_day <= n.sold_day AND (r.branch_id IS NULL OR r.branch_id = n.branch_id)
-    ORDER BY (r.branch_id IS NOT NULL) DESC, r.from_day DESC, r.id DESC LIMIT 1
-  ) h ON true
-  WHERE $3::int[] IS NULL OR n.employee_id = ANY($3::int[])
+         ${SQL_RATE_TYPE} AS rate_type,
+         ${SQL_RATE} AS rate, ${SQL_BEFORE_TAX} AS before_tax, ${baseOf('n.amount')} AS base
+  FROM entries n ${RATE_JOINS}
+  WHERE s.id IS NOT NULL AND ($3::int[] IS NULL OR n.employee_id = ANY($3::int[]))
 ), earned AS (
-  SELECT *, ROUND(CASE WHEN rate_type = 'FIXED' THEN qty * rate ELSE amount * rate / 100 END, 2) AS commission FROM lines
+  SELECT *, ${commissionOf('rate_type', 'rate', 'qty', 'base')} AS commission FROM lines
 )`;
 const money = (sql) => `ROUND(COALESCE(${sql}, 0), 2)::float`;
 const TOTALS = `${money('SUM(amount)')} AS sales, ${money('SUM(commission)')} AS commission, COALESCE(SUM(qty), 0)::float AS quantity, COUNT(DISTINCT invoice_id) FILTER (WHERE kind = 'SALE')::int AS bills,
@@ -125,7 +104,7 @@ async function billOf(employeeId, invoiceId) {
   const invoice = await crm.crmInvoice.findUnique({ where: { id: idOf(invoiceId, 'bill') }, select: { id: true, invoice_no: true, invoice_date: true, customer_name: true, branch_name: true, total_amount: true, status: true } });
   const lines = invoice
     ? await run(
-        `SELECT kind, reference, day, product_name, sub_category, qty::float AS quantity, amount::float AS amount, rate_type, rate::float AS rate, commission::float AS commission
+        `SELECT kind, reference, day, product_name, sub_category, qty::float AS quantity, amount::float AS amount, rate_type, rate::float AS rate, before_tax, commission::float AS commission
          FROM earned WHERE invoice_id = $5 ORDER BY day, kind DESC, product_name`,
         { from: invoice.invoice_date, to: '9999-12-31', employeeIds: [employeeId] }, [invoice.id])
     : [];
@@ -162,7 +141,7 @@ async function report(user, query, { from, to }) {
 
 const RATE = {
   sub_category_id: f.int({ required: true, min: 1, message: 'Choose a sub category.' }), branch_id: f.int({ min: 1, nullable: true }), type: f.oneOf(['PERCENT', 'FIXED'], { default: 'PERCENT' }),
-  rate: f.number({ required: true, min: 0, max: 100000 }), from_day: dayField({ required: true }),
+  rate: f.number({ required: true, min: 0, max: 100000 }), before_tax: f.bool({ default: false }), from_day: dayField({ required: true }),
 };
 
 /** The sub categories of the CRM, and any older one that is only on products. */
@@ -191,6 +170,8 @@ async function listRates(user) {
 async function addRate(user, body) {
   const input = parseFields(body, RATE);
   if (input.type === 'PERCENT' && input.rate > 100) throw badRequest('A percentage can be at most 100.');
+  // Rupees per piece do not depend on the price.
+  if (input.type === 'FIXED') input.before_tax = false;
   if (!(await listSubCategories()).some((s) => s.id === input.sub_category_id)) throw badRequest('This sub category does not exist.');
   if (!input.branch_id && branchOf(user)) throw badRequest('Choose your store for this rate.');
   input.branch_id = await readBranch(user, input.branch_id);

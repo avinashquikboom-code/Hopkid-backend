@@ -2,7 +2,9 @@
 const { crmPool } = require('../../../database');
 const { badRequest } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
-const { BILLS, inPeriod, orNoBranch, items, variantIdOf } = require('../dashboard/dashboard.service');
+const { BILLS, inPeriod, inBranch, orNoBranch, items, variantIdOf } = require('../dashboard/dashboard.service');
+const { num, int, sellerOf, RETURN_SELLER, RATE_JOINS, SQL_RATE_TYPE, SQL_RATE, baseOf, commissionOf } = require('../../hr/commission/commission.sql');
+const { getSettings } = require('../../hr/shared/settings');
 
 const MAX_ROWS = 5000;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -10,25 +12,57 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const INDIA_DAY = (column) => `to_char(${column} + INTERVAL '330 minutes', 'YYYY-MM-DD')`;
 const rupees = (sql) => `ROUND((${sql})::numeric, 2)::float`;
 
+const NOBODY = 'Not assigned';
+/** The person behind a line: the employee, and for old bills the name that was written on it. */
+const NAME = `COALESCE(NULLIF(TRIM(CONCAT(s."firstName", ' ', s."lastName")), ''), NULLIF(n.salesman_name, ''), '${NOBODY}')`;
+/** Only employees earn. It is the same sum as on the commission page. */
+const EARNED = `CASE WHEN s.id IS NULL THEN 0 ELSE ${commissionOf(SQL_RATE_TYPE, SQL_RATE, 'n.earn_qty', baseOf('n.earn_amount'))} END::float`;
+
 const LINES = `lines AS (
-  SELECT b.invoice_date, b.invoice_no, b.customer_name, b.customer_mobile, b.branch_name, b.payment_mode, b.payment_status,
-         COALESCE(e->>'salesman_name', '') AS salesman,
-         COALESCE(p.brand_name, 'No brand') AS brand,
-         COALESCE(v.item_code, e->>'item_code') AS item_code,
-         COALESCE(v.product_name, e->>'product_name', 'Item') AS product,
-         q.qty, q.mrp, q.discount, q.tax, q.price,
-         COALESCE((e->>'net_amount')::float, (e->>'total')::float, q.qty * q.price) AS net,
-         COALESCE((e->>'tax_rate')::float, 0) AS tax_rate
-  FROM bills b CROSS JOIN LATERAL ${items('b.items')} e
-  CROSS JOIN LATERAL (
-    SELECT COALESCE((e->>'qty')::float, 1) AS qty,
-           COALESCE((e->>'mrp')::float, (e->>'selling_price')::float, (e->>'unit_cost')::float, 0) AS mrp,
-           COALESCE((e->>'discount_amount')::float, (e->>'discount')::float, 0) AS discount,
-           COALESCE((e->>'tax_amount')::float, 0) AS tax,
-           COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, (e->>'mrp')::float, 0) AS price
-  ) q
-  LEFT JOIN "CrmVariant" v ON v.id = ${variantIdOf("e->>'variant_id'")}
-  LEFT JOIN "CrmProduct" p ON p.id = v.product_id
+  SELECT n.invoice_date, n.invoice_no, n.customer_name, n.customer_mobile, n.branch_name, n.payment_mode, n.payment_status,
+         s.id AS employee_id, COALESCE(s."employeeCode", '') AS employee_code, ${NAME} AS salesman,
+         COALESCE(p.brand_name, 'No brand') AS brand, COALESCE(p.category_name, '') AS category, COALESCE(p.sub_category_name, '') AS sub_category,
+         COALESCE(v.item_code, n.e->>'item_code') AS item_code,
+         COALESCE(v.product_name, n.e->>'product_name', 'Item') AS product,
+         n.qty, n.mrp, n.discount, n.tax, n.price, n.net, n.tax_rate,
+         n.net / (1 + n.tax_rate / 100) AS taxable,
+         n.net - n.qty * COALESCE((n.e->>'landing_cost')::float, (n.e->>'purchase_price')::float, v.purchase_price, p.purchase_price, 0) AS profit,
+         ${EARNED} AS commission
+  FROM (
+    SELECT b.invoice_date, b.invoice_date AS sold_day, b.invoice_no, b.customer_name, b.customer_mobile, b.branch_id, b.branch_name, b.payment_mode, b.payment_status, e,
+           ${sellerOf('e', 'b')} AS employee_id, COALESCE(NULLIF(e->>'salesman_name', ''), b.salesman_name) AS salesman_name, ${variantIdOf("e->>'variant_id'")} AS variant_id,
+           COALESCE(${num("e->>'qty'")}, 1) AS earn_qty, COALESCE(${num("e->>'net_amount'")}, ${num("e->>'total'")}, 0) AS earn_amount,
+           q.*, COALESCE((e->>'net_amount')::float, (e->>'total')::float, q.qty * q.price) AS net, COALESCE((e->>'tax_rate')::float, 0) AS tax_rate
+    FROM bills b CROSS JOIN LATERAL ${items('b.items')} e
+    CROSS JOIN LATERAL (
+      SELECT COALESCE((e->>'qty')::float, 1) AS qty,
+             COALESCE((e->>'mrp')::float, (e->>'selling_price')::float, (e->>'unit_cost')::float, 0) AS mrp,
+             COALESCE((e->>'discount_amount')::float, (e->>'discount')::float, 0) AS discount,
+             COALESCE((e->>'tax_amount')::float, 0) AS tax,
+             COALESCE((e->>'unit_cost')::float, (e->>'selling_price')::float, (e->>'mrp')::float, 0) AS price
+    ) q
+  ) n ${RATE_JOINS}
+)`;
+
+/** Goods that came back at the till or left it in an exchange. sign is - for what came back. */
+const tillGoods = ({ type, list, day, seller, qty, status, where, sign = '' }) => `
+    SELECT '${type}' AS type, ${day} AS day, ${sign ? 'i.invoice_date' : day} AS sold_day, m.code AS document, i.customer_name, i.branch_id, i.branch_name, ${status} AS mode, e,
+           ${seller} AS employee_id, i.salesman_name, ${variantIdOf("e->>'variant_id'")} AS variant_id,
+           ${sign}COALESCE(${qty}, 1) AS earn_qty, ${sign}COALESCE(${num("e->>'net_amount'")}, 0) AS earn_amount, ${num("e->>'tax_rate'")} AS tax_rate
+    FROM "CrmMasterRecord" m JOIN "CrmInvoice" i ON i.id = ${int("m.data->>'invoice_id'")} CROSS JOIN LATERAL ${items(`m.data->'${list}'`)} e
+    WHERE ${where} AND i.status NOT IN ('HOLD', 'CANCELLED') AND ${inBranch('i')} AND ${inPeriod(day)}`;
+const EXCHANGED = { day: "m.data->>'exchange_date'", status: `'EXCHANGE'`, where: `m.collection = 'exchanges'` };
+/** The same returns and exchanges that the commission page counts. */
+const TILL = `till AS (
+  SELECT n.type, n.day, n.document, n.customer_name, n.branch_name, n.mode, s.id AS employee_id, COALESCE(s."employeeCode", '') AS employee_code, ${NAME} AS salesman,
+         COALESCE(p.brand_name, 'No brand') AS brand, COALESCE(v.item_code, n.e->>'item_code') AS item_code, COALESCE(v.product_name, n.e->>'product_name', 'Item') AS product,
+         n.earn_qty::float AS qty, n.earn_amount::float AS amount, ${EARNED} AS commission
+  FROM (${[
+    tillGoods({ ...EXCHANGED, type: 'RETURN', list: 'returned_items', seller: RETURN_SELLER, qty: `${num("e->>'return_qty'")}, ${num("e->>'qty'")}`, sign: '-' }),
+    tillGoods({ ...EXCHANGED, type: 'EXCHANGE', list: 'exchange_items', seller: 'i.salesman_id', qty: num("e->>'qty'") }),
+    tillGoods({ type: 'RETURN', list: 'returned_items', day: "m.data->>'return_date'", seller: RETURN_SELLER, qty: `${num("e->>'accepted_qty'")}, ${num("e->>'return_qty'")}`, status: "m.data->>'status'", where: `m.collection = 'sale_returns' AND m.data->>'status' IN ('COMPLETED', 'REFUNDED', 'PARTIALLY_REFUNDED')`, sign: '-' }),
+  ].join('\n    UNION ALL')}
+  ) n ${RATE_JOINS}
 )`;
 
 const RETURNED = `returned AS (
@@ -50,6 +84,14 @@ const RETURNED = `returned AS (
     AND ${inPeriod(INDIA_DAY('r."createdAt"'))}
 )`;
 
+/** Everything that was sold, given in exchange or came back. What came back is negative. Returns of the website earn nothing back, as on the commission page. */
+const GOODS = `goods AS (
+  SELECT invoice_date AS day, 'SALE' AS type, invoice_no AS document, customer_name, branch_name, employee_id, employee_code, salesman, brand, item_code, product, qty, net AS amount, commission, payment_mode AS mode FROM lines
+  UNION ALL SELECT day, type, document, customer_name, branch_name, employee_id, employee_code, salesman, brand, item_code, product, qty, amount, commission, mode FROM till
+  UNION ALL SELECT day, 'RETURN', order_no, customer_name, branch_name, NULL, '', '${NOBODY}', brand, item_code, product, -qty, -qty * price, 0, return_status FROM returned
+)`;
+const sumOfType = (type, column, sign = '') => `COALESCE(SUM(${sign}${column}) FILTER (WHERE type ${type}), 0)`;
+
 const STOCK = `SELECT v.item_code, v.product_name AS product, COALESCE(p.pattern_code, '') AS design_no,
   COALESCE(p.brand_name, '') AS brand, COALESCE(p.category_name, '') AS category, COALESCE(p.sub_category_name, '') AS subcategory,
   v.size_name AS size, v.color_name AS color,
@@ -69,7 +111,7 @@ const STOCK = `SELECT v.item_code, v.product_name AS product, COALESCE(p.pattern
 
 const REPORTS = {
   // ---- SALES (6) ----
-  'daily-sales-summary': `WITH ${BILLS}
+  'daily-sales-summary': `WITH ${BILLS}, ${LINES}, earned AS (SELECT invoice_date AS day, SUM(commission) AS commission FROM lines GROUP BY 1)
     SELECT invoice_date AS date,
            COUNT(*)::int AS total_bills,
            ${rupees('SUM(total_amount)')} AS total_sales,
@@ -80,56 +122,48 @@ const REPORTS = {
            ${rupees('SUM(due_amount)')} AS credit_sales,
            ${rupees("SUM(COALESCE(NULLIF(adjustments->>'discount_amount', '')::float, 0))")} AS discounts,
            ${rupees("SUM(COALESCE(NULLIF(adjustments->>'tax_amount', '')::float, 0))")} AS tax_collected,
-           ${rupees('SUM(total_amount)')} AS net_sales
-    FROM bills GROUP BY 1 ORDER BY 1 DESC`,
+           ${rupees('SUM(total_amount)')} AS net_sales,
+           ${rupees('COALESCE(MAX(earned.commission), 0)')} AS commission
+    FROM bills LEFT JOIN earned ON earned.day = invoice_date GROUP BY 1 ORDER BY 1 DESC`,
 
   'sales-item-register': `WITH ${BILLS}, ${LINES}
-    SELECT invoice_no, invoice_date AS date, customer_name AS customer, customer_mobile AS mobile,
-           item_code, product, brand, qty, ${rupees('mrp')} AS mrp, ${rupees('discount')} AS discount,
-           ${rupees('tax')} AS tax, ${rupees('net')} AS net_amount, salesman, branch_name AS branch, payment_status
+    SELECT invoice_no, invoice_date AS date, salesman, customer_name AS customer, customer_mobile AS mobile,
+           item_code, product, brand, category, sub_category, qty, ${rupees('mrp')} AS mrp, ${rupees('discount')} AS discount,
+           ${rupees('taxable')} AS taxable_value, ${rupees('tax')} AS tax, ${rupees('net')} AS net_amount, ${rupees('commission')} AS commission,
+           ${rupees('profit')} AS profit, ${rupees('profit - commission')} AS net_profit, branch_name AS branch, payment_status
     FROM lines ORDER BY date DESC, invoice_no DESC, item_code, product, net_amount`,
 
   'sales-item-register-brand': `WITH ${BILLS}, ${LINES}
     SELECT brand, COUNT(DISTINCT invoice_no)::int AS bills, COUNT(*)::int AS items_sold,
            SUM(qty) AS total_qty, ${rupees('SUM(qty * mrp)')} AS gross_sales,
-           ${rupees('SUM(discount)')} AS discount, ${rupees('SUM(tax)')} AS tax, ${rupees('SUM(net)')} AS net_sales
+           ${rupees('SUM(discount)')} AS discount, ${rupees('SUM(tax)')} AS tax, ${rupees('SUM(net)')} AS net_sales, ${rupees('SUM(commission)')} AS commission
     FROM lines GROUP BY 1 ORDER BY net_sales DESC`,
 
-  'sales-return-item-register': `WITH ${BILLS}, ${LINES}, ${RETURNED}
-    SELECT * FROM (
-      SELECT invoice_date AS date, 'SALE' AS type, invoice_no AS document, customer_name AS customer,
-             branch_name AS branch, brand, item_code, product, qty, ${rupees('net')} AS amount, payment_mode AS mode
-      FROM lines
-      UNION ALL
-      SELECT day, 'RETURN', order_no, customer_name, branch_name, brand, item_code, product,
-             -qty, ${rupees('-qty * price')}, return_status
-      FROM returned
-    ) x ORDER BY date DESC, document DESC, item_code, product, amount`,
+  'sales-return-item-register': `WITH ${BILLS}, ${LINES}, ${TILL}, ${RETURNED}, ${GOODS}
+    SELECT day AS date, type, document, salesman, customer_name AS customer, branch_name AS branch, brand, item_code, product, qty,
+           ${rupees('amount')} AS amount, ${rupees('commission')} AS commission, mode
+    FROM goods ORDER BY date DESC, document DESC, item_code, product, amount`,
 
-  'sales-return-item-register-brand': `WITH ${BILLS}, ${LINES}, ${RETURNED}
-    SELECT brand,
-           SUM(CASE WHEN type = 'SALE' THEN qty ELSE 0 END) AS qty_sold,
-           SUM(CASE WHEN type = 'RETURN' THEN qty ELSE 0 END) AS qty_returned,
-           ${rupees("SUM(CASE WHEN type = 'SALE' THEN amount ELSE 0 END)")} AS gross_sales,
-           ${rupees("SUM(CASE WHEN type = 'RETURN' THEN amount ELSE 0 END)")} AS return_amount,
-           ${rupees("SUM(CASE WHEN type = 'SALE' THEN amount ELSE -amount END)")} AS net_sales
-    FROM (
-      SELECT brand, 'SALE' AS type, qty, net AS amount FROM lines
-      UNION ALL
-      SELECT brand, 'RETURN', qty, qty * price FROM returned
-    ) x GROUP BY 1 ORDER BY net_sales DESC`,
+  'sales-return-item-register-brand': `WITH ${BILLS}, ${LINES}, ${TILL}, ${RETURNED}, ${GOODS}
+    SELECT brand, ${sumOfType("<> 'RETURN'", 'qty')} AS qty_sold, ${sumOfType("= 'RETURN'", 'qty', '-')} AS qty_returned,
+           ${rupees(sumOfType("<> 'RETURN'", 'amount'))} AS gross_sales, ${rupees(sumOfType("= 'RETURN'", 'amount', '-'))} AS return_amount,
+           ${rupees('SUM(amount)')} AS net_sales, ${rupees('SUM(commission)')} AS commission
+    FROM goods GROUP BY 1 ORDER BY net_sales DESC`,
 
-  'sales-summary-brand': `WITH ${BILLS}, ${LINES}, ${RETURNED}
-    SELECT l.brand,
-           COUNT(DISTINCT l.invoice_no)::int AS bills,
-           SUM(l.qty) AS total_qty,
-           ${rupees('SUM(l.qty * l.mrp)')} AS gross_amount,
-           ${rupees('SUM(l.discount)')} AS discount,
-           ${rupees('COALESCE(ret.return_amount, 0)')} AS return_amount,
-           ${rupees('SUM(l.net) - COALESCE(ret.return_amount, 0)')} AS net_revenue
-    FROM lines l
-    LEFT JOIN (SELECT brand, SUM(qty * price) AS return_amount FROM returned GROUP BY brand) ret ON ret.brand = l.brand
-    GROUP BY l.brand, ret.return_amount ORDER BY net_revenue DESC`,
+  'sales-summary-brand': `WITH ${BILLS}, ${LINES}, ${TILL}, ${RETURNED}, ${GOODS}, listed AS (SELECT brand, SUM(qty * mrp) AS gross, SUM(discount) AS discount FROM lines GROUP BY 1)
+    SELECT g.brand, COUNT(DISTINCT document) FILTER (WHERE type = 'SALE')::int AS bills, ${sumOfType("<> 'RETURN'", 'qty')} AS total_qty,
+           ${rupees('COALESCE(MAX(l.gross), 0)')} AS gross_amount, ${rupees('COALESCE(MAX(l.discount), 0)')} AS discount,
+           ${rupees(sumOfType("= 'EXCHANGE'", 'amount'))} AS exchange_amount, ${rupees(sumOfType("= 'RETURN'", 'amount', '-'))} AS return_amount,
+           ${rupees('SUM(amount)')} AS net_revenue, ${rupees('SUM(commission)')} AS commission
+    FROM goods g LEFT JOIN listed l ON l.brand = g.brand GROUP BY g.brand ORDER BY net_revenue DESC`,
+
+  // One row for each person, with the same sums as the commission page.
+  'employee-sales-summary': `WITH ${BILLS}, ${LINES}, ${TILL}, ${RETURNED}, ${GOODS}
+    SELECT salesman, employee_code, COUNT(DISTINCT document) FILTER (WHERE type = 'SALE')::int AS total_bills,
+           ${sumOfType("<> 'RETURN'", 'qty')} AS qty_sold, ${sumOfType("= 'RETURN'", 'qty', '-')} AS qty_returned,
+           ${rupees(sumOfType("<> 'RETURN'", 'amount'))} AS gross_sales, ${rupees(sumOfType("= 'RETURN'", 'amount', '-'))} AS return_amount,
+           ${rupees('SUM(amount)')} AS net_sales, ${rupees('SUM(commission)')} AS commission
+    FROM goods GROUP BY employee_id, employee_code, salesman ORDER BY net_sales DESC, salesman`,
 
   // ---- PURCHASE (5) ----
   'purchase-summary': `SELECT p.purchase_date AS date, p.bill_no, p.supplier_name AS supplier,
@@ -279,7 +313,7 @@ const REPORTS = {
 
   // ---- VASY (uses live Hopkid sales/purchase tables; no external Vasy ERP API configured) ----
   'vasy-sales': `WITH ${BILLS}
-    SELECT invoice_date AS date, invoice_no, customer_name AS party, branch_name AS branch,
+    SELECT invoice_date AS date, invoice_no, COALESCE(NULLIF(salesman_name, ''), '${NOBODY}') AS salesman, customer_name AS party, branch_name AS branch,
            payment_mode, ${rupees('total_amount')} AS gross_amount,
            ${rupees("COALESCE(NULLIF(adjustments->>'discount_amount', '')::float, 0)")} AS discount,
            ${rupees("COALESCE(NULLIF(adjustments->>'tax_amount', '')::float, 0)")} AS tax_amount,
@@ -319,15 +353,31 @@ async function runReport({ report, fromDate, startDate, toDate, endDate, branchI
   if (!sql) throw badRequest(`Unknown report "${report}".`);
   const from = dayOf(fromDate || startDate, '2000-01-01');
   const to = dayOf(toDate || endDate, todayIso());
-  const params = [Number(branchId) > 0 ? Number(branchId) : null, from, to];
-  const { rows } = await crmPool.query(
-    `SELECT report.* FROM (${sql}) report WHERE ($1::int, $2::text, $3::text) IS NOT NULL OR TRUE LIMIT ${MAX_ROWS}`,
-    params
-  );
-
-  const q = String(search || '').trim().toLowerCase();
-  if (!q) return rows;
-  return rows.filter((row) => Object.values(row).some((val) => String(val ?? '').toLowerCase().includes(q)));
+  const { payroll } = await getSettings();
+  const params = [Number(branchId) > 0 ? Number(branchId) : null, from, to, payroll.default_commission_percent];
+  const q = String(search || '').trim();
+  // The search runs before the limit, so that it also finds what stands below the first rows.
+  const found = q ? `WHERE EXISTS (SELECT 1 FROM jsonb_each_text(to_jsonb(report)) cell WHERE position(lower($5) IN lower(cell.value)) > 0)` : '';
+  if (q) params.push(q);
+  // Compiling these long queries would take longer than running them.
+  const client = await crmPool.connect();
+  try {
+    await client.query('BEGIN READ ONLY; SET LOCAL jit = off');
+    const { rows } = await client.query(
+      `WITH given AS (SELECT $1::int, $2::text, $3::text, $4::numeric) SELECT report.* FROM (${sql}) report ${found} LIMIT ${MAX_ROWS}`,
+      params
+    );
+    await client.query('COMMIT');
+    client.release();
+    return rows;
+  } catch (err) {
+    client.release(err);
+    throw err;
+  }
 }
 
-module.exports = { REPORTS, runReport };
+/** These columns are what a person earned, so they need the right to see commission. */
+const PERSONAL = 'employee-sales-summary';
+const withoutCommission = (rows) => rows.map(({ commission: _commission, net_profit: _netProfit, ...row }) => row);
+
+module.exports = { REPORTS, PERSONAL, runReport, withoutCommission };

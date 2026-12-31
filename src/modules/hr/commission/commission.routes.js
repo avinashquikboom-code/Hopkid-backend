@@ -23,7 +23,7 @@ router.get('/commission/employees/:id/bills/:invoiceId', can('commission'), hand
 router.get('/commission/rates', can('commission'), handle(async (req, res) => res.json(await commission.listRates(req.crmUser))));
 router.post('/commission/rates', can('commission', 'canCreate'), handle(async (req, res) => {
   const item = await commission.addRate(req.crmUser, req.body);
-  await audit(req, 'CREATE', 'HrCommissionRate', item.id, `Set a commission of ${item.rate}${item.type === 'PERCENT' ? '%' : ' per piece'} from ${item.from_day}`, { newValues: item });
+  await audit(req, 'CREATE', 'HrCommissionRate', item.id, `Set a commission of ${item.rate}${item.type === 'PERCENT' ? `%${item.before_tax ? ' of the price without GST' : ''}` : ' per piece'} from ${item.from_day}`, { newValues: item });
   return res.status(201).json({ item });
 }));
 router.delete('/commission/rates/:id', can('commission', 'canDelete'), handle(async (req, res) => {
