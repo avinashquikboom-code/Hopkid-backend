@@ -23,6 +23,7 @@ router.use('/product-reviews', reviewsRouter);
 router.use('/marketing', require('./marketing/marketing.routes'));
 router.use('/store-settings', require('./settings/settings.routes'));
 router.use('/audit-logs', auditRoutes);
+router.use('/ai', require('./ai/ai.routes'));
 
 // The panel calls these under /admin/ecommerce.
 const ecommerce = express.Router();
