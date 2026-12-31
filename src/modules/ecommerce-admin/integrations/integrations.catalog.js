@@ -7,6 +7,7 @@ const CATEGORIES = [
   { id: 'ANALYTICS', label: 'Analytics' },
   { id: 'SOCIAL_MARKETING', label: 'Social & Marketing' },
   { id: 'CLOUD_STORAGE', label: 'Cloud Storage' },
+  { id: 'AI_SERVICES', label: 'AI Services' },
 ];
 
 /** `idPattern` marks services that only need a public id, which can be checked by its form. */
@@ -34,6 +35,18 @@ const PROVIDERS = [
   {
     provider: 'aws_s3', category: 'CLOUD_STORAGE', displayName: 'Amazon S3', description: 'Storage bucket for uploaded files.', supportsEnvironment: true,
     fields: [text('bucket', 'Bucket'), text('region', 'Region', 'ap-south-1'), text('accessKeyId', 'Access key ID'), secret('secretAccessKey', 'Secret access key')],
+  },
+  {
+    provider: 'openai', category: 'AI_SERVICES', displayName: 'OpenAI', description: 'HopKid AI chat in the admin panels.', supportsEnvironment: false,
+    fields: [secret('apiKey', 'API key'), { key: 'model', label: 'Model (optional)', type: 'text', required: false, secret: false, placeholder: 'gpt-4o-mini' }, { key: 'isDefault', label: 'Use as the default AI provider', type: 'select', required: false, secret: false, options: [{ value: 'false', label: 'No' }, { value: 'true', label: 'Yes' }] }],
+  },
+  {
+    provider: 'gemini', category: 'AI_SERVICES', displayName: 'Google Gemini', description: 'HopKid AI chat in the admin panels.', supportsEnvironment: false,
+    fields: [secret('apiKey', 'API key'), { key: 'model', label: 'Model (optional)', type: 'text', required: false, secret: false, placeholder: 'gemini-2.5-flash' }, { key: 'isDefault', label: 'Use as the default AI provider', type: 'select', required: false, secret: false, options: [{ value: 'false', label: 'No' }, { value: 'true', label: 'Yes' }] }],
+  },
+  {
+    provider: 'anthropic', category: 'AI_SERVICES', displayName: 'Anthropic Claude', description: 'HopKid AI chat in the admin panels.', supportsEnvironment: false,
+    fields: [secret('apiKey', 'API key'), { key: 'model', label: 'Model (optional)', type: 'text', required: false, secret: false, placeholder: 'claude-sonnet-5-6' }, { key: 'isDefault', label: 'Use as the default AI provider', type: 'select', required: false, secret: false, options: [{ value: 'false', label: 'No' }, { value: 'true', label: 'Yes' }] }],
   },
 ];
 

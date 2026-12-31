@@ -7,29 +7,28 @@ const { bearerToken } = require('../../../common/security/tokens');
 const { authenticateCrm, hasCrmPermission } = require('../middleware/crmAuth');
 const providers = require('./ai.providers');
 const { chat } = require('./ai.service');
+const { loadAiConfig } = require('./ai.settings');
 const { TOOLS, ACTIONS } = require('./ai.tools');
 
 const router = express.Router();
 router.use(authenticateCrm);
 
-const config = () => providers.readProviderConfig(process.env);
-const primaryProvider = () => String(process.env.HOPKID_AI_PRIMARY_PROVIDER || 'OPENAI').toUpperCase();
 const allowed = (user, tool) => !tool.permission || hasCrmPermission(user, ...tool.permission);
 
 router.get('/status', handle(async (req, res) => {
-  const cfg = config();
+  const { config: cfg, sources, primary } = await loadAiConfig();
   return ok(res, {
     name: 'HopKid AI',
-    primaryProvider: primaryProvider(),
-    providers: providers.providerStatus(cfg),
-    available: providers.providerOrder(cfg, primaryProvider()).length > 0,
+    primaryProvider: primary,
+    providers: providers.providerStatus(cfg, sources),
+    available: providers.providerOrder(cfg, primary).length > 0,
     tools: TOOLS.filter((tool) => allowed(req.crmUser, tool)).map((tool) => tool.name),
   });
 }));
 
 router.post('/chat', handle(async (req, res) => {
-  const cfg = config();
-  const order = providers.providerOrder(cfg, String(req.body?.provider || primaryProvider()).toUpperCase());
+  const { config: cfg, primary } = await loadAiConfig();
+  const order = providers.providerOrder(cfg, String(req.body?.provider || primary).toUpperCase());
   const tools = TOOLS.filter((tool) => allowed(req.crmUser, tool));
   const adapters = Object.fromEntries(order.map((name) => [name, (turn) => providers.ADAPTERS[name](cfg[name], turn)]));
   const result = await chat({ message: req.body?.message, history: req.body?.history, order, adapters, tools, context: { user: req.crmUser }, logger: console });

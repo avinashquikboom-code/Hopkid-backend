@@ -91,3 +91,32 @@ test('history is trimmed and only user or assistant turns are kept', () => {
 function readNone() {
   return providers.readProviderConfig({});
 }
+
+const { resolveAiConfig } = require('../src/modules/crm/ai-assistant/ai.settings');
+
+test('a key saved in the admin panel wins over the environment, and the default is used first', () => {
+  const rows = [
+    { provider: 'gemini', isEnabled: true, secretsEnc: { apiKey: 'box-g' }, publicConfig: { model: 'gemini-2.5-pro', isDefault: 'true' } },
+    { provider: 'openai', isEnabled: true, secretsEnc: { apiKey: 'box-o' }, publicConfig: { isDefault: 'false' } },
+  ];
+  const out = resolveAiConfig(rows, { OPENAI_API_KEY: 'env-o', ANTHROPIC_API_KEY: 'env-a' }, { readSecret: (box) => box.replace('box-', 'db-') });
+  assert.equal(out.config.GEMINI.apiKey, 'db-g');
+  assert.equal(out.config.GEMINI.model, 'gemini-2.5-pro');
+  assert.equal(out.config.OPENAI.apiKey, 'db-o');
+  assert.equal(out.config.ANTHROPIC.apiKey, 'env-a');
+  assert.deepEqual(out.sources, { OPENAI: 'ADMIN', GEMINI: 'ADMIN', ANTHROPIC: 'ENV' });
+  assert.equal(out.primary, 'GEMINI');
+});
+
+test('a disabled admin row is ignored and falls back to the environment key', () => {
+  const rows = [{ provider: 'openai', isEnabled: false, secretsEnc: { apiKey: 'box' }, publicConfig: {} }];
+  const out = resolveAiConfig(rows, { OPENAI_API_KEY: 'env-o' }, { readSecret: () => 'db-o' });
+  assert.equal(out.config.OPENAI.apiKey, 'env-o');
+  assert.equal(out.sources.OPENAI, 'ENV');
+});
+
+test('with no keys anywhere, every provider is unconfigured and the status never shows a key', () => {
+  const out = resolveAiConfig([], {}, {});
+  assert.deepEqual(providers.providerOrder(out.config, out.primary), []);
+  assert.equal(providers.providerStatus(out.config, out.sources).OPENAI.configured, false);
+});

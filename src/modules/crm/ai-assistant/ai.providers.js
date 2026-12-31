@@ -27,8 +27,8 @@ function readProviderConfig(env = process.env) {
 }
 
 /** Public status only: whether each provider has a key, never the key itself. */
-function providerStatus(config) {
-  return Object.fromEntries(PROVIDERS.map((name) => [name, { configured: Boolean(config[name]?.apiKey), model: config[name]?.model }]));
+function providerStatus(config, sources = {}) {
+  return Object.fromEntries(PROVIDERS.map((name) => [name, { configured: Boolean(config[name]?.apiKey), model: config[name]?.model, source: sources[name] || 'NONE' }]));
 }
 
 /** Providers with a key, primary first, then the rest in a fixed order. */
@@ -167,4 +167,27 @@ function safeJson(value) {
 
 const ADAPTERS = { OPENAI: openAi, GEMINI: gemini, ANTHROPIC: anthropic };
 
-module.exports = { PROVIDERS, readProviderConfig, providerStatus, providerOrder, ADAPTERS, toGemini, toAnthropic, toOpenAi };
+/**
+ * Checks a key with a free "list models" call, so nothing is generated and nothing is billed.
+ * Returns { verified, error, message }.
+ */
+async function verifyAiKey(name, { apiKey }) {
+  const label = { OPENAI: 'OpenAI', GEMINI: 'Google Gemini', ANTHROPIC: 'Anthropic Claude' }[name];
+  if (!apiKey) return { verified: false, error: true, message: `Enter the ${label} API key first.` };
+  const requests = {
+    OPENAI: ['https://api.openai.com/v1/models', { authorization: `Bearer ${apiKey}` }],
+    GEMINI: ['https://generativelanguage.googleapis.com/v1beta/models', { 'x-goog-api-key': apiKey }],
+    ANTHROPIC: ['https://api.anthropic.com/v1/models', { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }],
+  };
+  const [url, headers] = requests[name];
+  try {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+    if (response.ok) return { verified: true, error: false, message: `${label} accepted the key.` };
+    const reason = response.status === 401 || response.status === 403 ? 'rejected the key' : `answered HTTP ${response.status}`;
+    return { verified: false, error: true, message: `${label} ${reason}.` };
+  } catch {
+    return { verified: false, error: true, message: `Could not reach ${label} from the server.` };
+  }
+}
+
+module.exports = { verifyAiKey, PROVIDERS, readProviderConfig, providerStatus, providerOrder, ADAPTERS, toGemini, toAnthropic, toOpenAi };

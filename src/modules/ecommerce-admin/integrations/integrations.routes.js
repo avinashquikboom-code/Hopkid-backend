@@ -12,6 +12,8 @@ const messagingService = require('../../crm/settings/messaging.service');
 const gstinService = require('../../crm/contacts/gstin.service');
 const razorpayService = require('../../crm/settings/razorpay.service');
 const fcm = require('../../../common/push/fcm');
+const { verifyAiKey } = require('../../crm/ai-assistant/ai.providers');
+const { CODE } = require('../../crm/ai-assistant/ai.settings');
 
 const router = express.Router();
 const view = requirePermission('integrations.view');
@@ -238,6 +240,7 @@ router.patch('/:provider/status', manage, handle(async (req, res) => {
 
 /** Real verification for Amazon S3; regex form check for public-id providers. */
 async function checkConfig(provider, row) {
+  if (CODE[provider.provider]) return verifyAiKey(CODE[provider.provider], { apiKey: decrypt(row.secretsEnc?.apiKey) || '' });
   if (provider.provider === 'fcm') return fcm.checkConnection(row);
   if (provider.provider === 'aws_s3') {
     const secretAccessKey = decrypt(row.secretsEnc?.secretAccessKey);

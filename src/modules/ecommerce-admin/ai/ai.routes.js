@@ -4,6 +4,7 @@ const { handle, ok } = require('../../../common/http/respond');
 const { can } = require('../../auth/authenticate');
 const { READ_TOOLS } = require('../../crm/ai-assistant/ai.tools');
 const providers = require('../../crm/ai-assistant/ai.providers');
+const { loadAiConfig } = require('../../crm/ai-assistant/ai.settings');
 const { chat, SYSTEM_PROMPT } = require('../../crm/ai-assistant/ai.service');
 
 const router = express.Router();
@@ -22,23 +23,21 @@ const ECOM_PROMPT = SYSTEM_PROMPT
   .replace('You are HopKid AI, the assistant inside the HopKid CRM admin panel.', 'You are HopKid AI, the assistant inside the HopKid ecommerce admin panel.');
 
 const tools = (admin) => READ_TOOLS.filter((tool) => NEEDS[tool.name] && can(admin, NEEDS[tool.name]));
-const config = () => providers.readProviderConfig(process.env);
-const primary = () => String(process.env.HOPKID_AI_PRIMARY_PROVIDER || 'OPENAI').toUpperCase();
 
 router.get('/status', handle(async (req, res) => {
-  const cfg = config();
+  const { config: cfg, sources, primary } = await loadAiConfig();
   return ok(res, {
     name: 'HopKid AI',
-    primaryProvider: primary(),
-    providers: providers.providerStatus(cfg),
-    available: providers.providerOrder(cfg, primary()).length > 0,
+    primaryProvider: primary,
+    providers: providers.providerStatus(cfg, sources),
+    available: providers.providerOrder(cfg, primary).length > 0,
     tools: tools(req.admin).map((t) => t.name),
   });
 }));
 
 router.post('/chat', handle(async (req, res) => {
-  const cfg = config();
-  const order = providers.providerOrder(cfg, String(req.body?.provider || primary()).toUpperCase());
+  const { config: cfg, primary } = await loadAiConfig();
+  const order = providers.providerOrder(cfg, String(req.body?.provider || primary).toUpperCase());
   const adapters = Object.fromEntries(order.map((name) => [name, (turn) => providers.ADAPTERS[name](cfg[name], turn)]));
   const result = await chat({
     message: req.body?.message,
