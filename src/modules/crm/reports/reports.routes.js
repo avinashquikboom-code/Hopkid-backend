@@ -1,10 +1,11 @@
 const express = require('express');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
+const { forbidden } = require('../../../common/http/errors');
 const { todayIso } = require('../../../common/utils/documentNumber');
-const { authenticateCrm, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
+const { SUPER_ADMIN, authenticateCrm, hasCrmPermission, requireCrmPermission, recordCrmAudit } = require('../middleware/crmAuth');
 const { listItems } = require('../shared/records');
-const { runReport, REPORTS } = require('./reports.service');
+const { runReport, withoutCommission, REPORTS, PERSONAL } = require('./reports.service');
 const {
   getSalesItemRegister,
   getSalesItemRegisterSummary,
@@ -158,10 +159,23 @@ router.get('/', handle(async (req, res) =>
   res.json(await listItems(crm.crmInvoice, req.query, { where: { status: { not: 'HOLD' } }, defaultLimit: 100 }))
 ));
 
-router.get('/catalog', handle(async (_req, res) => res.json({ reports: Object.keys(REPORTS) })));
+const seesCommission = (user) => hasCrmPermission(user, 'hr_commission', 'canView');
+/** What people earned is only for those who may see commission, and in their own store. The same holds on the commission page. */
+async function rowsFor({ crmUser: user, query }) {
+  const own = user.roleName === SUPER_ADMIN ? null : user.branchId;
+  const allowed = seesCommission(user) && (!own || Number(query.branchId) === own);
+  if (!allowed && query.report === PERSONAL) throw forbidden(seesCommission(user) ? 'Choose your own store for this report.' : 'You may not see the commission of others.');
+  const rows = await runReport(query);
+  return allowed ? rows : withoutCommission(rows);
+}
+/** The sums over every page. The panel knows which columns make sense to add up. */
+const totalsOf = (rows) => Object.fromEntries(Object.keys(rows[0] || {}).filter((key) => rows.some((row) => typeof row[key] === 'number'))
+  .map((key) => [key, Math.round(rows.reduce((sum, row) => sum + (Number(row[key]) || 0), 0) * 100) / 100]));
+
+router.get('/catalog', handle(async (req, res) => res.json({ reports: Object.keys(REPORTS).filter((key) => key !== PERSONAL || seesCommission(req.crmUser)) })));
 
 router.get('/run', handle(async (req, res) => {
-  const allRows = await runReport(req.query);
+  const allRows = await rowsFor(req);
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(5000, Math.max(1, Number(req.query.limit) || allRows.length || 50));
   const skip = (page - 1) * limit;
@@ -171,6 +185,7 @@ router.get('/run', handle(async (req, res) => {
     rows,
     items: rows,
     total: allRows.length,
+    totals: totalsOf(allRows),
     page,
     limit,
     totalPages: Math.max(1, Math.ceil(allRows.length / limit)),
@@ -178,7 +193,7 @@ router.get('/run', handle(async (req, res) => {
 }));
 
 router.get('/export', handle(async (req, res) => {
-  const rows = await runReport(req.query);
+  const rows = await rowsFor(req);
   const reportName = String(req.query.report || 'report');
   const headers = rows.length > 0 ? Object.keys(rows[0]) : ['message'];
   const lines = [headers.map((h) => csvCell(h.replace(/_/g, ' ').toUpperCase())).join(',')];

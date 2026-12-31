@@ -195,6 +195,42 @@ test('commission follows the bills as they are now', { skip }, async () => {
   await crm.crmInvoice.update({ where: { id: bill.id }, data: { salesman_id: asha.id, items: [line(2, 2000)] } });
 });
 
+test('the sales reports show the commission of the commission page', { skip }, async () => {
+  const [from, to] = [days[0], days.at(-1)];
+  const run = (report, more = '', token = admin.token) => api.must('GET', `/crm/reports/run?report=${report}&fromDate=${from}&toDate=${to}&branchId=${branches[0].id}${more}`, { token });
+  const { items } = await admin.get(`/commission?branch_id=${branches[0].id}&from=${from}&to=${to}`);
+  const ashas = items.find((r) => r.employee.id === asha.id);
+  const { rows, totals } = await run('employee-sales-summary');
+  const mine = rows.find((r) => r.salesman === `Asha ${stamp}`);
+  assert.deepEqual([mine.net_sales, mine.commission, mine.total_bills], [ashas.sales, ashas.commission, ashas.bills]);
+  assert.equal(mine.commission, 60);
+  assert.equal(mine.return_amount, 2000);
+
+  const register = await run('sales-item-register', `&search=${bill.invoice_no}`);
+  assert.deepEqual(register.rows.map((r) => [r.salesman, r.net_amount, r.commission]), [[`Asha ${stamp}`, 2000, 100]]);
+  assert.equal(register.rows[0].net_profit, register.rows[0].profit - 100);
+  // Every report that has the returns ends with the same sums.
+  for (const report of ['sales-return-item-register', 'sales-return-item-register-brand', 'sales-summary-brand']) assert.equal((await run(report)).totals.commission, totals.commission, report);
+  assert.equal((await run('sales-return-item-register')).totals.amount, totals.net_sales);
+  for (const report of ['sales-item-register', 'sales-item-register-brand']) assert.equal((await run(report)).totals.commission, (await run('daily-sales-summary')).totals.commission, report);
+  // The total counts every page, and the search looks at every row.
+  const page = await run('sales-return-item-register', '&page=1&limit=1');
+  assert.equal(page.rows.length, 1);
+  assert.equal(page.totals.commission, totals.commission);
+  const file = await api.call('GET', `/crm/reports/export?report=sales-item-register&fromDate=${from}&toDate=${to}&branchId=${branches[0].id}`, { token: admin.token });
+  assert.match(file.text.split('\r\n')[0], /COMMISSION/);
+
+  // Somebody with the reports but without the right to see commission does not see what others earn.
+  const role = await crm.crmRole.create({ data: { name: `Books ${stamp}`, permissions: { reports: { canView: true } } } });
+  const login = { username: `books-${stamp}`, password: PASSWORD };
+  await api.must('POST', '/crm/users', { token: api.tokens.crm, body: { ...login, name: 'Books', email: `books-${stamp}@test.local`, roleId: role.id } });
+  const { token } = await api.must('POST', '/crm/auth/login', { body: login });
+  const seen = await run('sales-item-register', '', token);
+  assert.ok(seen.rows.length && !('commission' in seen.rows[0]) && !('net_profit' in seen.rows[0]) && !('commission' in seen.totals));
+  assert.ok(!(await api.must('GET', '/crm/reports/catalog', { token })).reports.includes('employee-sales-summary'));
+  await refused(api.call('GET', '/crm/reports/run?report=employee-sales-summary', { token }), 403);
+});
+
 test('a sale at the till earns commission at once', { skip }, async () => {
   const today = day.dayOf(Date.now());
   const total = async () => (await asha.get(`/me/commission?from=${today}&to=${today}`)).item.total;
