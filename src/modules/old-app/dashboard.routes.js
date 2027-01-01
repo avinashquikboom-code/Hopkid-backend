@@ -44,11 +44,12 @@ router.get('/hr/stats', signedIn, hrOnly, handle(async (req, res) => {
     crm.hrTask.count({ where: { status: { notIn: ['DONE', 'CANCELLED'] }, employee: people } }),
     crm.crmEmployee.findMany({ where: { AND: [people, STAFF, { joiningDate: { gte: since, lt: new Date(Date.UTC(picked.year, picked.month, 1)) } }] }, select: { joiningDate: true } }),
     crm.crmEmployee.groupBy({ by: ['department'], where: active, _count: { _all: true } }),
-    crm.crmUser.findMany({ where: { active: 1 }, select: { role: { select: { name: true, permissions: true } } } }),
+    // Roles are few, so read them once and count the active people of each, not every person.
+    crm.crmRole.findMany({ select: { id: true, name: true, permissions: true, _count: { select: { users: { where: { active: 1 } } } } } }),
     crm.hrDevice.count(),
     crm.hrProfile.count({ where: { employee: active } }),
   ]);
-  const admin = admins.filter(({ role }) => role?.name === 'Super Admin' || Object.entries(role?.permissions || {}).some(([area, rights]) => area.startsWith('hr_') && rights?.canView === true)).length;
+  const admin = admins.filter((role) => role.name === 'Super Admin' || Object.entries(role.permissions || {}).some(([area, rights]) => area.startsWith('hr_') && rights?.canView === true)).reduce((sum, role) => sum + role._count.users, 0);
   const byMonth = new Map(Array.from({ length: 6 }, (_, i) => {
     const at = new Date(Date.UTC(picked.year, picked.month - 6 + i, 1));
     return [at.toISOString().slice(0, 7), 0];
