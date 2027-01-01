@@ -64,7 +64,7 @@ test('chat falls back to the next provider when one fails', async () => {
 });
 
 test('chat reports an error when no provider is configured', async () => {
-  await assert.rejects(chat({ message: 'hi', order: [], adapters: {}, tools: [] }), (err) => err.status === 503);
+  await assert.rejects(chat({ message: 'hi', order: [], adapters: {}, tools: [] }), (err) => err.statusCode === 503);
 });
 
 test('a tool error is returned to the model, not thrown', async () => {

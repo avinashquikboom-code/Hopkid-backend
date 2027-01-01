@@ -3,6 +3,8 @@
  * until the provider answers in text. Tools and the provider are injected, so this file has no
  * database or network dependency of its own.
  */
+const { ApiError } = require('../../../common/http/errors');
+
 const MAX_TOOL_ROUNDS = 6;
 const MAX_HISTORY = 12;
 const MAX_MESSAGE = 2000;
@@ -32,8 +34,10 @@ function normalizeHistory(history) {
  */
 async function chat({ message, history, order, adapters, tools, context = {}, systemPrompt = SYSTEM_PROMPT, logger = console }) {
   const question = String(message || '').trim().slice(0, MAX_MESSAGE);
-  if (!question) throw Object.assign(new Error('Message is required.'), { status: 400 });
-  if (!order.length) throw Object.assign(new Error('No AI provider is configured.'), { status: 503 });
+  if (!question) throw new ApiError(400, 'Type a question first.');
+  if (!order.length) {
+    throw new ApiError(503, 'No AI provider key is saved. Add one under Settings > Integrations > AI Services.', { code: 'AI_NOT_CONFIGURED' });
+  }
 
   const toolByName = new Map(tools.map((t) => [t.name, t]));
   const declarations = tools.map(({ name, description, parameters }) => ({ name, description, parameters }));
@@ -69,10 +73,10 @@ async function chat({ message, history, order, adapters, tools, context = {}, sy
       throw new Error('Too many tool steps');
     } catch (error) {
       logger.warn?.(`[HopKid AI] ${provider} failed: ${error.message}`);
-      errors.push(provider);
+      errors.push(`${provider}: ${error.message}`);
     }
   }
-  throw Object.assign(new Error('All AI providers failed. Please try again.'), { status: 502, providers: errors });
+  throw new ApiError(502, `The AI provider did not answer (${errors.join('; ')}). Check the API key and model in Settings > Integrations > AI Services.`, { code: 'AI_PROVIDER_FAILED' });
 }
 
 module.exports = { chat, normalizeHistory, SYSTEM_PROMPT, MAX_MESSAGE };
