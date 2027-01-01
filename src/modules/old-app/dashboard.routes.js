@@ -7,7 +7,8 @@ const { ACTIVE, PERSON, STAFF, branchOf, nameOf, staffWhere, can } = require('..
 const { addDays, dayOf, monthRange } = require('../hr/shared/day');
 const { defaultShiftOf, getSettings } = require('../hr/shared/settings');
 const attendance = require('../hr/attendance/attendance.service');
-const { hrOnly, isHr, moment, monthOf, pageOf, pagination, signedIn, iso } = require('./shared');
+const { hrOnly, isHr, mine, moment, monthOf, pageOf, pagination, signedIn, iso } = require('./shared');
+const leave = require('../hr/leave/leave.service');
 
 /** Stores are for HR and for the people who run one. Anybody else sees no staff of a store. */
 const storeReader = (req, _res, next) => (isHr(req.crmUser) || branchOf(req.crmUser) ? next() : next(forbidden('Only HR and store managers can see the stores.')));
@@ -143,6 +144,31 @@ router.get('/mobile/store/dashboard', signedIn, storeReader, handle(async (req, 
       storePerformance: score,
       attendanceSummary,
     },
+  });
+}));
+
+/** The home page of an employee: task and leave counts, leave left, and the latest announcements. */
+router.get('/employee/dashboard/stats', ...mine(), handle(async (req, res) => {
+  const { employee } = req;
+  const year = Number(dayOf(Date.now()).slice(0, 4));
+  const [tasks, pendingLeaves, balances, news] = await Promise.all([
+    crm.hrTask.findMany({ where: { employee_id: employee.id }, select: { status: true }, take: 1000 }),
+    crm.hrLeaveRequest.count({ where: { employee_id: employee.id, status: 'PENDING' } }),
+    leave.balancesOf(crm, [employee.id], year),
+    crm.hrNotification.findMany({ where: { employee_id: employee.id, campaign_id: { not: null } }, include: { campaign: true }, orderBy: { id: 'desc' }, take: 3 }),
+  ]);
+  const done = tasks.filter((task) => task.status === 'DONE').length;
+  const left = Object.fromEntries((balances.get(employee.id) || []).map((row) => [row.type, Math.floor(row.remaining)]));
+  return res.json({
+    success: true,
+    stats: {
+      tasks: { total: tasks.length, completed: done, pending: tasks.length - done },
+      leaves: {
+        pendingRequests: pendingLeaves,
+        balances: { casualRemaining: left.CASUAL ?? 0, sickRemaining: left.SICK ?? 0, earnedRemaining: left.EARNED ?? 0 },
+      },
+    },
+    announcements: news.map((row) => ({ id: String(row.campaign_id), title: row.title, content: row.body, category: row.campaign.type, publishedBy: row.campaign.created_by || 'HR', createdAt: iso(row.createdAt) })),
   });
 }));
 

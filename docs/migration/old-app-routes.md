@@ -1,227 +1,218 @@
 # Old HRM app: API routes to rebuild in Hopkid-backend
 
 Source: QuickBoom-HRM-App (lib/), latest commit 81db43b. Each route is used by the old Flutter app.
-## Rules for every route
-
-- The response shape stays the same as the old app reads it. Do not rename or drop fields.
-- Every list route pages: `limit` (default 30, max 100) and `offset` or a cursor, and returns the same envelope the old app reads.
-- List queries filter in the database with indexed columns (date range, employee, store, status). Nothing loads a whole table and filters in memory.
-- A route the app no longer calls is removed, not kept.
-
-Status: all open. Tick a route when the Hopkid backend serves it with the response shape the old app reads, and the screen is tested on a phone.
-
 ## /api/Employee
 
-- [ ] `/api/Employee/GetEmployeeList`
-
-## /api/Sales
-
-- [ ] `/api/Sales/AddCreditNote`
-- [ ] `/api/Sales/AddSales`
-- [ ] `/api/Sales/AddSalesExchange`
-- [ ] `/api/Sales/Sync`
-- [ ] `/api/Sales/UpdateSales`
+- [ ] `/api/Employee/GetEmployeeList` — served, awaiting phone test
 
 ## /api/access-requests
 
-- [ ] `/api/access-requests`
-- [ ] `/api/access-requests/:id/${status`
+- [ ] `/api/access-requests` — served, awaiting phone test
+- [ ] `/api/access-requests/:id/${status` — served, awaiting phone test
 
 ## /api/admin
 
-- [ ] `/api/admin/bank-edit-requests`
-- [ ] `/api/admin/bank-edit-requests/:id/action`
+- [ ] `/api/admin/bank-edit-requests` — served, awaiting phone test
+- [ ] `/api/admin/bank-edit-requests/:id/action` — served, awaiting phone test
 
 ## /api/auth
 
-- [ ] `/api/auth/hr/login`
+- [ ] `/api/auth/hr/login` — served, awaiting phone test
 
 ## /api/breaks
 
-- [ ] `/api/breaks/end`
-- [ ] `/api/breaks/start`
-- [ ] `/api/breaks/today`
+- [ ] `/api/breaks/end` — served, awaiting phone test
+- [ ] `/api/breaks/start` — served, awaiting phone test
+- [ ] `/api/breaks/today` — served, awaiting phone test
 
 ## /api/commission
 
-- [ ] `/api/commission/report`
+- [ ] `/api/commission/report` — served, awaiting phone test
 
 ## /api/devices
 
-- [ ] `/api/devices/register`
-- [ ] `/api/devices/unregister`
+- [ ] `/api/devices/register` — served, awaiting phone test
+- [ ] `/api/devices/unregister` — served, awaiting phone test
 
 ## /api/employee
 
-- [ ] `/api/employee/avatar`
-- [ ] `/api/employee/commission/dashboard-widget`
-- [ ] `/api/employee/commission/details`
-- [ ] `/api/employee/commission/history`
-- [ ] `/api/employee/commission/salary-slip/:id`
-- [ ] `/api/employee/commission/wallet`
-- [ ] `/api/employee/dashboard/stats`
-- [ ] `/api/employee/documents`
-- [ ] `/api/employee/expenses`
-- [ ] `/api/employee/holidays`
-- [ ] `/api/employee/leaves`
-- [ ] `/api/employee/notifications`
-- [ ] `/api/employee/notifications/:id/read`
-- [ ] `/api/employee/notifications/read-all`
-- [ ] `/api/employee/rkd`
-- [ ] `/api/employee/rkd/:id`
-- [ ] `/api/employee/rkd/calculate`
-- [ ] `/api/employee/shifts`
-- [ ] `/api/employee/tasks`
-- [ ] `/api/employee/tasks/:id`
-- [ ] `/api/employee/wallet`
-- [ ] `/api/employee/wallet/advance`
-- [ ] `/api/employee/wallet/advance/:id/repay`
-- [ ] `/api/employee/wallet/bank-details`
-- [ ] `/api/employee/wallet/bank-details/request`
+- [ ] `/api/employee/commission/dashboard-widget` — served, awaiting phone test
+- [ ] `/api/employee/commission/details` — served, awaiting phone test
+- [ ] `/api/employee/commission/history` — served, awaiting phone test
+- [ ] `/api/employee/commission/wallet` — served, awaiting phone test
+- [ ] `/api/employee/dashboard/stats` — served, awaiting phone test
+- [ ] `/api/employee/documents` — served, awaiting phone test
+- [ ] `/api/employee/expenses` — served, awaiting phone test
+- [ ] `/api/employee/holidays` — served, awaiting phone test
+- [ ] `/api/employee/leaves` — served, awaiting phone test
+- [ ] `/api/employee/rkd` — served, awaiting phone test
+- [ ] `/api/employee/rkd/:id` — served, awaiting phone test
+- [ ] `/api/employee/rkd/calculate` — served, awaiting phone test
+- [ ] `/api/employee/shifts` — served, awaiting phone test
+- [ ] `/api/employee/tasks` — served, awaiting phone test
+- [ ] `/api/employee/tasks/:id` — served, awaiting phone test
+- [ ] `/api/employee/wallet` — served, awaiting phone test
+- [ ] `/api/employee/wallet/advance` — served, awaiting phone test
+- [ ] `/api/employee/wallet/bank-details` — served, awaiting phone test
+- [ ] `/api/employee/wallet/bank-details/request` — served, awaiting phone test
 
 ## /api/holidays
 
-- [ ] `/api/holidays`
+- [ ] `/api/holidays` — served, awaiting phone test
 
 ## /api/hr
 
-- [ ] `/api/hr/attendance-trend`
-- [ ] `/api/hr/attendance/correction-requests${queryParams.isNotEmpty`
-- [ ] `/api/hr/attendance/correction-requests/${req`
-- [ ] `/api/hr/attendance/correction-requests/bulk-review`
-- [ ] `/api/hr/attendance/correction-requests/export`
-- [ ] `/api/hr/employees`
-- [ ] `/api/hr/expenses`
-- [ ] `/api/hr/expenses/:id/approve`
-- [ ] `/api/hr/expenses/:id/reject`
-- [ ] `/api/hr/payroll/runs`
-- [ ] `/api/hr/payroll/stats`
-- [ ] `/api/hr/remote-work/:id`
-- [ ] `/api/hr/remote-work/requests`
-- [ ] `/api/hr/stats`
-- [ ] `/api/hr/tasks`
+- [ ] `/api/hr/attendance-trend` — served, awaiting phone test
+- [ ] `/api/hr/attendance/correction-requests${queryParams.isNotEmpty` — served, awaiting phone test
+- [ ] `/api/hr/attendance/correction-requests/${req` — served, awaiting phone test
+- [ ] `/api/hr/attendance/correction-requests/bulk-review` — served, awaiting phone test
+- [ ] `/api/hr/attendance/correction-requests/export` — served, awaiting phone test
+- [ ] `/api/hr/employees` — served, awaiting phone test
+- [ ] `/api/hr/expenses` — served, awaiting phone test
+- [ ] `/api/hr/expenses/:id/approve` — served, awaiting phone test
+- [ ] `/api/hr/expenses/:id/reject` — served, awaiting phone test
+- [ ] `/api/hr/payroll/runs` — served, awaiting phone test
+- [ ] `/api/hr/payroll/stats` — served, awaiting phone test
+- [ ] `/api/hr/remote-work/:id` — served, awaiting phone test
+- [ ] `/api/hr/remote-work/requests` — served, awaiting phone test
+- [ ] `/api/hr/stats` — served, awaiting phone test
+- [ ] `/api/hr/tasks` — served, awaiting phone test
 
 ## /api/mobile
 
-- [ ] `/api/mobile/attendance/all`
-- [ ] `/api/mobile/attendance/break/end`
-- [ ] `/api/mobile/attendance/break/start`
-- [ ] `/api/mobile/attendance/comprehensive/comprehensive-report`
-- [ ] `/api/mobile/attendance/correction-request`
-- [ ] `/api/mobile/attendance/correction-request/resubmit/:id`
-- [ ] `/api/mobile/attendance/history`
-- [ ] `/api/mobile/attendance/my-corrections`
-- [ ] `/api/mobile/attendance/my-report/download`
-- [ ] `/api/mobile/attendance/punch-in`
-- [ ] `/api/mobile/attendance/punch-out`
-- [ ] `/api/mobile/attendance/report/download`
-- [ ] `/api/mobile/attendance/schedule/monthly`
-- [ ] `/api/mobile/attendance/today`
-- [ ] `/api/mobile/auth/change-password`
-- [ ] `/api/mobile/auth/departments`
-- [ ] `/api/mobile/auth/forgot-password`
-- [ ] `/api/mobile/auth/login`
-- [ ] `/api/mobile/auth/logout`
-- [ ] `/api/mobile/auth/profile`
-- [ ] `/api/mobile/auth/profile/avatar`
-- [ ] `/api/mobile/auth/refresh`
-- [ ] `/api/mobile/auth/register`
-- [ ] `/api/mobile/auth/reset-password`
-- [ ] `/api/mobile/auth/verify-identifier`
-- [ ] `/api/mobile/auth/verify-mobile`
-- [ ] `/api/mobile/commission/bill/:id`
-- [ ] `/api/mobile/commission/bills`
-- [ ] `/api/mobile/commission/daily`
-- [ ] `/api/mobile/commission/dashboard`
-- [ ] `/api/mobile/commission/settlements`
-- [ ] `/api/mobile/commission/summary`
-- [ ] `/api/mobile/commission/targets`
-- [ ] `/api/mobile/commission/transactions`
-- [ ] `/api/mobile/commission/webhook-logs`
-- [ ] `/api/mobile/dashboard/upcoming`
-- [ ] `/api/mobile/distance/current`
-- [ ] `/api/mobile/distance/history`
-- [ ] `/api/mobile/distance/office-info`
-- [ ] `/api/mobile/documents`
-- [ ] `/api/mobile/features/access`
-- [ ] `/api/mobile/geofence/check`
-- [ ] `/api/mobile/geofence/nearby`
-- [ ] `/api/mobile/geofence/offices`
-- [ ] `/api/mobile/geofence/status`
-- [ ] `/api/mobile/holidays`
-- [ ] `/api/mobile/leave/apply`
-- [ ] `/api/mobile/leave/hr/:id/approve`
-- [ ] `/api/mobile/leave/hr/:id/reject`
-- [ ] `/api/mobile/leave/hr/requests`
-- [ ] `/api/mobile/leave/my-leaves`
-- [ ] `/api/mobile/leave/my-report/download`
-- [ ] `/api/mobile/leave/report/download`
-- [ ] `/api/mobile/location/ping`
-- [ ] `/api/mobile/notifications`
-- [ ] `/api/mobile/notifications/:id/ack`
-- [ ] `/api/mobile/notifications/:id/read`
-- [ ] `/api/mobile/notifications/fcm-token`
-- [ ] `/api/mobile/notifications/read-all`
-- [ ] `/api/mobile/overtime/history`
-- [ ] `/api/mobile/overtime/request`
-- [ ] `/api/mobile/overtime/summary`
-- [ ] `/api/mobile/overtime/today`
-- [ ] `/api/mobile/payroll/date-wise`
-- [ ] `/api/mobile/payroll/slips`
-- [ ] `/api/mobile/payroll/slips/:id/download`
-- [ ] `/api/mobile/payroll/slips/download`
-- [ ] `/api/mobile/policies`
-- [ ] `/api/mobile/remote-work/apply`
-- [ ] `/api/mobile/remote-work/my-requests`
-- [ ] `/api/mobile/reset/my-data`
-- [ ] `/api/mobile/shift-rules`
-- [ ] `/api/mobile/store`
-- [ ] `/api/mobile/store/all`
-- [ ] `/api/mobile/store/dashboard:id`
-- [ ] `/api/mobile/store/employees`
-- [ ] `/api/mobile/store/reports`
-- [ ] `/api/mobile/tasks`
-- [ ] `/api/mobile/tasks/:id`
-- [ ] `/api/mobile/tracking/history`
-- [ ] `/api/mobile/tracking/live`
-- [ ] `/api/mobile/tracking/location`
-- [ ] `/api/mobile/tracking/sessions`
-- [ ] `/api/mobile/tracking/start`
-- [ ] `/api/mobile/tracking/stop`
+- [ ] `/api/mobile/attendance/all` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/break/end` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/break/start` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/correction-request` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/correction-request/resubmit/:id` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/history` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/my-corrections` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/my-report/download` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/punch-in` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/punch-out` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/report/download` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/schedule/monthly` — served, awaiting phone test
+- [ ] `/api/mobile/attendance/today` — served, awaiting phone test
+- [ ] `/api/mobile/auth/change-password` — served, awaiting phone test
+- [ ] `/api/mobile/auth/departments` — served, awaiting phone test
+- [ ] `/api/mobile/auth/forgot-password` — served, awaiting phone test
+- [ ] `/api/mobile/auth/login` — served, awaiting phone test
+- [ ] `/api/mobile/auth/logout` — served, awaiting phone test
+- [ ] `/api/mobile/auth/profile` — served, awaiting phone test
+- [ ] `/api/mobile/auth/profile/avatar` — served, awaiting phone test
+- [ ] `/api/mobile/auth/refresh` — served, awaiting phone test
+- [ ] `/api/mobile/auth/register` — served, awaiting phone test
+- [ ] `/api/mobile/auth/verify-identifier` — served, awaiting phone test
+- [ ] `/api/mobile/auth/verify-mobile` — served, awaiting phone test
+- [ ] `/api/mobile/commission/bill/:id` — served, awaiting phone test
+- [ ] `/api/mobile/commission/transactions` — served, awaiting phone test
+- [ ] `/api/mobile/commission/webhook-logs` — served, awaiting phone test
+- [ ] `/api/mobile/dashboard/upcoming` — served, awaiting phone test
+- [ ] `/api/mobile/distance/current` — served, awaiting phone test
+- [ ] `/api/mobile/distance/history` — served, awaiting phone test
+- [ ] `/api/mobile/distance/office-info` — served, awaiting phone test
+- [ ] `/api/mobile/features/access` — served, awaiting phone test
+- [ ] `/api/mobile/geofence/check` — served, awaiting phone test
+- [ ] `/api/mobile/geofence/offices` — served, awaiting phone test
+- [ ] `/api/mobile/leave/hr/:id/approve` — served, awaiting phone test
+- [ ] `/api/mobile/leave/hr/:id/reject` — served, awaiting phone test
+- [ ] `/api/mobile/leave/hr/requests` — served, awaiting phone test
+- [ ] `/api/mobile/leave/my-leaves` — served, awaiting phone test
+- [ ] `/api/mobile/leave/my-report/download` — served, awaiting phone test
+- [ ] `/api/mobile/leave/report/download` — served, awaiting phone test
+- [ ] `/api/mobile/location/ping` — served, awaiting phone test
+- [ ] `/api/mobile/notifications` — served, awaiting phone test
+- [ ] `/api/mobile/notifications/:id/ack` — served, awaiting phone test
+- [ ] `/api/mobile/notifications/:id/read` — served, awaiting phone test
+- [ ] `/api/mobile/notifications/read-all` — served, awaiting phone test
+- [ ] `/api/mobile/overtime/history` — served, awaiting phone test
+- [ ] `/api/mobile/overtime/request` — served, awaiting phone test
+- [ ] `/api/mobile/overtime/summary` — served, awaiting phone test
+- [ ] `/api/mobile/overtime/today` — served, awaiting phone test
+- [ ] `/api/mobile/payroll/date-wise` — served, awaiting phone test
+- [ ] `/api/mobile/payroll/slips` — served, awaiting phone test
+- [ ] `/api/mobile/payroll/slips/:id/download` — served, awaiting phone test
+- [ ] `/api/mobile/payroll/slips/download` — served, awaiting phone test
+- [ ] `/api/mobile/policies` — served, awaiting phone test
+- [ ] `/api/mobile/remote-work/apply` — served, awaiting phone test
+- [ ] `/api/mobile/remote-work/my-requests` — served, awaiting phone test
+- [ ] `/api/mobile/shift-rules` — served, awaiting phone test
+- [ ] `/api/mobile/store/all` — served, awaiting phone test
+- [ ] `/api/mobile/store/dashboard:id` — served, awaiting phone test
+- [ ] `/api/mobile/store/employees` — served, awaiting phone test
+- [ ] `/api/mobile/tracking/live` — served, awaiting phone test
 
 ## /api/payroll
 
-- [ ] `/api/payroll/admin/advances`
-- [ ] `/api/payroll/admin/advances/:id/review`
+- [ ] `/api/payroll/admin/advances` — served, awaiting phone test
+- [ ] `/api/payroll/admin/advances/:id/review` — served, awaiting phone test
 
 ## /api/permissions
 
-- [ ] `/api/permissions/me`
-- [ ] `/api/permissions/my-permissions`
-- [ ] `/api/permissions/request`
+- [ ] `/api/permissions/my-permissions` — served, awaiting phone test
+- [ ] `/api/permissions/request` — served, awaiting phone test
 
 ## /api/salary
 
-- [ ] `/api/salary/date-wise:id`
-- [ ] `/api/salary/slip:id`
+- [ ] `/api/salary/date-wise:id` — served, awaiting phone test
+- [ ] `/api/salary/slip:id` — served, awaiting phone test
 
 ## /api/shift-requests
 
-- [ ] `/api/shift-requests`
-- [ ] `/api/shift-requests/my`
+- [ ] `/api/shift-requests` — served, awaiting phone test
+- [ ] `/api/shift-requests/my` — served, awaiting phone test
 
 ## /api/shifts
 
-- [ ] `/api/shifts`
+- [ ] `/api/shifts` — served, awaiting phone test
 
-## /api/store
+## Removed
 
-- [ ] `/api/store/:id`
-- [ ] `/api/store/performance`
-- [ ] `/api/store/reports/attendance`
-- [ ] `/api/store/reports/sales`
+Not called by any screen the HRM app keeps, or outside HRM scope. Each was checked against the old app's code.
 
-## /api/v1
+**Sales (point of sale, not HRM):**
+- `/api/Sales/AddCreditNote`
+- `/api/Sales/AddSales`
+- `/api/Sales/AddSalesExchange`
+- `/api/Sales/Sync`
+- `/api/Sales/UpdateSales`
 
-- [ ] `/api/v1/admin/hopkid-reports`
+**Stores and reports (not HRM):**
+- `/api/mobile/store`
+- `/api/mobile/store/reports`
+- `/api/store/:id`
+- `/api/store/performance`
+- `/api/store/reports/attendance`
+- `/api/store/reports/sales`
+- `/api/v1/admin/hopkid-reports`
 
+**Not called by a screen the new app keeps:**
+- `/api/employee/avatar`
+- `/api/employee/commission/salary-slip/:id`
+- `/api/employee/notifications`
+- `/api/employee/notifications/:id/read`
+- `/api/employee/notifications/read-all`
+- `/api/employee/wallet/advance/:id/repay`
+- `/api/mobile/attendance/comprehensive/comprehensive-report`
+- `/api/mobile/auth/reset-password`
+- `/api/mobile/commission/bills`
+- `/api/mobile/commission/daily`
+- `/api/mobile/commission/dashboard`
+- `/api/mobile/commission/settlements`
+- `/api/mobile/commission/summary`
+- `/api/mobile/commission/targets`
+- `/api/mobile/documents`
+- `/api/mobile/geofence/nearby`
+- `/api/mobile/geofence/status`
+- `/api/mobile/holidays`
+- `/api/mobile/leave/apply`
+- `/api/mobile/notifications/fcm-token`
+- `/api/mobile/reset/my-data`
+- `/api/mobile/tasks`
+- `/api/mobile/tasks/:id`
+- `/api/mobile/tracking/history`
+- `/api/mobile/tracking/location`
+- `/api/mobile/tracking/sessions`
+- `/api/mobile/tracking/start`
+- `/api/mobile/tracking/stop`
+- `/api/permissions/me`

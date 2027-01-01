@@ -22,8 +22,15 @@ test('the distance to the store follows the rule of the punch', { skip }, async 
   assert.equal(data.distance, 1.11);
   assert.equal((await asha.try('POST', '/mobile/geofence/check', {})).status, 400);
   assert.equal((await asha.get('/mobile/distance/office-info')).data.office.radius, 50);
-  const { geofences } = await asha.get('/mobile/geofence/offices');
-  assert.equal(geofences.find((row) => row.id === stores[0].id).maxPunchRadiusMeters, 50);
+  // The test database keeps every branch, so her office may not be on the first page of the list.
+  const { office } = (await asha.get('/mobile/distance/office-info')).data;
+  let found;
+  for (let offset = 0; !found; offset += 100) {
+    const { geofences, pagination } = await asha.get(`/mobile/geofence/offices?limit=100&offset=${offset}`);
+    found = geofences.find((row) => row.id === office.id);
+    if (!pagination.hasMore) break;
+  }
+  assert.equal(found?.maxPunchRadiusMeters, 50);
   await asha.post('/mobile/attendance/punch-in', STORE);
   const { history, summary } = (await asha.get('/mobile/distance/history?limit=30')).data;
   assert.deepEqual([history[0].distance, history[0].locationStatus, summary.totalRecords], [0, 'IN_OFFICE', 1]);

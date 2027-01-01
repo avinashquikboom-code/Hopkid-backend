@@ -13,6 +13,15 @@ test.after(() => app?.stop());
 
 const today = dayOf(Date.now());
 
+test('the employee home page counts tasks and leave, and lists the announcements', { skip }, async () => {
+  const { asha } = app;
+  const { stats, announcements } = await asha.get('/employee/dashboard/stats');
+  assert.equal(stats.tasks.total, stats.tasks.completed + stats.tasks.pending);
+  assert.ok(stats.leaves.pendingRequests >= 0);
+  for (const key of ['casualRemaining', 'sickRemaining', 'earnedRemaining']) assert.ok(Number.isInteger(stats.leaves.balances[key]) && stats.leaves.balances[key] >= 0);
+  assert.ok(Array.isArray(announcements) && announcements.length <= 3);
+});
+
 test('a store manager sees only their own store', { skip }, async () => {
   const { ravi, stores } = app;
   assert.equal((await ravi.try('GET', '/mobile/store/all')).status, 200);
