@@ -28,7 +28,9 @@ test.after(() => api?.stop());
 
 test('goods that are bought come into stock and can move to another branch', { skip }, async () => {
   const { item: second } = await post('/branches', { code: `HK-${stamp}`, name: `Shop ${stamp}`, type: 'Retail Store', city: 'Pune', state: 'Maharashtra' }).then((r) => ({ item: r.item ?? r.branch ?? r.data }));
-  const [first] = (await get('/branches?limit=100')).items.filter((b) => b.id !== second.id && b.is_default);
+  // The test database keeps every branch ever made, so the default one may sit past the first page: prefer it, else any other.
+  const others = (await get('/branches?limit=100')).items.filter((b) => b.id !== second.id);
+  const [first] = [...others.filter((b) => b.is_default), ...others];
   branches = [first, second];
   // Without a branch of their own, so that they can sell in both.
   const { employee, item: person } = await post('/employees', { firstName: 'Seller', lastName: stamp, designation: 'Sales Executive', phone: `7${mobile.slice(1)}` });

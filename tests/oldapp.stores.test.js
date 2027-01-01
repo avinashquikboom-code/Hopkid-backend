@@ -13,6 +13,15 @@ test.after(() => app?.stop());
 
 const today = dayOf(Date.now());
 
+test('a store manager sees only their own store', { skip }, async () => {
+  const { ravi, stores } = app;
+  assert.equal((await ravi.try('GET', '/mobile/store/all')).status, 200);
+  const codes = [];
+  for (const store of stores.slice(0, 5)) codes.push((await ravi.try('GET', `/mobile/store/dashboard?storeId=${store.id}`)).status);
+  assert.ok(codes.includes(403), 'other stores are refused');
+  assert.ok(codes.includes(200), 'their own store is served');
+});
+
 test('the HR dashboard counts the staff and the week, and only HR sees it', { skip }, async () => {
   const { hr, asha } = app;
   const { data } = await hr.get('/hr/stats');

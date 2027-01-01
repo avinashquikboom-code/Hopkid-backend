@@ -8,7 +8,10 @@ const commission = require('../hr/commission/commission.service');
 const { addDays, dayOf, monthRange } = require('../hr/shared/day');
 const { defaultShiftOf, getSettings } = require('../hr/shared/settings');
 const attendance = require('../hr/attendance/attendance.service');
-const { hrOnly, moment, monthOf, pageOf, pagination, signedIn, iso } = require('./shared');
+const { hrOnly, isHr, moment, monthOf, pageOf, pagination, signedIn, iso } = require('./shared');
+
+/** Stores are for HR and for the people who run one. Anybody else sees no staff or sales of a store. */
+const storeReader = (req, _res, next) => (isHr(req.crmUser) || branchOf(req.crmUser) ? next() : next(forbidden('Only HR and store managers can see the stores.')));
 
 const router = express.Router();
 const WEEK = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -98,7 +101,7 @@ const storeOf = (branch) => ({
 /** The stores of the old app: a manager sees their own, HR and the owner see all of them. */
 const storesFor = (user) => ({ active: 1, ...(branchOf(user) ? { id: branchOf(user) } : {}) });
 
-router.get('/mobile/store/all', signedIn, handle(async (req, res) => {
+router.get('/mobile/store/all', signedIn, storeReader, handle(async (req, res) => {
   const stores = await crm.crmBranch.findMany({ where: storesFor(req.crmUser), orderBy: { name: 'asc' }, take: 200 });
   return res.json({ success: true, stores: stores.map(storeOf) });
 }));
@@ -113,7 +116,7 @@ async function branchFor(user, id) {
   return branch;
 }
 
-router.get('/mobile/store/dashboard', signedIn, handle(async (req, res) => {
+router.get('/mobile/store/dashboard', signedIn, storeReader, handle(async (req, res) => {
   const branch = await branchFor(req.crmUser, req.query.storeId);
   const today = dayOf(Date.now());
   const month = monthRange(Number(today.slice(0, 4)), Number(today.slice(5, 7)));
@@ -152,7 +155,7 @@ router.get('/mobile/store/dashboard', signedIn, handle(async (req, res) => {
 }));
 
 /** The people of a store and whether they checked in today. Filters in the database; pages of the app. */
-router.get('/mobile/store/employees', signedIn, handle(async (req, res) => {
+router.get('/mobile/store/employees', signedIn, storeReader, handle(async (req, res) => {
   const branch = await branchFor(req.crmUser, req.query.storeId);
   const day = dayOf(Date.now());
   const paging = pageOf(req.query, { limit: 20, max: 100 });
@@ -176,7 +179,7 @@ router.get('/mobile/store/employees', signedIn, handle(async (req, res) => {
 }));
 
 /** How each store did in a month: sales, commission and the share of staff who came in. */
-router.get('/store/performance', signedIn, handle(async (req, res) => {
+router.get('/store/performance', signedIn, storeReader, handle(async (req, res) => {
   const picked = monthOf(req.query);
   const own = branchOf(req.crmUser);
   const only = Number(req.query.storeId) > 0 ? { id: Number(req.query.storeId) } : {};
