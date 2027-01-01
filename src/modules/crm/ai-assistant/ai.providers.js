@@ -16,8 +16,8 @@ const PROVIDERS = ['OPENAI', 'GEMINI', 'ANTHROPIC'];
 function readProviderConfig(env = process.env) {
   const clean = (value) => String(value || '').trim();
   return {
-    OPENAI: { apiKey: clean(env.OPENAI_API_KEY), model: clean(env.OPENAI_MODEL) || 'gpt-4o-mini' },
-    GEMINI: { apiKey: clean(env.GEMINI_API_KEY), model: clean(env.GEMINI_MODEL) || 'gemini-2.5-flash' },
+    OPENAI: { apiKey: clean(env.OPENAI_API_KEY), model: clean(env.OPENAI_MODEL) || 'gpt-6.1-terra' },
+    GEMINI: { apiKey: clean(env.GEMINI_API_KEY), model: clean(env.GEMINI_MODEL) || 'gemini-3.6-flash' },
     ANTHROPIC: {
       apiKey: clean(env.ANTHROPIC_API_KEY),
       model: clean(env.ANTHROPIC_MODEL) || 'claude-sonnet-5-6',
