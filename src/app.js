@@ -6,6 +6,7 @@ const helmet = require('helmet');
 const morgan = require('morgan');
 const env = require('./config/env');
 const apiV1Routes = require('./routes');
+const oldAppRoutes = require('./modules/old-app');
 const { notFoundHandler, errorHandler } = require('./common/middleware/errorHandler');
 const { requestLogger, errorLogger } = require('./common/logging');
 
@@ -32,6 +33,8 @@ if (env.nodeEnv !== 'test') app.use(morgan('dev'));
 
 app.get('/', (_req, res) => res.json({ success: true, service: 'Hopkid-backend', status: 'running' }));
 app.use('/api/v1', apiV1Routes);
+// The old HRM app, until everybody has the new one.
+app.use('/api', oldAppRoutes);
 
 app.use(notFoundHandler);
 app.use(errorLogger);

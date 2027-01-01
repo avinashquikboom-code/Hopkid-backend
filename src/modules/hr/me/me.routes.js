@@ -3,20 +3,18 @@
  * comes from the signed-in account and never from the request.
  */
 const express = require('express');
-const { crm, crmTransaction } = require('../../../database');
+const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
 const { rateLimit } = require('../../../common/middleware/rateLimit');
-const { encrypt } = require('../../../common/security/secretBox');
 const { f, parseFields, idOf } = require('../../../common/validators/fields');
-const { badRequest, conflict, forbidden, notFound } = require('../../../common/http/errors');
+const { forbidden, notFound } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
 const { requireEmployee, nameOf, toPerson, PERSON, STAFF, ACTIVE } = require('../shared/access');
-const { dayField, dayOf, readMonth, readPeriod, assertPeriod, monthRange } = require('../shared/day');
+const { dayField, dayOf, readMonth, readPeriod, monthRange } = require('../shared/day');
 const { listMine, cancelMine } = require('../shared/review');
 const { readUpload, storeFile } = require('../shared/files.service');
-const { notifyHr } = require('../shared/notify');
 const { getSettings } = require('../shared/settings');
-const { FEATURES, BANK_FIELDS, readBox, maskPrivate, upper, featuresOf } = require('../staff/staff.service');
+const { readBox, maskPrivate, featuresOf } = require('../staff/staff.service');
 const { forBranch } = require('../engagement/engagement.routes');
 const attendance = require('../attendance/attendance.service');
 const leave = require('../leave/leave.service');
@@ -24,11 +22,11 @@ const commission = require('../commission/commission.service');
 const payroll = require('../payroll/payroll.service');
 const claims = require('../claims/claims.service');
 const tasks = require('../tasks/tasks.service');
+const { featuresOfEmployee, tellHr, saveAvatar, requestRemoteWork, requestShift, requestBankChange, openBank, requestAccess } = require('./me.service');
 
 const router = express.Router();
 router.use(requireEmployee);
 
-const featuresOfEmployee = async (id) => featuresOf(await crm.hrFeatureAccess.findMany({ where: { employee_id: id } }));
 /** HR can close parts of the app for a person. The server checks it, not only the app. */
 const feature = (...names) => async (req, _res, next) => {
   try {
@@ -39,7 +37,7 @@ const feature = (...names) => async (req, _res, next) => {
     next(err);
   }
 };
-const tell = (req, area, title, message) => notifyHr(area, { title, message: `${nameOf(req.employee)}: ${message}`, branchId: req.employee.branchId });
+const tell = (req, area, title, message) => tellHr(req.employee, area, title, message);
 const byPerson = (req) => req.employee.id;
 const changes = rateLimit({ max: 60, by: byPerson });
 /** One page of own requests, a new one, and taking one back. */
@@ -77,11 +75,7 @@ router.put('/', changes, handle(async (req, res) => {
   return res.json({ item: await profileOf({ ...req.employee, hrProfile }) });
 }));
 router.post('/avatar', changes, readUpload, handle(async (req, res) => {
-  const file = await storeFile({ file: req.file, employeeId: req.employee.id, userId: req.crmUser.id, imagesOnly: true });
-  const old = req.employee.hrProfile?.avatar_file_id;
-  await crm.hrProfile.upsert({ where: { employee_id: req.employee.id }, create: { employee_id: req.employee.id, avatar_file_id: file.id }, update: { avatar_file_id: file.id } });
-  if (old) await crm.hrFile.deleteMany({ where: { id: old, employee_id: req.employee.id } });
-  return res.json({ item: { avatar_file_id: file.id } });
+  return res.json({ item: { avatar_file_id: await saveAvatar(req.employee, req.crmUser.id, req.file) } });
 }));
 /** Receipts and task photos are uploaded first and then named in the form. */
 router.post('/files', changes, readUpload, handle(async (req, res) => res.status(201).json({ item: await storeFile({ file: req.file, employeeId: req.employee.id, userId: req.crmUser.id }) })));
@@ -128,18 +122,9 @@ router.put('/overtime/:id', changes, feature('overtime'), handle(async (req, res
   return res.json({ success: true });
 }));
 
-const REMOTE = { from_day: dayField({ required: true }), to_day: dayField(), reason: f.string({ required: true, min: 5, max: 500, message: 'Please say why you want to work remotely.' }) };
 requests('remote-work', {
   feature: 'remote_work', model: 'hrRemoteWorkRequest', label: 'Remote work', area: 'attendance', describe: (r) => `${r.from_day} to ${r.to_day}`,
-  create: async (employee, body) => {
-    const input = parseFields(body, REMOTE);
-    input.to_day = input.to_day || input.from_day;
-    assertPeriod(input.from_day, input.to_day, { max: 60 });
-    if (input.from_day < dayOf(Date.now())) throw badRequest('Remote work cannot begin in the past.');
-    const overlap = await crm.hrRemoteWorkRequest.findFirst({ where: { employee_id: employee.id, status: { in: ['PENDING', 'APPROVED'] }, from_day: { lte: input.to_day }, to_day: { gte: input.from_day } } });
-    if (overlap) throw conflict('You already asked for these days.');
-    return crm.hrRemoteWorkRequest.create({ data: { employee_id: employee.id, ...input } });
-  },
+  create: requestRemoteWork,
 });
 
 // Shifts ------------------------------------------------------------------------------------------
@@ -154,13 +139,7 @@ router.get('/shifts', feature('shifts'), handle(async (req, res) => {
 }));
 requests('shift-requests', {
   feature: 'shifts', model: 'hrShiftRequest', label: 'Shift change', area: 'attendance', include: { shift: true }, describe: (r) => `from ${r.from_day}`,
-  create: async (employee, body) => {
-    const input = parseFields(body, { shift_id: f.int({ required: true, min: 1 }), from_day: dayField({ required: true }), reason: f.string({ required: true, min: 5, max: 500 }) });
-    if (input.from_day <= dayOf(Date.now())) throw badRequest('Choose a day from tomorrow on.');
-    if (!(await crm.hrShift.findFirst({ where: { id: input.shift_id, active: true, ...forBranch(employee.branchId) } }))) throw badRequest('This shift does not exist.');
-    if (await crm.hrShiftRequest.findFirst({ where: { employee_id: employee.id, status: 'PENDING' } })) throw conflict('You already have a request that waits for HR.');
-    return crm.hrShiftRequest.create({ data: { employee_id: employee.id, ...input } });
-  },
+  create: requestShift,
 });
 
 // Leave -------------------------------------------------------------------------------------------
@@ -197,16 +176,9 @@ router.get('/commission', feature('commission'), handle(async (req, res) => {
 router.get('/commission/bills', feature('commission'), handle(async (req, res) => res.json(await commission.billsOf(req.employee.id, readPeriod(req.query), req.query))));
 router.get('/commission/bills/:id', feature('commission'), handle(async (req, res) => res.json({ item: await commission.billOf(req.employee.id, req.params.id) })));
 
-const openBank = ({ details_box: box, ...row }) => ({ ...row, details: maskPrivate(readBox(box)) });
 router.get('/bank-requests', handle(async (req, res) => res.json(await listMine({ model: 'hrBankChangeRequest', employee: req.employee, query: req.query, map: openBank }))));
 router.post('/bank-requests', changes, handle(async (req, res) => {
-  const { reason } = parseFields(req.body, { reason: f.string({ max: 300 }) });
-  const details = upper(parseFields(req.body, { ...BANK_FIELDS, account_holder: { ...BANK_FIELDS.account_holder, required: true }, account_number: { ...BANK_FIELDS.account_number, required: true }, ifsc: { ...BANK_FIELDS.ifsc, required: true } }));
-  const item = await crmTransaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "CrmEmployee" WHERE id = ${req.employee.id} FOR UPDATE`;
-    if (await tx.hrBankChangeRequest.findFirst({ where: { employee_id: req.employee.id, status: 'PENDING' } })) throw conflict('You already have a change that waits for HR.');
-    return tx.hrBankChangeRequest.create({ data: { employee_id: req.employee.id, details_box: encrypt(JSON.stringify(details)), reason: reason ?? null } });
-  });
+  const item = await requestBankChange(req.employee, req.body);
   await tell(req, 'payroll', 'Bank change', 'new bank details');
   return res.status(201).json({ item: openBank(item) });
 }));
@@ -250,12 +222,7 @@ router.post('/notifications/read', handle(async (req, res) => {
 
 router.get('/access-requests', handle(async (req, res) => res.json({ ...(await listMine({ model: 'hrAccessRequest', employee: req.employee, query: req.query })), features: await featuresOfEmployee(req.employee.id) })));
 router.post('/access-requests', changes, handle(async (req, res) => {
-  const input = parseFields(req.body, { feature: f.oneOf(FEATURES, { required: true }), reason: f.string({ required: true, min: 5, max: 500 }), from_day: dayField({ required: true }), to_day: dayField({ required: true }) });
-  assertPeriod(input.from_day, input.to_day, { max: 90 });
-  if (input.to_day < dayOf(Date.now())) throw badRequest('This period is already over.');
-  if ((await featuresOfEmployee(req.employee.id)).find((r) => r.feature === input.feature).always) throw badRequest('You can already open this part of the app.');
-  if (await crm.hrAccessRequest.findFirst({ where: { employee_id: req.employee.id, feature: input.feature, status: 'PENDING' } })) throw conflict('You already asked for this.');
-  const item = await crm.hrAccessRequest.create({ data: { employee_id: req.employee.id, ...input } });
+  const item = await requestAccess(req.employee, req.body);
   await tell(req, 'staff', 'Access request', item.feature.replace('_', ' '));
   return res.status(201).json({ item });
 }));
