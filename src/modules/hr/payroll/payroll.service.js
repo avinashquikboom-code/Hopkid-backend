@@ -155,12 +155,16 @@ async function listMonth(user, query, period) {
   };
 }
 
-async function slipOf(employee, period) {
+/** The calculation of one month: frozen when there is a payslip, otherwise from the attendance of now. */
+async function detailOf(employee, period) {
   const slip = await crm.hrPayslip.findUnique({ where: { employee_id_year_month: { employee_id: employee.id, ...period } } });
-  if (slip) return { ...presentSlip(slip), date_wise: dayWise(slip.detail) };
+  if (slip) return { slip, detail: slip.detail, person: slip.detail.employee };
   const full = await crm.crmEmployee.findUnique({ where: { id: employee.id }, include: PAY });
-  const detail = (await calculate(crm, [full], period)).get(full.id);
-  return { ...presentOpen(full, period, detail), bank: bankOf(full), date_wise: dayWise(detail) };
+  return { slip: null, full, detail: (await calculate(crm, [full], period)).get(full.id), person: personOf(full) };
+}
+async function slipOf(employee, period) {
+  const { slip, full, detail } = await detailOf(employee, period);
+  return slip ? { ...presentSlip(slip), date_wise: dayWise(detail) } : { ...presentOpen(full, period, detail), bank: bankOf(full), date_wise: dayWise(detail) };
 }
 const bankOf = (employee) => {
   const { bank_name, account_number, pan, pf_number, esic_number } = maskPrivate(readBox(employee.hrProfile?.private_box));
@@ -308,4 +312,4 @@ async function savePolicy(id, body) {
   return id ? orMissing(crm.hrDeductionPolicy.update({ where: { id: idOf(id) }, data: input }), 'Deduction') : crm.hrDeductionPolicy.create({ data: input });
 }
 
-module.exports = { listMonth, slipOf, approve, markPaid, reopen, saveStructure, listStructures, listMine, findSlip, presentSlip, dayWise, savePolicy, settleAdvance };
+module.exports = { listMonth, detailOf, slipOf, approve, markPaid, reopen, saveStructure, listStructures, listMine, findSlip, presentSlip, dayWise, savePolicy, settleAdvance };

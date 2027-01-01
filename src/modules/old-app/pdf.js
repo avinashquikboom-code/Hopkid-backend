@@ -16,14 +16,15 @@ const fit = (value, width, size) => {
 const COLORS = { ink: '0.06 0.09 0.16', soft: '0.39 0.45 0.55', line: '0.89 0.91 0.94', brand: '0.23 0.64 0.55', stripe: '0.97 0.98 0.99', white: '1 1 1' };
 
 /**
- * @param sections [{ heading, note, figures: [[label, value]], columns: [[title, share, 'right']], rows: [[...]], newPage }]
- *                 share is the part of the width that a column gets.
+ * @param sections [{ heading, note, figures: [[label, value]], columns: [[title, share, 'right']], rows: [[...]], image, newPage }]
+ *                 share is the part of the width that a column gets. image comes from pdfImage.
  */
 function buildPdf({ title, lines = [], sections = [], landscape = false }) {
   const [width, height] = landscape ? [842, 595] : [595, 842];
   const margin = 32;
   const inner = width - margin * 2;
   const pages = [];
+  const images = [];
   let ops;
   let y;
   const rect = (x, bottom, w, h, color) => ops.push(`${COLORS[color]} rg ${x.toFixed(1)} ${bottom.toFixed(1)} ${w.toFixed(1)} ${h.toFixed(1)} re f`);
@@ -101,6 +102,15 @@ function buildPdf({ title, lines = [], sections = [], landscape = false }) {
       }
       y -= 12;
     }
+    if (section.image) {
+      const { width: w, height: h } = section.image;
+      // A photo that would get too small here gets a page of its own.
+      if (y < height / 2) turnPage();
+      const scale = Math.min(inner / w, (y - margin - 14) / h, 1);
+      images.push(section.image);
+      ops.push(`q ${(w * scale).toFixed(1)} 0 0 ${(h * scale).toFixed(1)} ${margin} ${(y - h * scale).toFixed(1)} cm /I${images.length} Do Q`);
+      y -= h * scale + 12;
+    }
   });
 
   const made = `Hopkid  |  ${new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' })}`;
@@ -111,7 +121,8 @@ function buildPdf({ title, lines = [], sections = [], landscape = false }) {
     write(margin, `Page ${i + 1} of ${pages.length}`, { size: 7.5, color: 'soft', right: true });
   });
 
-  // Objects 1 to 4 are the catalogue, the page tree and the two fonts; then two for each page.
+  // Objects 1 to 4 are the catalogue, the page tree and the two fonts; then two for each page, then the photos.
+  const photos = images.length ? ` /XObject << ${images.map((_, i) => `/I${i + 1} ${5 + pages.length * 2 + i} 0 R`).join(' ')} >>` : '';
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     `<< /Type /Pages /Kids [${pages.map((_, i) => `${5 + i * 2} 0 R`).join(' ')}] /Count ${pages.length} >>`,
@@ -120,10 +131,11 @@ function buildPdf({ title, lines = [], sections = [], landscape = false }) {
     ...pages.flatMap((page, i) => {
       const content = page.join('\n');
       return [
-        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${6 + i * 2} 0 R >>`,
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${photos} >> /Contents ${6 + i * 2} 0 R >>`,
         `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
       ];
     }),
+    ...images.map(({ width: w, height: h, color, filter, data }) => `<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace ${color} /BitsPerComponent 8 /Filter ${filter} /Length ${data.length} >>\nstream\n${data.toString('latin1')}\nendstream`),
   ];
   const parts = ['%PDF-1.4\n'];
   let at = parts[0].length;

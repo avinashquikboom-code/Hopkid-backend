@@ -35,5 +35,7 @@ router.use(require('./attendance.routes'));
 router.use(require('./location.routes'));
 router.use(require('./leave.routes'));
 router.use(require('./shifts.routes'));
+router.use(require('./payroll.routes'));
+router.use(require('./wallet.routes'));
 
 module.exports = Object.assign(router, { readPhotos });
