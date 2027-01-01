@@ -153,7 +153,7 @@ async function todayOf(employee) {
   return {
     day, attendance: presentAttendance(row), on_break: Boolean(row?.breaks.some((b) => !b.end_at)),
     shift: { name: shift.name, start_time: shift.start_time, end_time: shift.end_time, grace_minutes: shift.grace_minutes, working_days: shift.working_days },
-    fence: settings.attendance.geofence && !remote && employee.hrProfile?.work_mode !== 'REMOTE' ? fenceOf(employee, settings) : null, is_remote: Boolean(remote) || employee.hrProfile?.work_mode === 'REMOTE', holiday: holiday?.name || null,
+    fence: settings.attendance.geofence && !remote && employee.hrProfile?.work_mode !== 'REMOTE' ? fenceOf(employee, settings) : null, is_remote: Boolean(remote) || employee.hrProfile?.work_mode === 'REMOTE', holiday: holiday ? { id: holiday.id, name: holiday.name, day: holiday.day, type: holiday.type, description: holiday.description ?? null } : null,
   };
 }
 
@@ -300,7 +300,7 @@ async function register(user, query, period) {
     crm.crmEmployee.count({ where }),
   ]);
   const months = await loadMonths(crm, people, period);
-  return { ...period, items: people.map((person) => ({ employee: toPerson(person), totals: months.get(person.id).totals, days: months.get(person.id).days.map(({ day, status, is_late, check_in, check_out }) => ({ day, status, is_late, check_in, check_out })) })), ...pageMeta(paging, total) };
+  return { ...period, items: people.map((person) => ({ employee: toPerson(person), totals: months.get(person.id).totals, days: months.get(person.id).days.map(({ day, status, is_late, is_remote, check_in, check_out }) => ({ day, status, is_late, is_remote, check_in, check_out })) })), ...pageMeta(paging, total) };
 }
 
 // Corrections -----------------------------------------------------------------------------------
@@ -332,8 +332,12 @@ async function applyCorrection(tx, request) {
 
 // Location --------------------------------------------------------------------------------------
 
-/** The position is only kept while the person is punched in. */
-async function saveLocation(employee, body) {
+const LATE_MS = 5 * 60000;
+/**
+ * The position is only kept while the person is punched in. at is when it was measured: a phone without
+ * a network sends its points later, and those add to the way of the day but are not where somebody is now.
+ */
+async function saveLocation(employee, body, { at = new Date() } = {}) {
   const point = parseFields(body, { ...POINT, lat: { ...POINT.lat, required: true }, lng: { ...POINT.lng, required: true } });
   const open = await openAttendance(crm, employee.id);
   if (!open) return { tracking: false };
@@ -341,10 +345,11 @@ async function saveLocation(employee, body) {
   const fence = fenceOf(employee, settings);
   const distance = fence ? calc.distanceMetres(point, fence) : null;
   const outside = Boolean(fence && !open.is_remote && distance > fence.radius);
-  const at = new Date();
+  const isOld = Date.now() - at.getTime() > LATE_MS;
+  if (at.getTime() - Date.now() > LATE_MS || (isOld && at < open.check_in)) return { tracking: true, distance, outside };
   const data = { lat: point.lat, lng: point.lng, accuracy_m: point.accuracy ?? null, battery: point.battery ?? null, distance_m: distance, is_outside: outside, at };
   await crm.$transaction([
-    crm.hrLiveLocation.upsert({ where: { employee_id: employee.id }, create: { employee_id: employee.id, ...data }, update: data }),
+    ...(isOld ? [] : [crm.hrLiveLocation.upsert({ where: { employee_id: employee.id }, create: { employee_id: employee.id, ...data }, update: data })]),
     crm.hrLocationPoint.create({ data: { employee_id: employee.id, day: open.day, lat: point.lat, lng: point.lng, is_outside: outside, at } }),
   ]);
   return { tracking: true, distance, outside };
@@ -398,5 +403,5 @@ const forgetOldWays = () => crmPool.query('DELETE FROM "HrLocationPoint" WHERE d
 
 module.exports = {
   BREAK_TYPES, today, nameOf, punchIn, punchOut, startBreak, endBreak, todayOf, presentAttendance, daily, editDay, loadMonths, monthOf, register, requestCorrection, applyCorrection, assertMonthOpen, syncOvertime,
-  saveLocation, live, way, distances, closeForgotten, forgetOldWays, idOf, assertPeriod, shiftFor,
+  saveLocation, live, way, distances, closeForgotten, forgetOldWays, idOf, assertPeriod, shiftFor, fenceOf, remoteOn,
 };

@@ -67,16 +67,18 @@ async function remove(user, id) {
 
 /** A new status, a comment, or both. HR can also close a task that was sent for review. */
 async function addUpdate(actor, where, body, { employee } = {}) {
-  const input = parseFields(body, { status: f.oneOf(STATUSES), comment: f.string({ max: 1000 }), photo_file_id: f.string({ max: 40 }) });
-  if (!input.status && !input.comment && !input.photo_file_id) throw badRequest('Choose a status or write a comment.');
+  const input = parseFields(body, { status: f.oneOf(STATUSES), comment: f.string({ max: 1000 }), photo_file_id: f.string({ max: 40 }), photo_file_ids: f.list({ of: f.string({ max: 40 }), max: 10 }) });
+  const sent = input.photo_file_ids?.length ? input.photo_file_ids : [input.photo_file_id].filter(Boolean);
+  if (!input.status && !input.comment && !sent.length) throw badRequest('Choose a status or write a comment.');
   const saved = await crmTransaction(async (tx) => {
     const row = await find(where, tx);
     const status = input.status && input.status !== row.status ? input.status : null;
-    const photo = input.photo_file_id && employee ? await assertOwnFile(input.photo_file_id, employee.id, tx) : null;
+    const photos = [];
+    if (employee) for (const file of sent) photos.push(await assertOwnFile(file, employee.id, tx));
     if (employee && CLOSED.includes(row.status) && status) throw conflict('This task is already closed.');
     if (employee && status === 'CANCELLED') throw badRequest('Only HR can cancel a task.');
-    if (status === 'DONE' && row.requires_photo && !row.photo_file_id && !photo) throw badRequest('Add a photo before you finish this task.', { code: 'PHOTO_NEEDED' });
-    await tx.hrTask.update({ where: { id: row.id }, data: { ...(status ? { status, completed_at: status === 'DONE' ? new Date() : null } : {}), ...(photo ? { photo_file_id: photo } : {}) } });
+    if (status === 'DONE' && row.requires_photo && !row.photo_file_id && !photos.length) throw badRequest('Add a photo before you finish this task.', { code: 'PHOTO_NEEDED' });
+    await tx.hrTask.update({ where: { id: row.id }, data: { ...(status ? { status, completed_at: status === 'DONE' ? new Date() : null } : {}), ...(photos.length ? { photo_file_id: photos[0], photo_file_ids: photos } : {}) } });
     await tx.hrTaskUpdate.create({ data: { task_id: row.id, actor_id: actor.id, actor_name: actor.name, old_status: status ? row.status : null, new_status: status, comment: input.comment ?? null } });
     return find({ id: row.id }, tx);
   });

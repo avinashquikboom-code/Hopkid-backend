@@ -25,8 +25,9 @@ async function startApi() {
   });
   const base = `http://127.0.0.1:${server.address().port}/api/v1`;
 
+  /** Paths start at /api/v1, or anywhere else with "//": "//api/mobile/auth/login". */
   async function call(method, url, { token, body } = {}) {
-    const res = await fetch(base + url, {
+    const res = await fetch(url.startsWith('//') ? new URL(url.slice(1), base) : base + url, {
       method,
       headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: body ? JSON.stringify(body) : undefined,

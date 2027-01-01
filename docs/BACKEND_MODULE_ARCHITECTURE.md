@@ -36,6 +36,15 @@ tests/                rules, routes and whole flows; support/routes.txt lists ev
 - **Dates**: a business day is a day in India (`todayIso()`).
 - A new route that a front end calls also goes into `tests/support/routes.txt`.
 
+## Old HRM app (`modules/old-app`)
+
+- The phone app that HR and employees already use calls these routes under `/api` (not `/api/v1`). They are mounted after `/api/v1` in `index.js`.
+- Each file is one area (account, attendance, location, leave, shifts, payroll, wallet, commission, tasks, dashboard). They only change the shape of the response and call the HR services. No rule lives here.
+- The response shape is the one the app reads. Field names, the `success` flag and the paging envelope stay as they were.
+- Lists page with `limit` and `offset` and filter on indexed columns. `pageOf`, `pagination` and `requestsOf` in `shared.js` do that.
+- Store routes (`/mobile/store/*`) are for HR and for a store manager only, and show people and attendance, not sales.
+- The list of what is served, and what was removed and why, is in `docs/migration/old-app-routes.md`.
+
 ## HR (`modules/hr`)
 
 - `/crm/hr/me` is for employees. Every query there is bound to `req.employee`, which comes from the signed-in account. Everything else needs a right that starts with `hr_`.

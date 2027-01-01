@@ -6,6 +6,7 @@ const { listRequests, review } = require('../shared/review');
 const { notifyEmployee, decided } = require('../shared/notify');
 const { readMonth, readPeriod, dayField, dayOf } = require('../shared/day');
 const attendance = require('./attendance.service');
+const { decide } = require('../decisions');
 
 const router = express.Router();
 
@@ -23,12 +24,7 @@ router.get('/attendance/employees/:id', can('attendance'), handle(async (req, re
 }));
 
 router.get('/corrections', can('attendance'), handle(async (req, res) => res.json(await listRequests({ model: 'hrAttendanceCorrection', user: req.crmUser, query: req.query }))));
-router.post('/corrections/:id/review', can('attendance', 'canEdit'), handle(async (req, res) => {
-  const row = await review({ model: 'hrAttendanceCorrection', id: req.params.id, user: req.crmUser, body: req.body, onApprove: attendance.applyCorrection });
-  await notifyEmployee(crm, row.employee_id, { ...decided(row, 'Attendance correction'), category: 'ATTENDANCE', type: 'attendance', id: row.id });
-  await audit(req, row.status, 'HrAttendanceCorrection', row.id, `${row.status} the correction of ${row.employee.name} for ${row.day}`);
-  return res.json({ item: row });
-}));
+router.post('/corrections/:id/review', can('attendance', 'canEdit'), handle(async (req, res) => res.json({ item: await decide(req, 'correction', req.params.id, req.body) })));
 
 router.get('/overtime', can('attendance'), handle(async (req, res) => {
   const { from, to } = readPeriod(req.query);
@@ -48,12 +44,7 @@ router.post('/overtime/:id/review', can('attendance', 'canEdit'), handle(async (
 }));
 
 router.get('/remote-work', can('attendance'), handle(async (req, res) => res.json(await listRequests({ model: 'hrRemoteWorkRequest', user: req.crmUser, query: req.query }))));
-router.post('/remote-work/:id/review', can('attendance', 'canEdit'), handle(async (req, res) => {
-  const row = await review({ model: 'hrRemoteWorkRequest', id: req.params.id, user: req.crmUser, body: req.body, from: req.body?.decision === 'REJECTED' ? ['PENDING', 'APPROVED'] : ['PENDING'] });
-  await notifyEmployee(crm, row.employee_id, { ...decided(row, 'Remote work'), category: 'REMOTE_WORK', type: 'remote_work', id: row.id });
-  await audit(req, row.status, 'HrRemoteWorkRequest', row.id, `${row.status} remote work of ${row.employee.name}`);
-  return res.json({ item: row });
-}));
+router.post('/remote-work/:id/review', can('attendance', 'canEdit'), handle(async (req, res) => res.json({ item: await decide(req, 'remote', req.params.id, req.body) })));
 
 router.get('/locations', can('attendance'), handle(async (req, res) => res.json({ items: await attendance.live(req.crmUser, req.query) })));
 router.get('/locations/:id/way', can('attendance'), handle(async (req, res) => {

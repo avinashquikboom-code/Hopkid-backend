@@ -5,12 +5,12 @@ const { f, parseFields, idOf } = require('../../../common/validators/fields');
 const { notFound } = require('../../../common/http/errors');
 const { findPage } = require('../../../common/http/pagination');
 const { hasCrmPermission } = require('../../crm/middleware/crmAuth');
-const { encrypt } = require('../../../common/security/secretBox');
 const { audit, can, findStaff, staffWhere, withPerson, PERSON } = require('../shared/access');
-const { listRequests, review } = require('../shared/review');
-const { notifyEmployee, decided } = require('../shared/notify');
+const { listRequests } = require('../shared/review');
+const { notifyEmployee } = require('../shared/notify');
 const { readUpload, storeFile } = require('../shared/files.service');
 const staff = require('./staff.service');
+const { decide } = require('../decisions');
 
 const router = express.Router();
 const payRights = (req, action) => hasCrmPermission(req.crmUser, 'hr_payroll', action);
@@ -108,30 +108,9 @@ router.delete('/documents/:id', can('staff', 'canDelete'), handle(async (req, re
 
 const presentBank = ({ details_box: box, ...row }) => ({ ...row, details: staff.readBox(box) });
 router.get('/bank-requests', can('payroll'), handle(async (req, res) => res.json(await listRequests({ model: 'hrBankChangeRequest', user: req.crmUser, query: req.query, map: presentBank }))));
-router.post('/bank-requests/:id/review', can('payroll', 'canEdit'), handle(async (req, res) => {
-  const row = await review({
-    model: 'hrBankChangeRequest', id: req.params.id, user: req.crmUser, body: req.body,
-    onApprove: async (tx, request) => {
-      const profile = await tx.hrProfile.findUnique({ where: { employee_id: request.employee_id } });
-      const box = encrypt(JSON.stringify({ ...staff.readBox(profile?.private_box), ...staff.readBox(request.details_box) }));
-      await tx.hrProfile.upsert({ where: { employee_id: request.employee_id }, create: { employee_id: request.employee_id, private_box: box }, update: { private_box: box } });
-    },
-  });
-  await notifyEmployee(crm, row.employee_id, { ...decided(row, 'Bank change'), category: 'PROFILE' });
-  await audit(req, row.status, 'HrBankChangeRequest', row.id, `${row.status} the bank change of ${row.employee.name}`);
-  return res.json({ item: presentBank(row) });
-}));
+router.post('/bank-requests/:id/review', can('payroll', 'canEdit'), handle(async (req, res) => res.json({ item: presentBank(await decide(req, 'bank', req.params.id, req.body)) })));
 
 router.get('/access-requests', can('staff'), handle(async (req, res) => res.json(await listRequests({ model: 'hrAccessRequest', user: req.crmUser, query: req.query }))));
-router.post('/access-requests/:id/review', can('staff', 'canEdit'), handle(async (req, res) => {
-  const row = await review({
-    model: 'hrAccessRequest', id: req.params.id, user: req.crmUser, body: req.body,
-    onApprove: (tx, { employee_id, feature, from_day, to_day }) =>
-      tx.hrFeatureAccess.upsert({ where: { employee_id_feature: { employee_id, feature } }, create: { employee_id, feature, enabled: false, from_day, to_day }, update: { from_day, to_day } }),
-  });
-  await notifyEmployee(crm, row.employee_id, { ...decided(row, 'Access request'), category: 'ACCESS' });
-  await audit(req, row.status, 'HrAccessRequest', row.id, `${row.status} access to ${row.feature} for ${row.employee.name}`);
-  return res.json({ item: row });
-}));
+router.post('/access-requests/:id/review', can('staff', 'canEdit'), handle(async (req, res) => res.json({ item: await decide(req, 'access', req.params.id, req.body) })));
 
 module.exports = router;

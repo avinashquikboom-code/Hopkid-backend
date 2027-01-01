@@ -33,6 +33,9 @@ function policyAmount(policy, attendance, gross) {
 /** What is taken off for each advance this month: one instalment, or the rest when that is less. */
 const instalmentOf = (advance) => money(Math.min(n(advance.monthly_emi) || n(advance.amount), Math.max(0, n(advance.amount) - n(advance.paid_amount))));
 
+/** What an hour of overtime pays. */
+const overtimeRateOf = (structure) => money(n(structure.overtime_rate) > 0 ? structure.overtime_rate : (grossOf(structure) / SALARY_DAYS / SHIFT_HOURS) * (n(structure.overtime_multiplier) || 1));
+
 /**
  * @param structure  salary parts and statutory settings
  * @param attendance totals of classifyMonth
@@ -47,7 +50,7 @@ function calculatePayslip({ structure, attendance, extras = {}, rules = {} }) {
   const { extra_day_pay: isPaid = true, extra_day_method: method = 'DAILY_RATE', extra_day_value: value = 1, extra_day_min_present: atLeast = 0 } = rules;
   const extraDays = attendance.holidays_worked + attendance.weekly_offs_worked;
   const extraDayPay = isPaid && attendance.present >= atLeast ? money(extraDays * (method === 'FIXED' ? value : daily * value)) : 0;
-  const overtimeRate = money(n(structure.overtime_rate) > 0 ? structure.overtime_rate : (daily / SHIFT_HOURS) * (n(structure.overtime_multiplier) || 1));
+  const overtimeRate = overtimeRateOf(structure);
   const overtimeHours = Math.round((n(extras.overtimeMinutes) / 60) * 100) / 100;
   const overtime = money(overtimeHours * overtimeRate);
 
@@ -138,4 +141,4 @@ function rupeesInWords(amount) {
   return `${rupees} Rupees${paise % 100 ? ` and ${below100(paise % 100)} Paise` : ''} Only`;
 }
 
-module.exports = { SALARY_DAYS, PARTS, grossOf, payableDays, policyAmount, instalmentOf, calculatePayslip, rupeesInWords };
+module.exports = { overtimeRateOf, SALARY_DAYS, PARTS, grossOf, payableDays, policyAmount, instalmentOf, calculatePayslip, rupeesInWords };

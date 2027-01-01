@@ -56,7 +56,7 @@ async function pushWaiting() {
   const devices = new Map(people.map((p) => [p.id, p.user.hrDevices]));
   const text = (value) => String(value ?? '');
   const results = await Promise.allSettled(rows.flatMap((row) => (devices.get(row.employee_id) || []).map((device) =>
-    sendTo(device, { title: row.title, body: row.body, data: { id: text(row.id), category: row.category, type: text(row.target_type), target: text(row.target_id) } }))));
+    sendTo(device, { title: row.title, body: row.body, data: { id: text(row.id), category: row.category, type: text(row.target_type), target: text(row.target_id), ...(row.target_id ? { entityId: text(row.target_id) } : {}) } }))));
   const failed = results.find((r) => r.status === 'rejected');
   if (failed) logger.warn('Push messages could not be sent', { category: 'HR', errorMessage: failed.reason.message });
   return rows.length === BATCH ? rows.length + (await pushWaiting()) : rows.length;

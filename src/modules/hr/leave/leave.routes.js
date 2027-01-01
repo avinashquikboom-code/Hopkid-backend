@@ -2,10 +2,11 @@ const express = require('express');
 const { crm } = require('../../../database');
 const { handle } = require('../../../common/http/respond');
 const { can, audit } = require('../shared/access');
-const { listRequests, review } = require('../shared/review');
-const { notifyEmployee, decided } = require('../shared/notify');
+const { listRequests } = require('../shared/review');
+const { notifyEmployee } = require('../shared/notify');
 const { readMonth, dayField, dayOf } = require('../shared/day');
 const leave = require('./leave.service');
+const { decide } = require('../decisions');
 
 const router = express.Router();
 const yearOf = (query) => Number(query.year) || Number(dayOf(Date.now()).slice(0, 4));
@@ -21,12 +22,7 @@ router.post('/leave', can('leave', 'canCreate'), handle(async (req, res) => {
   await audit(req, 'CREATE', 'HrLeaveRequest', item.id, `Entered ${item.days} days of ${item.type.toLowerCase()} leave for ${employee.firstName} ${employee.lastName}`);
   return res.status(201).json({ item });
 }));
-router.post('/leave/:id/review', can('leave', 'canEdit'), handle(async (req, res) => {
-  const row = await review({ model: 'hrLeaveRequest', id: req.params.id, user: req.crmUser, body: req.body, name: 'Leave request', onApprove: leave.onApprove });
-  await notifyEmployee(crm, row.employee_id, { ...decided(row, 'Leave'), category: 'LEAVE', type: 'leave', id: row.id });
-  await audit(req, row.status, 'HrLeaveRequest', row.id, `${row.status} ${row.days} days of ${row.type.toLowerCase()} leave of ${row.employee.name}`);
-  return res.json({ item: row });
-}));
+router.post('/leave/:id/review', can('leave', 'canEdit'), handle(async (req, res) => res.json({ item: await decide(req, 'leave', req.params.id, req.body) })));
 router.post('/leave/:id/cancel', can('leave', 'canEdit'), handle(async (req, res) => {
   const row = await leave.cancelByHr(req.crmUser, req.params.id);
   await notifyEmployee(crm, row.employee_id, { title: 'Leave cancelled', body: `HR cancelled your leave from ${row.from_day} to ${row.to_day}.`, category: 'LEAVE', type: 'leave', id: row.id });

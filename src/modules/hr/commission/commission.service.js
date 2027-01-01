@@ -20,14 +20,14 @@ const { array, num, int, sellerOf, RETURN_SELLER, RATE_JOINS, SQL_RATE_TYPE, SQL
 const isSale = `i.status NOT IN ('HOLD', 'CANCELLED')`;
 const returnedTo = `"CrmMasterRecord" m JOIN "CrmInvoice" i ON i.id = ${int("m.data->>'invoice_id'")}`;
 
-const entry = ({ kind, reference = 'm.code', day, soldDay = day, seller, qty, amount, sign = '' }) =>
-  `SELECT '${kind}' AS kind, i.id AS invoice_id, i.invoice_no, ${reference} AS reference, ${day} AS day, ${soldDay} AS sold_day, i.branch_id, i.branch_name, i.customer_name,
+const entry = ({ kind, reference = 'm.code', day, soldDay = day, at = 'm."createdAt"', seller, qty, amount, sign = '' }) =>
+  `SELECT '${kind}' AS kind, i.id AS invoice_id, i.invoice_no, ${reference} AS reference, ${day} AS day, ${soldDay} AS sold_day, ${at} AS entered_at, i.branch_id, i.branch_name, i.customer_name,
           ${seller} AS employee_id, ${int("e->>'variant_id'")} AS variant_id, e->>'product_name' AS product_name, ${sign}COALESCE(${qty}, 1) AS qty, ${sign}COALESCE(${amount}, 0) AS amount, ${num("e->>'tax_rate'")} AS tax_rate`;
 
 /** $1 first day, $2 last day, $3 employee ids or null, $4 default rate */
 const LINES = `
 WITH entries AS (
-  ${entry({ kind: 'SALE', reference: 'i.invoice_no', day: 'i.invoice_date', seller: sellerOf('e'), qty: num("e->>'qty'"), amount: `${num("e->>'net_amount'")}, ${num("e->>'total'")}` })}
+  ${entry({ kind: 'SALE', reference: 'i.invoice_no', day: 'i.invoice_date', at: 'i."createdAt"', seller: sellerOf('e'), qty: num("e->>'qty'"), amount: `${num("e->>'net_amount'")}, ${num("e->>'total'")}` })}
   FROM "CrmInvoice" i CROSS JOIN LATERAL ${array('i.items')} e
   WHERE ${isSale} AND i.invoice_date BETWEEN $1 AND $2
   UNION ALL
@@ -84,24 +84,31 @@ async function summaryOf(employeeId, { from, to }) {
   const period = { from, to, employeeIds: [employeeId] };
   const [[total], days, categories] = await Promise.all([
     run(`SELECT ${TOTALS} FROM earned`, period),
-    run(`SELECT day, ${TOTALS} FROM earned GROUP BY day ORDER BY day`, period),
+    daysOf(employeeId, period),
     run(`SELECT sub_category AS name, ${TOTALS} FROM earned GROUP BY sub_category ORDER BY SUM(commission) DESC LIMIT 20`, period),
   ]);
   return { from, to, total, days, categories };
 }
 
-async function billsOf(employeeId, { from, to }, query) {
+/** What one person sold and earned on each day, oldest first. */
+const daysOf = (employeeId, { from, to }) => run(`SELECT day, ${TOTALS} FROM earned GROUP BY day ORDER BY day`, { from, to, employeeIds: [employeeId] });
+
+// Goods that came back and the goods given for them are one entry of an exchange.
+const ENTRY = `CASE WHEN kind = 'SALE' THEN 'SALE' WHEN kind = 'RETURN' THEN 'RETURN' ELSE 'EXCHANGE' END`;
+/** One rate in percent, or null when the lines have different ones or an amount per piece. */
+const ONE_RATE = `CASE WHEN COUNT(DISTINCT rate) = 1 AND MIN(rate_type) = 'PERCENT' AND MAX(rate_type) = 'PERCENT' THEN MAX(rate)::float END`;
+async function billsOf(employeeId, { from, to }, query, { best = false } = {}) {
   const paging = parsePage(query);
   const rows = await run(
-    `SELECT invoice_id, MAX(invoice_no) AS invoice_no, reference, day, kind = 'SALE' AS is_sale, MAX(customer_name) AS customer_name, MAX(branch_name) AS branch_name,
+    `SELECT invoice_id, MAX(invoice_no) AS invoice_no, reference, day, ${ENTRY} = 'SALE' AS is_sale, ${ENTRY} AS kind, MAX(entered_at) AS entered_at, ${ONE_RATE} AS rate, MAX(customer_name) AS customer_name, MAX(branch_name) AS branch_name,
             ${money('SUM(amount)')} AS sales, ${money('SUM(commission)')} AS commission, SUM(qty)::float AS quantity, COUNT(*) OVER()::int AS total
-     FROM earned GROUP BY invoice_id, reference, day, kind = 'SALE' ORDER BY day DESC, invoice_id DESC, reference LIMIT $5 OFFSET $6`,
+     FROM earned GROUP BY invoice_id, reference, day, ${ENTRY} ORDER BY ${best ? 'SUM(commission) DESC, ' : ''}day DESC, invoice_id DESC, reference LIMIT $5 OFFSET $6`,
     { from, to, employeeIds: [employeeId] }, [paging.take, paging.skip]);
   return { items: rows.map(({ total, ...row }) => row), ...pageMeta(paging, rows[0]?.total || 0) };
 }
 
 async function billOf(employeeId, invoiceId) {
-  const invoice = await crm.crmInvoice.findUnique({ where: { id: idOf(invoiceId, 'bill') }, select: { id: true, invoice_no: true, invoice_date: true, customer_name: true, branch_name: true, total_amount: true, status: true } });
+  const invoice = await crm.crmInvoice.findUnique({ where: { id: idOf(invoiceId, 'bill') }, select: { id: true, invoice_no: true, invoice_date: true, customer_name: true, branch_name: true, total_amount: true, payment_mode: true, createdAt: true, status: true } });
   const lines = invoice
     ? await run(
         `SELECT kind, reference, day, product_name, sub_category, qty::float AS quantity, amount::float AS amount, rate_type, rate::float AS rate, before_tax, commission::float AS commission
@@ -218,4 +225,4 @@ async function targetOf(employeeId, { year, month }, sold) {
   return row && withProgress(row, sold);
 }
 
-module.exports = { NOTHING, totalsOf, summaryOf, billsOf, billOf, report, listRates, listSubCategories, addRate, removeRate, listTargets, saveTarget, deleteTarget, targetOf };
+module.exports = { NOTHING, totalsOf, summaryOf, daysOf, billsOf, billOf, report, listRates, listSubCategories, addRate, removeRate, listTargets, saveTarget, deleteTarget, targetOf };
