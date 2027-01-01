@@ -1,4 +1,4 @@
-/** The HR dashboard, the stores and their performance in the old HRM app. */
+/** The HR dashboard and the stores as people and attendance, in the old HRM app. */
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { skip } = require('./support/api');
@@ -46,21 +46,20 @@ test('the staff list carries each person with their shift, in pages', { skip }, 
   assert.equal((await asha.try('GET', '/hr/employees')).status, 403);
 });
 
-test('a store dashboard adds up the bills of the day and the week', { skip }, async () => {
-  const { hr, crm, stores, stamp, asha } = app;
+test('a store dashboard counts its people, attendance and pending requests', { skip }, async () => {
+  const { hr, stores } = app;
   const store = stores[0];
-  await crm.crmInvoice.create({ data: { invoice_no: `ST-${stamp}`, invoice_date: today, status: 'COMPLETED', items: [], total_amount: 700, paid_amount: 500, branch_id: store.id, branch_name: store.name, salesman_id: asha.id } });
-  const { storeId, storeName, todaySales, todayRevenue, dailySalesSummary, attendanceSummary, totalEmployees } = (await hr.get(`/mobile/store/dashboard?storeId=${store.id}`)).data;
+  const { storeId, storeName, presentEmployees, absentEmployees, lateEmployees, totalEmployees, pendingLeaves, pendingExpenses, attendanceSummary } = (await hr.get(`/mobile/store/dashboard?storeId=${store.id}`)).data;
   assert.equal(storeId, String(store.id));
   assert.equal(storeName, store.name);
-  assert.ok(todaySales >= 700 && todayRevenue >= 500);
-  assert.equal(dailySalesSummary.length, 7);
-  assert.equal(dailySalesSummary.at(-1).date, today);
+  assert.equal(presentEmployees + absentEmployees, totalEmployees);
+  assert.ok(lateEmployees <= presentEmployees && pendingLeaves >= 0 && pendingExpenses >= 0);
   assert.equal(attendanceSummary.length, 7);
+  assert.equal(attendanceSummary.at(-1).date, today);
   assert.ok(totalEmployees >= 1);
 });
 
-test('the store list, the store people and the performance come in the shape of the app', { skip }, async () => {
+test('the store list and the store people come in the shape of the app', { skip }, async () => {
   const { hr, asha, stores } = app;
   const { stores: all } = await hr.get('/mobile/store/all');
   assert.ok(all.some((s) => s.id === String(stores[0].id) && s.status === 'active' && typeof s.storeCode === 'string'));
@@ -68,11 +67,6 @@ test('the store list, the store people and the performance come in the shape of 
   assert.equal(currentPage, 1);
   assert.ok(totalPages >= 1 && totalCount >= 1);
   assert.ok(employees.some((e) => e.id === String(asha.id) && ['present', 'late', 'not_punched'].includes(e.attendanceStatus)));
-  const { data } = await hr.get(`/store/performance?storeId=${stores[0].id}&month=${today.slice(5, 7)}&year=${today.slice(0, 4)}`);
-  const mine = data.find((row) => row.storeId === String(stores[0].id));
-  assert.equal(mine.monthlyPerformance.length, 6);
-  assert.match(mine.ranking, /^[ABCD]$/);
-  assert.ok(mine.monthlySales >= 700);
 });
 
 test('a store manager sees only their own store', { skip }, async () => {

@@ -1,16 +1,15 @@
-/** The HR dashboard, the stores and their performance, as the old HRM app reads them. */
+/** The HR dashboard and the stores as people, attendance and leave: the HRM part only. */
 const express = require('express');
 const { crm } = require('../../database');
 const { handle } = require('../../common/http/respond');
 const { notFound, forbidden } = require('../../common/http/errors');
 const { ACTIVE, PERSON, STAFF, branchOf, nameOf, staffWhere, can } = require('../hr/shared/access');
-const commission = require('../hr/commission/commission.service');
 const { addDays, dayOf, monthRange } = require('../hr/shared/day');
 const { defaultShiftOf, getSettings } = require('../hr/shared/settings');
 const attendance = require('../hr/attendance/attendance.service');
 const { hrOnly, isHr, moment, monthOf, pageOf, pagination, signedIn, iso } = require('./shared');
 
-/** Stores are for HR and for the people who run one. Anybody else sees no staff or sales of a store. */
+/** Stores are for HR and for the people who run one. Anybody else sees no staff of a store. */
 const storeReader = (req, _res, next) => (isHr(req.crmUser) || branchOf(req.crmUser) ? next() : next(forbidden('Only HR and store managers can see the stores.')));
 
 const router = express.Router();
@@ -119,12 +118,8 @@ async function branchFor(user, id) {
 router.get('/mobile/store/dashboard', signedIn, storeReader, handle(async (req, res) => {
   const branch = await branchFor(req.crmUser, req.query.storeId);
   const today = dayOf(Date.now());
-  const month = monthRange(Number(today.slice(0, 4)), Number(today.slice(5, 7)));
   const days = Array.from({ length: 7 }, (_, i) => addDays(today, i - 6));
-  const sales = (from, to) => crm.crmInvoice.aggregate({ where: { branch_id: branch.id, status: 'COMPLETED', invoice_date: { gte: from, lte: to } }, _sum: { total_amount: true, paid_amount: true }, _count: { _all: true } });
-  const [todaySales, monthSales, daySales, people, attended, leaves, expenses] = await Promise.all([
-    sales(today, today), sales(month.from, today),
-    Promise.all(days.map((day) => sales(day, day))),
+  const [people, attended, leaves, expenses] = await Promise.all([
     crm.crmEmployee.count({ where: { AND: [{ branchId: branch.id }, STAFF, { status: ACTIVE }] } }),
     crm.hrAttendance.findMany({ where: { day: { in: days }, branch_id: branch.id }, select: { day: true, is_late: true, check_in: true } }),
     crm.hrLeaveRequest.count({ where: { status: 'PENDING', employee: { branchId: branch.id } } }),
@@ -137,19 +132,16 @@ router.get('/mobile/store/dashboard', signedIn, storeReader, handle(async (req, 
     const present = rows.filter((r) => r.check_in).length;
     return { date: day, present, absent: Math.max(0, people - present), late: rows.filter((r) => r.is_late).length, total: people };
   });
-  const dailySalesSummary = days.map((day, i) => ({ date: day, sales: Number(daySales[i]._sum.total_amount || 0), revenue: Number(daySales[i]._sum.paid_amount || 0), billsGenerated: daySales[i]._count._all }));
   const score = percent(presentToday, people);
   return res.json({
     success: true,
     data: {
       storeId: String(branch.id), storeName: branch.name,
-      todaySales: Number(todaySales._sum.total_amount || 0), todayRevenue: Number(todaySales._sum.paid_amount || 0),
       presentEmployees: presentToday, absentEmployees: Math.max(0, people - presentToday), lateEmployees: lateToday, totalEmployees: people,
       pendingLeaves: leaves, pendingExpenses: expenses,
       // The share of the staff who checked in today, as the app shows it.
       storePerformance: score,
-      monthlySales: Number(monthSales._sum.total_amount || 0), monthlyRevenue: Number(monthSales._sum.paid_amount || 0),
-      dailySalesSummary, attendanceSummary,
+      attendanceSummary,
     },
   });
 }));
@@ -176,41 +168,6 @@ router.get('/mobile/store/employees', signedIn, storeReader, handle(async (req, 
     };
   });
   return res.json({ success: true, employees, totalCount: total, currentPage: Math.floor(paging.offset / paging.limit) + 1, totalPages: Math.max(1, Math.ceil(total / paging.limit)) });
-}));
-
-/** How each store did in a month: sales, commission and the share of staff who came in. */
-router.get('/store/performance', signedIn, storeReader, handle(async (req, res) => {
-  const picked = monthOf(req.query);
-  const own = branchOf(req.crmUser);
-  const only = Number(req.query.storeId) > 0 ? { id: Number(req.query.storeId) } : {};
-  const branches = await crm.crmBranch.findMany({ where: { ...storesFor(req.crmUser), ...only }, select: { id: true, name: true }, orderBy: { id: 'asc' }, take: 100 });
-  const data = await Promise.all(branches.map(async (branch) => {
-    const months = Array.from({ length: 6 }, (_, i) => {
-      const at = new Date(Date.UTC(picked.year, picked.month - 1 - i, 1));
-      return { year: at.getUTCFullYear(), month: at.getUTCMonth() + 1 };
-    });
-    const monthly = await Promise.all(months.map(async ({ year, month }) => {
-      const { from, to } = monthRange(year, month);
-      const scope = { branch_id: String(branch.id) };
-      const [sold, earned, present, staff] = await Promise.all([
-        crm.crmInvoice.aggregate({ where: { branch_id: branch.id, status: 'COMPLETED', invoice_date: { gte: from, lte: to } }, _sum: { total_amount: true, paid_amount: true } }),
-        commission.report(req.crmUser, scope, { from, to }),
-        crm.hrAttendance.count({ where: { branch_id: branch.id, day: { gte: from, lte: to }, check_in: { not: null } } }),
-        crm.crmEmployee.count({ where: { AND: [{ branchId: branch.id }, STAFF, { status: ACTIVE }] } }),
-      ]);
-      const days = monthRange(year, month).length;
-      return { month: MONTHS[month - 1], year: String(year), sales: Number(sold._sum.total_amount || 0), revenue: Number(sold._sum.paid_amount || 0), commission: earned.totals.commission, attendanceRate: percent(present, staff * days) };
-    }));
-    const [current] = monthly;
-    const rate = current.attendanceRate;
-    const score = Math.round(((current.sales > 0 ? 50 : 0) + rate / 2) * 10) / 10;
-    const ranking = score >= 80 ? 'A' : score >= 60 ? 'B' : score >= 40 ? 'C' : 'D';
-    return {
-      storeId: String(branch.id), storeName: branch.name, monthlySales: current.sales, monthlyRevenue: current.revenue, monthlyCommission: current.commission,
-      totalEmployees: await crm.crmEmployee.count({ where: { AND: [{ branchId: branch.id }, STAFF, { status: ACTIVE }] } }), averageAttendance: rate, performanceScore: score, ranking, monthlyPerformance: monthly.reverse(),
-    };
-  }));
-  return res.json({ success: true, data: own ? data.filter((row) => Number(row.storeId) === own) : data });
 }));
 
 module.exports = router;
