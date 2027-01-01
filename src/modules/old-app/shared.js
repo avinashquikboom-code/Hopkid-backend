@@ -84,6 +84,18 @@ async function listOf(model, query, { limit, max, ...args }) {
   return { rows, total, pagination: pagination(paging, total) };
 }
 
+/** Requests for HR. The app loads only one page, so what still waits comes first and is never cut off by what is done. */
+async function requestsOf(model, query, { where, limit = 100, orderBy = { id: 'desc' }, ...args }) {
+  const status = String(query.status || 'ALL').trim().toUpperCase();
+  if (status !== 'ALL') return listOf(model, query, { ...args, where: { ...where, status }, orderBy, limit });
+  const paging = pageOf(query, { limit });
+  const [waits, done] = [{ ...where, status: 'PENDING' }, { ...where, status: { not: 'PENDING' } }];
+  const [waiting, finished] = await Promise.all([crm[model].count({ where: waits }), crm[model].count({ where: done })]);
+  const rows = paging.skip < waiting ? await crm[model].findMany({ ...args, where: waits, orderBy, skip: paging.skip, take: paging.take }) : [];
+  if (rows.length < paging.take) rows.push(...(await crm[model].findMany({ ...args, where: done, orderBy, skip: Math.max(0, paging.skip - waiting), take: paging.take - rows.length })));
+  return { rows, total: waiting + finished, pagination: pagination(paging, waiting + finished) };
+}
+
 // Dates -----------------------------------------------------------------------------------------
 
 /** The old app reads every date as a moment. */
@@ -138,5 +150,5 @@ async function keepFile(text, { employee, userId, name = 'file', imagesOnly = fa
 
 module.exports = {
   reasonOf, keepFile,
-  isHr, roleOf, tokenInAddress, signedIn, hrOnly, employeeOnly, feature, mine, changes, pageOf, pagination, listOf, moment, iso, dayFrom, monthOf, periodOfMonth, fileUrl, assertFileKey,
+  isHr, roleOf, tokenInAddress, signedIn, hrOnly, employeeOnly, feature, mine, changes, pageOf, pagination, listOf, requestsOf, moment, iso, dayFrom, monthOf, periodOfMonth, fileUrl, assertFileKey,
 };

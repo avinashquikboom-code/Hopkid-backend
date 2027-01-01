@@ -33,5 +33,7 @@ router.get('/files/:id', handle(async (req, res) => {
 router.use(require('./account.routes'));
 router.use(require('./attendance.routes'));
 router.use(require('./location.routes'));
+router.use(require('./leave.routes'));
+router.use(require('./shifts.routes'));
 
 module.exports = Object.assign(router, { readPhotos });

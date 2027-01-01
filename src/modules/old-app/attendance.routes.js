@@ -16,7 +16,8 @@ const { defaultShiftOf, getSettings } = require('../hr/shared/settings');
 const { structureOf } = require('../hr/staff/staff.service');
 const { WITH_BREAKS, presentDay, presentBreak, daysOf, todayOf, presentCorrection, COLUMNS, dayRows, figuresOf, scheduleOf } = require('./attendance.service');
 const { sendPdf } = require('./pdf');
-const { changes, dayFrom, iso, keepFile, listOf, mine, pageOf, pagination, periodOfMonth, reasonOf, signedIn, tokenInAddress } = require('./shared');
+const { decision } = require('./reviews');
+const { changes, dayFrom, iso, keepFile, listOf, mine, pageOf, pagination, periodOfMonth, reasonOf, requestsOf, signedIn, tokenInAddress } = require('./shared');
 
 const router = express.Router();
 const WITH_BRANCH = { branch: true };
@@ -203,7 +204,7 @@ const correctionsWhere = ({ crmUser, query }) => {
 };
 const WITH_PERSON = { employee: { include: WITH_BRANCH } };
 router.get('/hr/attendance/correction-requests', signedIn, can('attendance'), handle(async (req, res) => {
-  const { rows, pagination: page } = await listOf('hrAttendanceCorrection', req.query, { where: correctionsWhere(req), include: WITH_PERSON, orderBy: { id: 'desc' }, limit: 100 });
+  const { rows, pagination: page } = await requestsOf('hrAttendanceCorrection', req.query, { where: correctionsWhere(req), include: WITH_PERSON });
   const data = rows.map((row) => presentCorrection(req, row));
   return res.json({ success: true, data, requests: data, pagination: page });
 }));
@@ -214,12 +215,6 @@ router.get('/hr/attendance/correction-requests/export', tokenInAddress, signedIn
     ['Reason', (r) => r.reason], ['Status', (r) => r.status], ['Applied on', (r) => r.appliedOn], ['Reviewed by', (r) => r.reviewedBy], ['Review note', (r) => r.reviewNote],
   ], rows.map((row) => presentCorrection(req, row)));
 }));
-const DECISION = { status: f.oneOf(['APPROVED', 'REJECTED'], { required: true, message: 'status must be APPROVED or REJECTED' }), reviewNote: f.string({ max: 500 }) };
-const decision = (body) => {
-  const { status, reviewNote } = parseFields(body, DECISION);
-  // The old app lets HR reject without a reason, but the person should see one.
-  return { decision: status, note: reviewNote || (status === 'REJECTED' ? 'Rejected by HR' : undefined) };
-};
 router.post('/hr/attendance/correction-requests/bulk-review', signedIn, can('attendance', 'canEdit'), handle(async (req, res) => {
   const body = decision(req.body);
   const ids = [...new Set(Array.isArray(req.body.ids) ? req.body.ids.map(String) : [])];
