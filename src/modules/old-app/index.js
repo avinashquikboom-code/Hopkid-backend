@@ -38,5 +38,6 @@ router.use(require('./shifts.routes'));
 router.use(require('./payroll.routes'));
 router.use(require('./wallet.routes'));
 router.use(require('./commission.routes'));
+router.use(require('./tasks.routes'));
 
 module.exports = Object.assign(router, { readPhotos });

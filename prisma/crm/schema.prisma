@@ -308,6 +308,8 @@ model CrmNotification {
   is_read   Int      @default(0)
   createdAt DateTime @default(now())
   user      CrmUser? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, id(sort: Desc)])
 }
 
 model CrmPayment {
@@ -1259,6 +1261,8 @@ model HrTask {
   due_day          String?
   requires_photo   Boolean        @default(false)
   photo_file_id    String?
+  /// All photos of the finished task. photo_file_id is the first of them.
+  photo_file_ids   String[]       @default([])
   completed_at     DateTime?
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @default(now()) @updatedAt

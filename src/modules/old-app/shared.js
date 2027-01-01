@@ -84,12 +84,12 @@ async function listOf(model, query, { limit, max, ...args }) {
   return { rows, total, pagination: pagination(paging, total) };
 }
 
-/** Requests for HR. The app loads only one page, so what still waits comes first and is never cut off by what is done. */
-async function requestsOf(model, query, { where, limit = 100, orderBy = { id: 'desc' }, ...args }) {
+/** Requests for HR, or tasks. The app loads only one page, so what still waits comes first and is never cut off by what is done. */
+async function requestsOf(model, query, { where, limit = 100, orderBy = { id: 'desc' }, waitsWhen = { status: 'PENDING' }, ...args }) {
   const status = String(query.status || 'ALL').trim().toUpperCase();
   if (status !== 'ALL') return listOf(model, query, { ...args, where: { ...where, status }, orderBy, limit });
   const paging = pageOf(query, { limit });
-  const [waits, done] = [{ ...where, status: 'PENDING' }, { ...where, status: { not: 'PENDING' } }];
+  const [waits, done] = [{ AND: [where, waitsWhen] }, { AND: [where, { NOT: waitsWhen }] }];
   const [waiting, finished] = await Promise.all([crm[model].count({ where: waits }), crm[model].count({ where: done })]);
   const rows = paging.skip < waiting ? await crm[model].findMany({ ...args, where: waits, orderBy, skip: paging.skip, take: paging.take }) : [];
   if (rows.length < paging.take) rows.push(...(await crm[model].findMany({ ...args, where: done, orderBy, skip: Math.max(0, paging.skip - waiting), take: paging.take - rows.length })));
