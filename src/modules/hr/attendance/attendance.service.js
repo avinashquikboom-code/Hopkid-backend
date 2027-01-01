@@ -332,8 +332,12 @@ async function applyCorrection(tx, request) {
 
 // Location --------------------------------------------------------------------------------------
 
-/** The position is only kept while the person is punched in. */
-async function saveLocation(employee, body) {
+const LATE_MS = 5 * 60000;
+/**
+ * The position is only kept while the person is punched in. at is when it was measured: a phone without
+ * a network sends its points later, and those add to the way of the day but are not where somebody is now.
+ */
+async function saveLocation(employee, body, { at = new Date() } = {}) {
   const point = parseFields(body, { ...POINT, lat: { ...POINT.lat, required: true }, lng: { ...POINT.lng, required: true } });
   const open = await openAttendance(crm, employee.id);
   if (!open) return { tracking: false };
@@ -341,10 +345,11 @@ async function saveLocation(employee, body) {
   const fence = fenceOf(employee, settings);
   const distance = fence ? calc.distanceMetres(point, fence) : null;
   const outside = Boolean(fence && !open.is_remote && distance > fence.radius);
-  const at = new Date();
+  const isOld = Date.now() - at.getTime() > LATE_MS;
+  if (at.getTime() - Date.now() > LATE_MS || (isOld && at < open.check_in)) return { tracking: true, distance, outside };
   const data = { lat: point.lat, lng: point.lng, accuracy_m: point.accuracy ?? null, battery: point.battery ?? null, distance_m: distance, is_outside: outside, at };
   await crm.$transaction([
-    crm.hrLiveLocation.upsert({ where: { employee_id: employee.id }, create: { employee_id: employee.id, ...data }, update: data }),
+    ...(isOld ? [] : [crm.hrLiveLocation.upsert({ where: { employee_id: employee.id }, create: { employee_id: employee.id, ...data }, update: data })]),
     crm.hrLocationPoint.create({ data: { employee_id: employee.id, day: open.day, lat: point.lat, lng: point.lng, is_outside: outside, at } }),
   ]);
   return { tracking: true, distance, outside };
@@ -398,5 +403,5 @@ const forgetOldWays = () => crmPool.query('DELETE FROM "HrLocationPoint" WHERE d
 
 module.exports = {
   BREAK_TYPES, today, nameOf, punchIn, punchOut, startBreak, endBreak, todayOf, presentAttendance, daily, editDay, loadMonths, monthOf, register, requestCorrection, applyCorrection, assertMonthOpen, syncOvertime,
-  saveLocation, live, way, distances, closeForgotten, forgetOldWays, idOf, assertPeriod, shiftFor,
+  saveLocation, live, way, distances, closeForgotten, forgetOldWays, idOf, assertPeriod, shiftFor, fenceOf, remoteOn,
 };
