@@ -12,6 +12,11 @@ const { assertFileKey } = require('./shared');
 
 const router = express.Router();
 
+/** The old app puts photos into the JSON it sends. Only these addresses take more than the usual 2 MB. */
+const json = express.json({ limit: '7mb' });
+const WITH_PHOTOS = /^\/api\/(mobile\/attendance\/correction-request|mobile\/auth\/profile\/avatar|employee\/(expenses|tasks|rkd|documents)|mobile\/(tasks|documents))/;
+const readPhotos = (req, res, next) => (req.method !== 'GET' && WITH_PHOTOS.test(req.path) ? json(req, res, next) : next());
+
 /** The old app reads the kind of an error from errorCode. */
 router.use((_req, res, next) => {
   const send = res.json.bind(res);
@@ -26,5 +31,6 @@ router.get('/files/:id', handle(async (req, res) => {
   return sendFile(res, file);
 }));
 router.use(require('./account.routes'));
+router.use(require('./attendance.routes'));
 
-module.exports = router;
+module.exports = Object.assign(router, { readPhotos });

@@ -2,11 +2,12 @@
 const crypto = require('crypto');
 const env = require('../../config/env');
 const { crm } = require('../../database');
-const { forbidden, unauthorized } = require('../../common/http/errors');
+const { badRequest, forbidden, unauthorized } = require('../../common/http/errors');
 const { SUPER_ADMIN, authenticateCrm } = require('../crm/middleware/crmAuth');
 const { requireEmployee } = require('../hr/shared/access');
 const { dayOf, isDay, monthRange, readMonth } = require('../hr/shared/day');
 const { rateLimit } = require('../../common/middleware/rateLimit');
+const { storeFile } = require('../hr/shared/files.service');
 const { featuresOfEmployee } = require('../hr/me/me.service');
 
 // Who is asking ---------------------------------------------------------------------------------
@@ -16,9 +17,9 @@ const isHr = ({ roleName, permissions }) => roleName === SUPER_ADMIN || Object.e
 /** The role names of the old app. They choose which screens it shows and give no rights here. */
 function roleOf(user, employee) {
   if (user.roleName === SUPER_ADMIN) return 'SUPER_ADMIN';
-  if (isHr(user)) return 'HR';
   const work = `${employee?.designation || ''}`.toLowerCase();
   if (/(store|branch|shop|showroom).*manager/.test(work)) return 'STORE_MANAGER';
+  if (isHr(user)) return 'HR';
   if (work.includes('sales')) return 'SALESMAN';
   return work.includes('helper') ? 'HELPER' : 'EMPLOYEE';
 }
@@ -28,10 +29,15 @@ function roleOf(user, employee) {
  * accepted on those routes, and is taken out of the address before that reaches the logs.
  */
 const tokenInAddress = (req, _res, next) => {
+  // The app writes "?month=2027-01?token=…" as well.
+  for (const [key, value] of Object.entries(req.query)) {
+    const [, before, hidden] = /^(.*?)\?token=(.+)$/.exec(String(value)) || [];
+    if (hidden) Object.assign(req.query, { [key]: before, token: hidden });
+  }
   const { token } = req.query;
   if (typeof token === 'string' && token) {
-    req.originalUrl = req.originalUrl.replace(/([?&]token=)[^&]*/g, '$1hidden');
-    req.url = req.url.replace(/([?&]token=)[^&]*/g, '$1hidden');
+    req.originalUrl = req.originalUrl.replace(/([?&]token=|%3Ftoken=)[^&]*/g, '$1hidden');
+    req.url = req.url.replace(/([?&]token=|%3Ftoken=)[^&]*/g, '$1hidden');
     if (!req.headers.authorization) req.headers.authorization = `Bearer ${token}`;
   }
   next();
@@ -53,6 +59,12 @@ const feature = (name) => async (req, _res, next) => {
 /** An employee with this part of the app open. */
 const mine = (name) => [...employeeOnly, ...(name ? [feature(name)] : [])];
 const changes = rateLimit({ max: 60, by: (req) => req.crmUser.id });
+
+/** Our forms want a reason of five letters. The old app takes any. */
+const reasonOf = (text, what) => {
+  const reason = String(text ?? '').trim();
+  return reason && reason.length < 5 ? `${what}: ${reason}` : reason;
+};
 
 // Pages -----------------------------------------------------------------------------------------
 
@@ -116,6 +128,15 @@ function assertFileKey(id, { until, key }) {
   if (given.length !== right.length || !crypto.timingSafeEqual(given, right) || Number(until) * 1000 < Date.now()) throw unauthorized('This link is no longer valid.');
 }
 
+/** Keeps a photo or paper that came as "data:image/jpeg;base64,…". Returns the id of the file. */
+async function keepFile(text, { employee, userId, name = 'file', imagesOnly = false }) {
+  const buffer = Buffer.from(String(text || '').replace(/^data:[\w/+.-]+;base64,/, ''), 'base64');
+  if (!buffer.length) throw badRequest('The file could not be read.');
+  if (buffer.length > 5 * 1024 * 1024) throw badRequest('Files can be at most 5 MB.');
+  return (await storeFile({ file: { buffer, size: buffer.length, originalname: name }, employeeId: employee.id, userId, imagesOnly })).id;
+}
+
 module.exports = {
+  reasonOf, keepFile,
   isHr, roleOf, tokenInAddress, signedIn, hrOnly, employeeOnly, feature, mine, changes, pageOf, pagination, listOf, moment, iso, dayFrom, monthOf, periodOfMonth, fileUrl, assertFileKey,
 };
