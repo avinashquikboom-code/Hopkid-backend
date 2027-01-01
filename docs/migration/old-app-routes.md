@@ -1,6 +1,13 @@
 # Old HRM app: API routes to rebuild in Hopkid-backend
 
 Source: QuickBoom-HRM-App (lib/), latest commit 81db43b. Each route is used by the old Flutter app.
+## Rules for every route
+
+- The response shape stays the same as the old app reads it. Do not rename or drop fields.
+- Every list route pages: `limit` (default 30, max 100) and `offset` or a cursor, and returns the same envelope the old app reads.
+- List queries filter in the database with indexed columns (date range, employee, store, status). Nothing loads a whole table and filters in memory.
+- A route the app no longer calls is removed, not kept.
+
 Status: all open. Tick a route when the Hopkid backend serves it with the response shape the old app reads, and the screen is tested on a phone.
 
 ## /api/Employee
