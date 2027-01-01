@@ -354,6 +354,18 @@ test('a bill that is cancelled after the pay day is settled in the next month', 
   assert.ok(!item.additions.some((l) => l.code === 'claims'), 'a claim is paid once');
 });
 
+test('the payslip, the home page and the holidays carry the fields the app reads', { skip }, async () => {
+  const { item } = await asha.get('/me/payslips/current');
+  const slipKeys = ['take_home', 'net_in_words', 'status', 'payable_days', 'salary_days', 'daily_salary', 'earnings', 'deductions', 'total_earnings', 'total_deductions', 'net', 'additions', 'overtime', 'extra_days', 'attendance', 'sales', 'employee', 'bank', 'date_wise', 'has_salary', 'month', 'year'];
+  const missingSlip = slipKeys.filter((key) => !(key in item));
+  assert.deepEqual(missingSlip, [], 'payslip keys the app reads');
+  const { holidays } = (await asha.get('/me/home')).item;
+  assert.ok(holidays.every((h) => typeof h.name === 'string' && typeof h.day === 'string'), 'a holiday has a name and a day');
+  const attendance = await asha.get('/me/attendance/today');
+  assert.ok(attendance.item.holiday === null || typeof attendance.item.holiday.name === 'string', 'today\'s holiday is an object with a name');
+  assert.ok('is_remote' in attendance.item);
+});
+
 test('tasks, files and closed parts of the app', { skip }, async () => {
   const { item: task } = await admin.post('/tasks', { title: 'Clean the window', employee_id: asha.id, requires_photo: true, due_day: days[0] });
   assert.equal(task.is_overdue, true);

@@ -153,7 +153,7 @@ async function todayOf(employee) {
   return {
     day, attendance: presentAttendance(row), on_break: Boolean(row?.breaks.some((b) => !b.end_at)),
     shift: { name: shift.name, start_time: shift.start_time, end_time: shift.end_time, grace_minutes: shift.grace_minutes, working_days: shift.working_days },
-    fence: settings.attendance.geofence && !remote && employee.hrProfile?.work_mode !== 'REMOTE' ? fenceOf(employee, settings) : null, is_remote: Boolean(remote) || employee.hrProfile?.work_mode === 'REMOTE', holiday: holiday?.name || null,
+    fence: settings.attendance.geofence && !remote && employee.hrProfile?.work_mode !== 'REMOTE' ? fenceOf(employee, settings) : null, is_remote: Boolean(remote) || employee.hrProfile?.work_mode === 'REMOTE', holiday: holiday ? { id: holiday.id, name: holiday.name, day: holiday.day, type: holiday.type, description: holiday.description ?? null } : null,
   };
 }
 
@@ -300,7 +300,7 @@ async function register(user, query, period) {
     crm.crmEmployee.count({ where }),
   ]);
   const months = await loadMonths(crm, people, period);
-  return { ...period, items: people.map((person) => ({ employee: toPerson(person), totals: months.get(person.id).totals, days: months.get(person.id).days.map(({ day, status, is_late, check_in, check_out }) => ({ day, status, is_late, check_in, check_out })) })), ...pageMeta(paging, total) };
+  return { ...period, items: people.map((person) => ({ employee: toPerson(person), totals: months.get(person.id).totals, days: months.get(person.id).days.map(({ day, status, is_late, is_remote, check_in, check_out }) => ({ day, status, is_late, is_remote, check_in, check_out })) })), ...pageMeta(paging, total) };
 }
 
 // Corrections -----------------------------------------------------------------------------------
