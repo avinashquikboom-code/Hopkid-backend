@@ -78,13 +78,6 @@ test('leave reports are PDFs, and the one of HR opens with a token in the addres
   assert.match(all.text, /^%PDF/);
   assert.equal((await guest.try('GET', `/mobile/leave/report/download?token=${asha.token}`)).status, 403);
 });
-  const own = await open('/mobile/leave/my-report/download', { authorization: `Bearer ${asha.token}` });
-  assert.deepEqual([own.status, own.headers.get('content-type')], [200, 'application/pdf']);
-  const all = await open(`/mobile/leave/report/download?token=${hr.token}`);
-  assert.equal(all.status, 200);
-  assert.match(Buffer.from(await all.arrayBuffer()).toString('latin1'), /^%PDF/);
-  assert.equal((await open(`/mobile/leave/report/download?token=${asha.token}`)).status, 403);
-});
 
 test('shifts, guidelines and a change of shift', { skip }, async () => {
   const { asha, ravi, admin, stores, stamp } = app;
