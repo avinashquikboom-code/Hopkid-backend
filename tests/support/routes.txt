@@ -267,6 +267,7 @@ POST /hopkid/coupons/cash-reward/request
 GET /crm/health
 GET /crm/auth/me
 GET /crm/auth/notifications
+POST /crm/auth/google
 POST /crm/auth/login
 POST /crm/auth/logout
 POST /crm/auth/notifications/read-all
@@ -433,6 +434,9 @@ GET /delivery-agent/orders
 POST /delivery-agent/orders/:id/assign
 PATCH /delivery-agent/orders/:id/status
 GET /delivery-agent/agents
+
+# Sign-in pages, before anybody is signed in
+GET /auth/google/config
 
 # HR, for the HRM panel and app. The /me routes need an account that belongs to an employee.
 GET /crm/hr/access-requests

@@ -132,7 +132,9 @@ const saveUser = (user, data) =>
     if (data.active === 0 || data.passwordHash) {
       await tx.crmSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
     }
-    return tx.crmUser.update({ where: { id: user.id }, data, include: WITH_NAMES });
+    // Another address may be another person, so the Google account has to match again.
+    const newEmail = data.email && data.email.toLowerCase() !== user.email.toLowerCase();
+    return tx.crmUser.update({ where: { id: user.id }, data: { ...data, ...(newEmail ? { googleId: null } : {}) }, include: WITH_NAMES });
   });
 
 usersRouter.get('/', can('canView'), handle(async (_req, res) => {

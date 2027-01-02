@@ -28,7 +28,7 @@ function findProvider(code) {
 
 const EMPTY = { environment: 'test', isEnabled: false, status: 'NOT_CONFIGURED', publicConfig: {}, secretsEnc: {}, lastCheckedAt: null, lastSuccessAt: null, lastError: null, updatedAt: null };
 
-function present({ idPattern, ...provider }, row) {
+function present({ idPattern, checkOnSave, ...provider }, row) {
   const { secretsEnc, status, ...saved } = row || EMPTY;
   const secrets = provider.fields.filter((field) => field.secret).map((field) => [field.key, secretsEnc[field.key]]);
   return {
@@ -223,7 +223,12 @@ router.put('/:provider', manage, handle(async (req, res) => {
     }
     if (isEnabled && field.required && isBlank(field.secret ? secretsEnc[field.key] : publicConfig[field.key])) throw badRequest(`${field.label} is required.`);
   }
-  const data = { environment, isEnabled, publicConfig, secretsEnc, status: 'DISCONNECTED', lastError: null };
+  const checked = Boolean(provider.checkOnSave && isEnabled);
+  if (checked) {
+    const { verified, message } = await checkConfig(provider, { publicConfig });
+    if (!verified) throw badRequest(message);
+  }
+  const data = { environment, isEnabled, publicConfig, secretsEnc, status: checked ? 'CONNECTED' : 'DISCONNECTED', lastError: null };
   const row = await main.ecomIntegration.upsert({ where: { provider: provider.provider }, create: { provider: provider.provider, ...data }, update: data });
   await audit(req, provider, 'UPDATE', 'Changed the settings of');
   return ok(res, present(provider, row));
